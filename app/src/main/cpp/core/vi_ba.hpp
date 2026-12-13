@@ -79,6 +79,9 @@ struct ViBAProblem {
   std::vector<ViPrior> priors;
   double huber = 2.0;       // pixels
   double pixelSigma = 1.0;  // reprojection noise, pixels; sets the vision/IMU balance
+  // viBundleAdjustSparse only (S4a): per observation, 1 = Cauchy kernel of the same width
+  // instead of Huber (a cross-visit observation, which may be a false merge). Empty: none.
+  std::vector<char> obsCauchy;
 };
 
 struct ViBAResult {

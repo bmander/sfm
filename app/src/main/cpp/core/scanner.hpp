@@ -54,6 +54,9 @@ struct Snapshot {
   // Coordinates are metres, z is up and `up` comes from the estimated gravity (see the top of
   // this file). Before that, `up` is the FrameInput::up of the bootstrap frame, if given.
   bool metric = false;
+  // S4a: global mapper passes applied to the map so far. Coordinates from different epochs
+  // differ by the corrections applied in between (re-read rather than compare).
+  uint64_t mapEpoch = 0;
 };
 
 // Initializing: no map yet. Tracking: the camera pose comes from the map. Coasting (only with
@@ -163,6 +166,12 @@ struct InertialStatus {
   // Gravity in map coordinates (m/s^2) as the inertial bundle adjustment's window last
   // estimated it; the map's own is (0, 0, -g). Zero until Metric.
   cv::Vec3d windowGravity = cv::Vec3d(0, 0, 0);
+  // S4a global mapper (Config::mapper; all zero when off): passes posted, applied, refused by the
+  // revisit detector, rejected by the result gate; `mapperHold` > 0 while the last pass was held
+  // by that many unassociated revisit pairs; the map's epoch (applied passes).
+  bool mapperOn = false;
+  int mapperPasses = 0, mapperApplied = 0, mapperRefused = 0, mapperRejected = 0, mapperHold = 0;
+  uint64_t mapEpoch = 0;
 };
 // One line, e.g. "inertial Aligning: waiting for motion (scale sigma 7.2%, motion alone 6.9%) |
 // 22 kf 8.6 s accel 0.12 m/s2 chi2 1.4 grav 0.28 deg | image-gyro 0.04 deg/kf 0.02 deg/frame
@@ -209,6 +218,10 @@ struct Config {
   // feature detection. Everything the scanner outputs (poses, points, keyframe colours, dense
   // depth) then refers to that pinhole image, not to the frames as given.
   double distortion[5] = {0, 0, 0, 0, 0};
+  // Rolling-shutter readout: seconds from the first row to the last (the frame's timestamp is at
+  // mid-readout); 0: global shutter or unknown. Used only by S4a's mapper (Config::mapper); the
+  // app's camera code sets it per session (SENSOR_ROLLING_SHUTTER_SKEW).
+  double readoutS = 0;
   ImuConfig imu;
   // S4a's global mapper (design briefs s4a1-3; work in progress, OFF by default; with it off
   // nothing in the scanner changes).
@@ -242,6 +255,7 @@ struct FramePose {
   PoseSource source = PoseSource::None;
   Pose pose;              // world-to-camera, in the map's coordinates as they were at that frame
   bool metric = false;    // `pose` is in metres (InertialState::Metric)
+  uint64_t mapEpoch = 0;  // Snapshot::mapEpoch of the map `pose` is in
 };
 
 class Scanner {

@@ -160,6 +160,17 @@ class Vio {
   // Applies a map transform to the states held here (velocities, gravity, anchor).
   void transform(const Transform& T);
 
+  // ---- S4a global mapper (mapper.hpp) ----
+  // A pass was applied: world coordinates moved by X' = s R X + t after its newest keyframe (the
+  // anchor, the velocity fix and the tracked frames move with it; keyframe states are set by
+  // the scanner), and the map's gravity is now g. `passes`: applied passes so far.
+  void mapperApplied(double s, const cv::Matx33d& R, const cv::Vec3d& t, const cv::Vec3d& g, int passes);
+  // The mapper's last pass was refused (unassociated revisits): while held, refinements correct
+  // scale and gravity again as without the mapper.
+  void setMapperHeld(bool held) { mapperHeld_ = held; }
+  // Refinements that currently contradict the Metric claim (0 or 1; see useRefinement).
+  int contradictions() const { return contradictions_; }
+
   // Whether the images rotate with the body closely enough for the visual-inertial bundle
   // adjustment, which ties every keyframe's camera orientation to the gyro at ~0.01 degree. A
   // stabilised stream's keyframe-to-keyframe rotations are 1-2 degrees off the gyro's (the
@@ -230,6 +241,12 @@ class Vio {
   // newest keyframe of the first, and its log scale.
   int contradictions_ = 0, contradictFirstB_ = -1;
   int claimB_ = -1;  // newest keyframe of the alignment that made the Metric claim
+  // S4a: global passes applied so far. Once > 0 a refinement no longer transforms the map while
+  // the mapper is not held (it owns scale and gravity then); it monitors, and withdraws the Metric claim only if a
+  // contradiction outlives two further applied passes (contradictPasses_: the count when it
+  // was raised).
+  int mapperPasses_ = 0, contradictPasses_ = 0;
+  bool mapperHeld_ = false;
   double contradictLog_ = 0;
   bool testErrorUsed_ = false;  // ImuConfig::testScaleError applied
 

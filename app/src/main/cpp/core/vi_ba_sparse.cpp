@@ -27,6 +27,12 @@ inline double rho(double e2, double h) {
   return e <= h ? 0.5 * e2 : h * (e - 0.5 * h);
 }
 
+// Cauchy: 0.5 h^2 log(1 + e^2 / h^2); its IRLS weight 1 / (1 + e^2 / h^2). Redescending: a
+// residual far beyond h pulls (almost) nothing.
+inline double rhoCauchy(double e2, double h) { return 0.5 * h * h * std::log1p(e2 / (h * h)); }
+
+inline bool cauchyAt(const ViBAProblem& p, size_t i) { return i < p.obsCauchy.size() && p.obsCauchy[i]; }
+
 struct Factors {
   Mat3 R_cb;
   Vec3 p_cb;
@@ -83,7 +89,7 @@ Costs evalCost(const ViBAProblem& p, const Factors& f, const std::vector<NavStat
       c.reproj += behind;
       continue;
     }
-    c.reproj += rho(r.squaredNorm() * is2, f.h);
+    c.reproj += cauchyAt(p, i) ? rhoCauchy(r.squaredNorm() * is2, f.h) : rho(r.squaredNorm() * is2, f.h);
   }
   const Vec3 g = gravityFromRwg(R_wg, f.G, nullptr);
   for (size_t k = 0; k < f.imuUse.size(); k++) {
@@ -484,7 +490,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       r *= is;
       Jp *= is;
       const double e = r.norm();
-      const double w = e <= f.h ? 1.0 : f.h / e;
+      const double w = cauchyAt(p, i) ? 1.0 / (1.0 + e * e / (f.h * f.h)) : e <= f.h ? 1.0 : f.h / e;
       Hpp[o.pt].noalias() += w * Jp.transpose() * Jp;
       bp[o.pt].noalias() += w * Jp.transpose() * r;
       if (calFree) {

@@ -32,6 +32,13 @@ Dump fromScanner(const sfm::Scanner& sc, const sfm::Config& cfg, const sfm::Intr
   // The scanner's model at the end: a lever arm fitted at initialisation replaces the configured
   // (zero) one in its VI-BA, so the dump carries that one.
   if (ist.leverArmFitted) d.p_cam_imu = ist.leverArm;
+  d.mapperOn = ist.mapperOn;
+  d.mapperPasses = ist.mapperPasses;
+  d.mapperApplied = ist.mapperApplied;
+  d.mapperRefused = ist.mapperRefused;
+  d.mapperRejected = ist.mapperRejected;
+  d.mapperHold = ist.mapperHold;
+  d.mapEpoch = (long long)ist.mapEpoch;
   if (auto snap = sc.snapshot()) {
     d.sparseShown = snap->numSparse;
     d.dense = snap->numDense;

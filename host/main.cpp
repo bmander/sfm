@@ -11,6 +11,7 @@
 //   sfm_host mapstats DUMP          statistics of a map dump (SFM_DUMPMAP; mapstats.cpp)
 //   sfm_host xpass DUMP DATASET ... cross-pass point association on a dump (xpass.cpp)
 //   sfm_host revisit DUMP           S4a's unassociated-revisit detector on a dump (revisit_tool.cpp)
+//   sfm_host mapperpass DUMP        S4a's global mapper pass on a dump: capped passes vs a full solve (mapper_tool.cpp)
 //
 // Synthetic run options:
 //   --out DIR          cloud.ply, view_side.png, view_top.png, trajectory_est/true.txt
@@ -70,6 +71,7 @@ int runMeasure(int argc, char** argv);
 int runMapStats(int argc, char** argv);
 int runXPass(int argc, char** argv);
 int runRevisit(int argc, char** argv);
+int runMapperPassTool(int argc, char** argv);
 
 int main(int argc, char** argv) {
   if (argc > 1) {
@@ -83,6 +85,7 @@ int main(int argc, char** argv) {
     if (cmd == "mapstats") return runMapStats(argc, argv);
     if (cmd == "xpass") return runXPass(argc, argv);
     if (cmd == "revisit") return runRevisit(argc, argv);
+    if (cmd == "mapperpass") return runMapperPassTool(argc, argv);
   }
   scenario::Spec s;
   scenario::Options o;

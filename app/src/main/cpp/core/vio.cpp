@@ -875,7 +875,8 @@ bool Vio::useRefinement(Transform* T) {
       contradictions_ = 1;
       contradictFirstB_ = b;
       contradictLog_ = ls;
-    } else if (b - contradictFirstB_ >= 4) {
+      contradictPasses_ = mapperPasses_;
+    } else if (b - contradictFirstB_ >= 4 && (mapperPasses_ == 0 || mapperHeld_ || mapperPasses_ - contradictPasses_ >= 2)) {
       char buf[160];
       std::snprintf(buf, sizeof buf, "Metric withdrawn: the IMU says the map's scale is x%.3f (sigma %.1f%%), twice",
                     r.scale, 100 * sS);
@@ -899,6 +900,7 @@ bool Vio::useRefinement(Transform* T) {
   }
   static const bool dry = std::getenv("SFM_VIO_REFDRY") != nullptr;
   if (dry) return false;
+  if (mapperPasses_ > 0 && !mapperHeld_) return false;  // S4a: a monitor while the global mapper owns the map
   if (fixScale || fixGravity) scaleSigma_ = fixScale ? sS : std::min(scaleSigma_, sS);
   if (!fixScale && !fixGravity) return false;
   if (!tightlyCoupled()) {
@@ -937,6 +939,24 @@ void Vio::transform(const Transform& T) {
   for (TimedPose& f : frames_) {
     f.pose.R = f.pose.R * T.R.t();
     f.pose.t *= T.s;
+  }
+}
+
+void Vio::mapperApplied(double s, const cv::Matx33d& R, const cv::Vec3d& t, const cv::Vec3d& g, int passes) {
+  mapperPasses_ = passes;
+  const cv::Matx33d sR = R * s;
+  g_ = g;
+  gNav_ = R * gNav_;
+  anchor_.R = R * anchor_.R;
+  anchor_.p = sR * anchor_.p + t;
+  anchor_.v = sR * anchor_.v;
+  velFix_.R = R * velFix_.R;
+  velFix_.p = sR * velFix_.p + t;
+  velFix_.v = sR * velFix_.v;
+  velVar_ *= s * s;
+  for (TimedPose& f : frames_) {
+    f.pose.R = f.pose.R * R.t();
+    f.pose.t = s * f.pose.t - f.pose.R * t;
   }
 }
 

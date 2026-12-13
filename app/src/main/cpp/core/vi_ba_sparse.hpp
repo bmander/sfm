@@ -6,8 +6,8 @@
 // sliding window (n ~ 140) and impossible for a whole map (n = 15 per keyframe: 15,000 at 1000
 // keyframes is 1.8 GB per matrix and ~1e12 flops per factorisation).
 //
-// Not used by the scanner yet (S0 of the streaming whole-scene design measures it; S4a's mapper
-// is to adopt it). The app's build does not compile it.
+// Used by S4a's global mapper (mapper.hpp, off by default: Config::mapper); the window bundle
+// adjustment keeps vi_ba.cpp.
 #pragma once
 
 #include <string>

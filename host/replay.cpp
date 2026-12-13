@@ -219,6 +219,7 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   for (int i = 0; i < 5; i++) cfg.distortion[i] = q.distortion[i];
   cfg.focusDiopters = q.focusDiopters;
   cfg.focalLengthMm = q.focalLengthMm;
+  cfg.readoutS = q.readoutS;
   sfm::Scanner scanner(q.K, q.size, cfg);
   synth::ImuFeeder feeder(q.imu, q.td, false, 1);
 
@@ -1077,7 +1078,7 @@ bool loadPhone(const std::string& dir, Sequence& q) {
     return K;
   };
   // frame_meta.csv: focus distance, lens state and (newer recordings) the per-frame calibration.
-  std::vector<double> focusAll;
+  std::vector<double> focusAll, skewAll;
   std::vector<std::vector<double>> perFrame[2];  // [0] lens moving, [1] at rest: fx fy cx cy k1 k2 k3 p1 p2
   {
     std::ifstream fm(dir + "/frame_meta.csv");
@@ -1108,6 +1109,7 @@ bool loadPhone(const std::string& dir, Sequence& q) {
       };
       double x;
       if (num("focus_distance_diopters", &x)) focusAll.push_back(x);
+      if (num("rolling_shutter_skew_ns", &x) && x > 0) skewAll.push_back(x * 1e-9);
       if (!haveCal) continue;
       std::vector<double> r(9);
       bool ok = true;
@@ -1180,6 +1182,7 @@ bool loadPhone(const std::string& dir, Sequence& q) {
   if (!cal["focal_length_mm"].empty()) q.focalLengthMm = cal["focal_length_mm"][0];
   if (!cal["focus_distance_diopters"].empty()) q.focusDiopters = cal["focus_distance_diopters"][0];
   else if (!focusAll.empty()) q.focusDiopters = median(focusAll);
+  if (!skewAll.empty()) q.readoutS = median(skewAll);
   if (q.focusDiopters > 0 && q.focalLengthMm > 0)
     std::printf("lens focus %.2f dpt, focal length %.2f mm\n", q.focusDiopters, q.focalLengthMm);
   if (q.frameGeometry == "raw") {
