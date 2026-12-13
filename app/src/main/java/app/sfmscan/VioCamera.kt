@@ -369,6 +369,19 @@ object VioCamera {
         line("lens_pose_translation", floats(c.get(CameraCharacteristics.LENS_POSE_TRANSLATION)))
         line("lens_pose_rotation", floats(c.get(CameraCharacteristics.LENS_POSE_ROTATION)))  // quaternion x y z w
         line("physical_camera_ids", c.physicalCameraIds.takeIf { it.isNotEmpty() }?.joinToString(" "))
+        // Exposure and gain (see Exposure.kt): what a capped exposure can be traded against.
+        line("sensitivity_range", c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { "${it.lower} ${it.upper}" })
+        line("max_analog_sensitivity", c.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY))
+        line("exposure_time_range_ns", c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { "${it.lower} ${it.upper}" })
+        line("max_frame_duration_ns", c.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION))
+        line("available_ae_modes", ints(c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)))
+        line("available_ae_antibanding_modes", ints(c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)))
+        line("available_scene_modes", ints(c.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)))
+        line(
+            "available_ae_priority_modes",
+            if (Build.VERSION.SDK_INT >= 36) ints(c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)) ?: "not_reported"
+            else "api_${Build.VERSION.SDK_INT}",
+        )
         return sb.toString()
     }
 }
@@ -412,6 +425,13 @@ class FrameMeta(
     val intrinsics: FloatArray? = null,
     val distortion: FloatArray? = null,
     val poseTranslation: FloatArray? = null,
+    // Exposure control (see Exposure.kt): the exposure time the request asked for when the app
+    // held it (AE off, or AE exposure-time priority), else null; the AE mode and AE priority mode
+    // the result reports; the camera's flicker reading (0 none, 1 50 Hz, 2 60 Hz).
+    val exposureCapNs: Long? = null,
+    val aeMode: Int? = null,
+    val aePriorityMode: Int? = null,
+    val sceneFlicker: Int? = null,
 ) {
     fun csvRow(sb: StringBuilder) {
         fun f(v: Any?) {
@@ -426,6 +446,7 @@ class FrameMeta(
         for (i in 0 until 5) f(intrinsics?.getOrNull(i))
         for (i in 0 until 5) f(distortion?.getOrNull(i))
         for (i in 0 until 3) f(poseTranslation?.getOrNull(i))
+        f(exposureCapNs); f(aeMode); f(aePriorityMode); f(sceneFlicker)
         sb.append('\n')
     }
 
@@ -438,7 +459,9 @@ class FrameMeta(
             // Appended later (existing readers index the columns above): per-capture lens calibration.
             "lens_intrinsic_fx,lens_intrinsic_fy,lens_intrinsic_cx,lens_intrinsic_cy,lens_intrinsic_s," +
             "lens_distortion_k1,lens_distortion_k2,lens_distortion_k3,lens_distortion_p1,lens_distortion_p2," +
-            "lens_pose_tx,lens_pose_ty,lens_pose_tz"
+            "lens_pose_tx,lens_pose_ty,lens_pose_tz," +
+            // Appended later: exposure control.
+            "exposure_cap_ns,ae_mode,ae_priority_mode,scene_flicker"
 
         /** Timestamp-only row for a recorded frame whose capture result never arrived. */
         fun missingRow(tNs: Long, sb: StringBuilder) {
@@ -490,7 +513,20 @@ class FrameMeta(
                 intrinsics = lens(CaptureResult.LENS_INTRINSIC_CALIBRATION),
                 distortion = lens(CaptureResult.LENS_DISTORTION),
                 poseTranslation = lens(CaptureResult.LENS_POSE_TRANSLATION),
+                exposureCapNs = heldExposure(result),
+                aeMode = pick(CaptureResult.CONTROL_AE_MODE),
+                aePriorityMode = if (Build.VERSION.SDK_INT >= 36) pick(CaptureResult.CONTROL_AE_PRIORITY_MODE) else null,
+                sceneFlicker = pick(CaptureResult.STATISTICS_SCENE_FLICKER),
             )
+        }
+
+        /** The exposure time the app held in this capture's request (AE off or exposure-time priority), else null. */
+        private fun heldExposure(result: TotalCaptureResult): Long? {
+            val req = result.request
+            val held = req.get(CaptureRequest.CONTROL_AE_MODE) == CaptureRequest.CONTROL_AE_MODE_OFF ||
+                (Build.VERSION.SDK_INT >= 36 &&
+                    req.get(CaptureRequest.CONTROL_AE_PRIORITY_MODE) == CaptureRequest.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)
+            return if (held) req.get(CaptureRequest.SENSOR_EXPOSURE_TIME) else null
         }
     }
 }
