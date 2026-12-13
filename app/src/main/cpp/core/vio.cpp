@@ -8,6 +8,7 @@
 
 #include <opencv2/calib3d.hpp>
 
+#include "imu_log.hpp"
 #include "vi_init.hpp"
 #include "vi_time_offset.hpp"
 
@@ -20,10 +21,9 @@ namespace {
 constexpr double kMaxLinkS = 2.5;
 // A gap between samples longer than this breaks a link: the data is missing, not late (phones
 // deliver at 100-400 Hz).
-constexpr double kMaxGapS = 0.05;
+constexpr double kMaxGapS = Vio::kLinkMaxGapS;
 // A link may hold the newest sample this long past its end (one or two sample periods), so the
-// newest keyframe is usually linked at once instead of at the next frame.
-constexpr double kLinkHoldS = 0.01;
+// newest keyframe is usually linked at once instead of at the next frame: Vio::kLinkHoldS.
 // A link whose samples have not arrived this long after its end is given up.
 constexpr double kLinkWaitS = 1.0;
 // Prediction may hold the newest sample this long past the data, for late delivery.
@@ -366,6 +366,55 @@ void Vio::completeLinks(double tFrame) {
       if (debug_) std::printf("vio: link %d-%d broken (samples never arrived)\n", k, k + 1);
     }
   }
+}
+
+Vio::LinkCheck Vio::checkLinks(const ImuLog& log) const {
+  LinkCheck c;
+  auto maxAbs = [](const auto& A, const auto& B) {
+    double m = 0;
+    for (int i = 0; i < A.rows * A.cols; i++) m = std::max(m, std::abs(A.val[i] - B.val[i]));
+    return m;
+  };
+  for (const Keyframe& k : kf) {
+    if (k.link != Keyframe::kValid) continue;
+    const ImuPreintegration& a = k.next;
+    c.links++;
+    ImuPreintegration b;
+    if (!b.integrate(log.samples(a.t0(), a.t1(), 0.02), a.t0(), a.t1(), cfg_, a.linBg(), a.linBa(), kLinkHoldS, kMaxGapS)) {
+      c.failed++;
+      continue;
+    }
+    cv::Vec3d rv;
+    cv::Rodrigues(cv::Matx33d(a.dR().t() * b.dR()), rv);
+    const double rot = cv::norm(rv);
+    const double vel = cv::norm(a.dV() - b.dV()), pos = cv::norm(a.dP() - b.dP());
+    const double jac = std::max({maxAbs(a.JRg(), b.JRg()), maxAbs(a.JVg(), b.JVg()), maxAbs(a.JVa(), b.JVa()),
+                                 maxAbs(a.JPg(), b.JPg()), maxAbs(a.JPa(), b.JPa())});
+    const double cov = maxAbs(a.cov(), b.cov());
+    const bool same = a.dR() == b.dR() && a.dV() == b.dV() && a.dP() == b.dP() && jac == 0 && cov == 0;
+    if (same) {
+      c.identical++;
+    } else {
+      // Where the samples first differ (both carry ends interpolated at t0 and t1).
+      const std::vector<ImuSample>&S = a.storedSamples(), &F = b.storedSamples();
+      size_t i = 0;
+      while (i < S.size() && i < F.size() && S[i].t == F[i].t && S[i].gyro == F[i].gyro && S[i].accel == F[i].accel) i++;
+      const double tDiff = i < S.size() ? S[i].t : (i < F.size() ? F[i].t : a.t1());
+      const double span = a.t1() - tDiff;
+      c.endSpan = std::max(c.endSpan, span);
+      if (span <= kLinkHoldS + 0.011) c.newestEnd++;
+      else c.interior++;
+      if (std::getenv("SFM_IMULOG_CHECK")[0] == '2')
+        std::printf("imulog link %d: [%.4f, %.4f] %zu/%zu samples, first difference at %.4f (%.1f ms before the end)\n",
+                    (int)(&k - kf.data()), a.t0(), a.t1(), S.size(), F.size(), tDiff, 1e3 * span);
+    }
+    c.maxRotRad = std::max(c.maxRotRad, rot);
+    c.maxVel = std::max(c.maxVel, vel);
+    c.maxPos = std::max(c.maxPos, pos);
+    c.maxJac = std::max(c.maxJac, jac);
+    c.maxCov = std::max(c.maxCov, cov);
+  }
+  return c;
 }
 
 void Vio::relinearize(int a, int b) {
