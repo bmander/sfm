@@ -1343,6 +1343,7 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
   lastAcceptT_ = r.t;
   lastAcceptFrame_ = f.idx;
   pathSinceAccept_ = 0;
+  haveLastC_ = false;  // the path restarts at the relocalised pose, not the pre-loss one
   out->frame = r.frame;
   out->t = r.t;
   out->P = r.P;
