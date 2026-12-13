@@ -39,7 +39,8 @@ Scene makeScene(unsigned seed);
 //              x walls carry one mural, the x = +2 one turned 180 degrees about the vertical axis,
 //              so a camera at turned(P) = (-x, -y, z) sees what it sees at P; no sofa, shelf or
 //              cabinet; one panel of its own texture 15 cm in front of the x = -2 mural (y in
-//              [-0.55, -0.02], z in [0.5, 1.22]) that the twin wall lacks.
+//              [-0.55, -0.02], z in [0.5, 1.22]) that the twin wall lacks; two boxes in front of the
+//              x = -2 mural near y = -1.5, and their 180-degree twins near y = +1.5.
 // Scene ids 1-4 (0 is makeScene's desk scene).
 enum RoomVariant { kRoom = 1, kRoomBlank = 2, kRoomTrap = 3, kRoomTwin = 4 };
 Scene makeRoomScene(int variant, unsigned seed);

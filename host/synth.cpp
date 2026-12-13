@@ -168,6 +168,15 @@ Scene makeRoomScene(int variant, unsigned seed) {
     // [0.5, 1.22]: from station T3 (x = -1, facing -x) it covers one image quadrant. Its twin
     // place on the x = +W wall is bare mural.
     s.faces.push_back({cv::Vec3d(-W + 0.15, -0.02, 0.5), cv::Vec3d(0, -0.53, 0), cv::Vec3d(0, 0, 0.72), makeTexture(512, 48, rng)});
+    // Depth in front of the mural at station T2 (y = -1.5), and the same boxes turned 180 degrees
+    // in front of the twin wall: a flat wall alone leaves the inertial alignment waiting.
+    std::vector<cv::Mat> boxTex;
+    for (int i = 0; i < 5; i++) boxTex.push_back(makeTexture(512, 48, rng));
+    for (int st = 0; st < 2; st++) {
+      const double m = st ? -1 : 1;
+      addBoxTex(s, cv::Vec3d(m * -1.75, m * -1.75, 0.95), cv::Vec3d(0.15, 0.15, 0.25), st ? 180 : 0, boxTex);
+      addBoxTex(s, cv::Vec3d(m * -1.6, m * -1.25, 1.5), cv::Vec3d(0.12, 0.12, 0.12), 20 + (st ? 180 : 0), boxTex);
+    }
   }
   if (variant != kRoomTrap) addBox(s, cv::Vec3d(-0.6, -1.6, 0.15), cv::Vec3d(0.2, 0.15, 0.15), 30, rng);
   const cv::Mat plain(64, 64, CV_8UC3, cv::Scalar(150, 152, 155));
