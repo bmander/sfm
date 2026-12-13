@@ -4,7 +4,7 @@
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //                            [--drift RATE SEED] [--split-points FILE K]
-//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D]
+//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -85,6 +85,9 @@ int runMapperPassTool(int argc, char** argv) {
   // --drop-points FILE: lines "<dump point index> <0|1>", points labelled 1 are left out of the
   // job; --drop-random N SEED: N points chosen at random are left out (the control).
   std::string dropPath;
+  // --euroc-ref DIR (a EuRoC sequence folder): gravity against DIR/../openvins_gt/SEQ.csv, the
+  // replay's reference and method (eval::evalMetric), with scale and rigid RMSE against the truth.
+  std::string eurocDir;
   int labelCol = 0;  // --label-col N: which label column of a label file (0: the last)
   // --gauge A|B|C|D: keyframe 0's velocity and biases. C (the default, MapperOptions'): velocity
   // free, biases under the window's prior; A: both held (the pre-ruling gauge); B: velocity free,
@@ -109,6 +112,7 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--imu-noise" && i + 1 < argc) imuScale = std::atof(argv[++i]);
     else if (a == "--truth-audit") truthAudit = true;
     else if (a == "--label-col") labelCol = next();
+    else if (a == "--euroc-ref" && i + 1 < argc) eurocDir = argv[++i];
     else if (a == "--gauge" && i + 1 < argc) {
       gauge = argv[++i][0];
       if (gauge < 'A' || gauge > 'D') {
@@ -157,6 +161,82 @@ int runMapperPassTool(int argc, char** argv) {
   for (const auto& s : d.gyro) log.addGyro(s.t, s.v);
   for (const auto& s : d.accel) log.addAccel(s.t, s.v);
 
+  std::vector<cv::Vec3d> refUp;  // per dump keyframe, camera axes (zero: no reference)
+  if (!eurocDir.empty()) {
+    std::string seq = eurocDir;
+    while (!seq.empty() && seq.back() == '/') seq.pop_back();
+    const size_t sl = seq.find_last_of('/');
+    const std::string refPath = (sl == std::string::npos ? std::string(".") : seq.substr(0, sl)) + "/openvins_gt/" +
+                                seq.substr(sl + 1) + ".csv";
+    // First camera frame at t = 10 s (the replay's base), with the time column read exactly.
+    long long base = 0;
+    {
+      std::ifstream f(seq + "/mav0/cam0/data.csv");
+      std::string line;
+      while (std::getline(f, line))
+        if (!line.empty() && line[0] != '#') {
+          base = std::atoll(line.c_str()) - 10000000000ll;
+          break;
+        }
+    }
+    cv::Matx33d R_BC;
+    {
+      std::ifstream f(seq + "/mav0/cam0/sensor.yaml");
+      std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      const size_t at = all.find("data:", all.find("T_BS"));
+      std::string nums = all.substr(all.find('[', at) + 1);
+      for (char& c : nums)
+        if (c == ',' || c == ']' || c == '\n') c = ' ';
+      std::stringstream ss(nums);
+      double T[16];
+      for (double& v : T) ss >> v;
+      R_BC = cv::Matx33d(T[0], T[1], T[2], T[4], T[5], T[6], T[8], T[9], T[10]);
+    }
+    struct G {
+      double t;
+      cv::Vec4d q;  // w x y z, unit
+    };
+    auto rotOf = [](cv::Vec4d q) {
+      q *= 1 / cv::norm(q);
+      const double w = q[0], qx = q[1], qy = q[2], qz = q[3];
+      return cv::Matx33d(1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - w * qz), 2 * (qx * qz + w * qy),
+                         2 * (qx * qy + w * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - w * qx),
+                         2 * (qx * qz - w * qy), 2 * (qy * qz + w * qx), 1 - 2 * (qx * qx + qy * qy));
+    };
+    std::vector<G> rg;
+    std::ifstream f(refPath);
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      std::vector<std::string> c;
+      std::stringstream ss(line);
+      std::string x;
+      while (std::getline(ss, x, ',')) c.push_back(x);
+      if (c.size() < 8) continue;
+      cv::Vec4d q(std::atof(c[4].c_str()), std::atof(c[5].c_str()), std::atof(c[6].c_str()), std::atof(c[7].c_str()));
+      if (!(cv::norm(q) > 0)) continue;
+      rg.push_back({(std::atoll(c[0].c_str()) - base) * 1e-9, q * (1 / cv::norm(q))});
+    }
+    int nr = 0;
+    for (const auto& k : d.kfs) {
+      cv::Vec3d u(0, 0, 0);
+      auto it = std::upper_bound(rg.begin(), rg.end(), k.t, [](double a, const G& b) { return a < b.t; });
+      if (it != rg.begin() && it != rg.end() && it->t - (it - 1)->t <= 0.2) {
+        // Interpolated on SO(3) (normalised linear quaternion blend: the 20 Hz steps are small).
+        const G& a = *(it - 1);
+        const G& b = *it;
+        const double w = (k.t - a.t) / (b.t - a.t);
+        const cv::Vec4d qb = a.q.dot(b.q) < 0 ? -b.q : b.q;
+        const cv::Matx33d R_WC = rotOf((1 - w) * a.q + w * qb) * R_BC;
+        u = R_WC.t() * cv::Vec3d(0, 0, 1);
+        nr++;
+      }
+      refUp.push_back(u);
+    }
+    std::printf("gravity reference %s: %zu rows, %d of %zu keyframes covered\n", refPath.c_str(), rg.size(), nr,
+                d.kfs.size());
+  }
+
   sfm::MapperJob job0;
   job0.ks = (int)d.kfs.size() - 1;
   job0.td = d.td;
@@ -174,7 +254,9 @@ int runMapperPassTool(int argc, char** argv) {
   job0.imu.gyroBiasWalk *= imuScale;
   job0.imu.accelBiasWalk *= imuScale;
   job0.imu.gravity = d.gravity;
-  job0.gravity = cv::Vec3d(0, 0, -d.gravity);
+  // The scanner's job carries Vio's gravity; the dump's window gravity is the nearest record of it.
+  job0.gravity = cv::norm(d.windowGravity) > 1 ? d.windowGravity * (d.gravity / cv::norm(d.windowGravity))
+                                               : cv::Vec3d(0, 0, -d.gravity);
   for (const auto& k : d.kfs) job0.kfs.push_back({k.t, k.pose, k.v, k.bg, k.ba, k.hasState});
   // Label files: "<point index> <label> [<label> ...]" per line; --label-col picks the label
   // column (1 = the first after the index; 0, the default, = the last).
@@ -466,13 +548,15 @@ int runMapperPassTool(int argc, char** argv) {
                 100 * (f.scale - 1), f.tiltDeg, tilt, g.pass ? "pass" : "REJECT: ", g.reason.c_str());
     // Against the dump's truth poses, when every keyframe has one: the camera centres' median
     // error after a similarity alignment (the suite's "cam" column), for the dump and the pass.
-    bool all = !d.kfs.empty();
-    for (const auto& k : d.kfs) all = all && k.hasTruth;
-    if (all) {
+    // (Keyframes without a truth pose are left out.)
+    int withTruth = 0;
+    for (const auto& k : d.kfs) withTruth += k.hasTruth;
+    if (withTruth >= 3) {
       double lastScaleErr = 0;
       auto camMed = [&](const std::vector<sfm::Pose>& ps) {
         std::vector<cv::Vec3d> e, t;
         for (size_t i = 0; i < ps.size(); i++) {
+          if (!d.kfs[i].hasTruth) continue;
           e.push_back(ps[i].center());
           t.push_back(d.kfs[i].truth.center());
         }
@@ -487,6 +571,30 @@ int runMapperPassTool(int argc, char** argv) {
       const double cd = camMed(dumpPoses), sd = lastScaleErr, cp = camMed(r.poses), sp = lastScaleErr;
       std::printf("  against truth: camera median after similarity: dump %.2f mm, pass %.2f mm; scale (estimated / true - 1, "
                   "keyframe centres): dump %+.3f%%, pass %+.3f%%\n", cd, cp, sd, sp);
+      if (!refUp.empty()) {
+        auto metric = [&](const std::vector<sfm::Pose>& ps, const cv::Vec3d& gModel) {
+          std::vector<cv::Vec3d> e, t, u;
+          std::vector<sfm::Pose> P;
+          for (size_t i = 0; i < ps.size() && i < refUp.size(); i++) {
+            if (cv::norm(refUp[i]) < 0.5 || !d.kfs[i].hasTruth) continue;
+            e.push_back(ps[i].center());
+            t.push_back(d.kfs[i].truth.center());
+            u.push_back(refUp[i]);
+            P.push_back(ps[i]);
+          }
+          const eval::Similarity S = eval::align(e, t, true);
+          std::vector<double> err;
+          for (size_t i = 0; i < e.size(); i++) err.push_back(cv::norm(S.apply(e[i]) - t[i]));
+          const eval::MetricEval me = eval::evalMetric(e, t, P, -gModel * (1 / cv::norm(gModel)), u);
+          std::printf("%s scale error %+.2f%%, gravity error %.2f deg, rigid RMSE %.1f mm, similarity RMSE %.1f mm;",
+                      "", me.scaleErrPct, me.gravDeg, me.ateRmseMm, 1000 * eval::rms(err));
+        };
+        std::printf("  metric (EuRoC; gravity against OpenVINS): dump");
+        metric(dumpPoses, job0.gravity);
+        std::printf(" pass");
+        metric(r.poses, r.gravity);
+        std::printf("\n");
+      }
       if (!r.bg.empty() && !r.ba.empty())
         std::printf("  kf 0 biases: dump bg (%+.5f %+.5f %+.5f) ba (%+.4f %+.4f %+.4f); pass bg (%+.5f %+.5f %+.5f) ba "
                     "(%+.4f %+.4f %+.4f)\n", d.kfs[0].bg[0], d.kfs[0].bg[1], d.kfs[0].bg[2], d.kfs[0].ba[0], d.kfs[0].ba[1],
