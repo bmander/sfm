@@ -142,6 +142,33 @@ void addFactorBlocks(BlockSystem& H, Eigen::VectorXd& b, const std::vector<SegV>
 
 }  // namespace
 
+std::vector<cv::Vec2d> viReprojResiduals(const ViBAProblem& p, const ViRollingShutter* rs) {
+  Factors f;
+  f.R_cb = toE(p.imu.R_cam_imu);
+  f.p_cb = toE(p.imu.p_cam_imu);
+  std::vector<NavState> X(p.kfs.size());
+  std::vector<BodyCamera> cams(p.kfs.size());
+  for (size_t k = 0; k < p.kfs.size(); k++) {
+    cv::Matx33d R;
+    cv::Vec3d t;
+    bodyFromCameraPose(p.kfs[k].pose, p.imu, &R, &t);
+    X[k].R = toE(R);
+    X[k].p = toE(t);
+    X[k].v = toE(p.kfs[k].v);
+    cams[k] = bodyCamera(f.R_cb, f.p_cb, X[k].R, X[k].p);
+  }
+  std::vector<cv::Vec2d> out(p.obs.size(), cv::Vec2d(NAN, NAN));
+  BodyCamera tmp;
+  for (size_t i = 0; i < p.obs.size(); i++) {
+    const BAObs& o = p.obs[i];
+    Vec2 r;
+    if (reprojFactor(p.K, obsCamera(rs, f, X, cams, o, i, &tmp), toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
+                     &r, nullptr, nullptr))
+      out[i] = cv::Vec2d(r[0], r[1]);
+  }
+  return out;
+}
+
 ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs, ViLeverArm* lever) {
   VIBA_CLOCK(tSetup0);
   ViBAResult res;

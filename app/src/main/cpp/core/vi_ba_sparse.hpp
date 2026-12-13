@@ -36,4 +36,9 @@ struct ViLeverArm {
 ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs = nullptr,
                                 ViLeverArm* lever = nullptr);
 
+// Reprojection residual (predicted minus observed, pixels) of every observation of p at its
+// current state, through the rolling-shutter model when given; NaN where the point is behind
+// the camera. For diagnostics (sfm_vitime --residuals).
+std::vector<cv::Vec2d> viReprojResiduals(const ViBAProblem& p, const ViRollingShutter* rs = nullptr);
+
 }  // namespace sfm
