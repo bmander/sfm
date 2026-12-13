@@ -13,6 +13,7 @@
 #include "dense.hpp"
 #include "eval.hpp"
 #include "imusim.hpp"
+#include "revisit.hpp"
 #include "trajectory.hpp"
 
 namespace {
@@ -390,6 +391,54 @@ int selfCheck(int argc, char** argv) {
     check(!threw, what);
     ok = run(0.02, 0.05, xyz, threw);  // even the far end (1800 px) is past it
     check(!threw && !ok, "whole range past the canvas edge: no exception, pair skipped");
+  }
+
+  std::printf("\nS4a revisit detector (core/revisit.hpp) on a hand-built map\n");
+  {
+    // 60 keyframes along x looking at a wall of points 2 m ahead: 0-29 go out, 30-59 come back
+    // over the same places. Each keyframe sees the wall points within 1.5 m of its x (its view). The return
+    // leg either re-observes the outbound points (associated) or has its own copies (not).
+    auto build = [](bool shareIds, sfm::RevisitInput* in) {
+      in->K.fx = in->K.fy = 400;
+      in->K.cx = 319.5;
+      in->K.cy = 239.5;
+      in->size = cv::Size(640, 480);
+      const int nw = 120;
+      for (int copy = 0; copy < 2; copy++)
+        for (int q = 0; q < nw; q++) in->X.push_back(cv::Vec3d(-0.5 + 3.5 * q / (nw - 1), 0.3 * ((q * 7) % 5 - 2), 2.0));
+      for (int k = 0; k < 60; k++) {
+        const double x = k < 30 ? 0.1 * k : 0.1 * (59 - k);
+        sfm::Pose P;
+        P.t = cv::Vec3d(-x, 0, 0);  // R = I: camera at (x, 0, 0) looking along +z
+        in->poses.push_back(P);
+        std::vector<int> ids;
+        for (int q = 0; q < nw; q++)
+          if (std::abs(in->X[q][0] - x) < 1.5) ids.push_back(k < 30 || shareIds ? q : q + nw);
+        in->points.push_back(ids);
+      }
+    };
+    sfm::RevisitInput un, as;
+    build(false, &un);
+    build(true, &as);
+    const sfm::RevisitReport ru = sfm::detectRevisits(un), ra = sfm::detectRevisits(as);
+    char what[200];
+    std::snprintf(what, sizeof what, "return leg on its own points: %d unassociated, %d associated pairs, refused",
+                  ru.unassociated, ru.associated);
+    check(ru.unassociated >= 3 && ru.associated == 0 && ru.refuse, what);
+    std::snprintf(what, sizeof what, "return leg on the outbound points: %d associated, %d unassociated, eligible", ra.associated,
+                  ra.unassociated);
+    check(ra.associated == ru.unassociated && ra.unassociated == 0 && !ra.refuse, what);
+    bool near24 = true;
+    for (const auto& p : ru.pairs) near24 = near24 && p.j - p.i > 24 && p.distance < 1.0;
+    check(near24, "every pair is more than 24 keyframes apart and within half the 2 m depth");
+    sfm::RevisitInput turned = un;
+    for (int k = 30; k < 60; k++) {
+      const double a = 50 * CV_PI / 180;  // the return leg looks 50 deg away: no pair
+      const cv::Vec3d C = turned.poses[k].center();
+      turned.poses[k].R = cv::Matx33d(std::cos(a), 0, -std::sin(a), 0, 1, 0, std::sin(a), 0, std::cos(a));
+      turned.poses[k].t = -(turned.poses[k].R * C);
+    }
+    check(sfm::detectRevisits(turned).pairs.empty(), "return leg looking 50 deg away: no pair (axis limit 40 deg)");
   }
 
   std::printf("\n%s\n", failures ? "SELF-CHECK FAILED" : "self-check passed");

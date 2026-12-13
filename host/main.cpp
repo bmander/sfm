@@ -10,6 +10,7 @@
 //   sfm_host measure DATASET PICKS  tape-measured lengths against the reconstruction (measure.cpp)
 //   sfm_host mapstats DUMP          statistics of a map dump (SFM_DUMPMAP; mapstats.cpp)
 //   sfm_host xpass DUMP DATASET ... cross-pass point association on a dump (xpass.cpp)
+//   sfm_host revisit DUMP           S4a's unassociated-revisit detector on a dump (revisit_tool.cpp)
 //
 // Synthetic run options:
 //   --out DIR          cloud.ply, view_side.png, view_top.png, trajectory_est/true.txt
@@ -68,6 +69,7 @@ int runViCheck(int argc, char** argv);
 int runMeasure(int argc, char** argv);
 int runMapStats(int argc, char** argv);
 int runXPass(int argc, char** argv);
+int runRevisit(int argc, char** argv);
 
 int main(int argc, char** argv) {
   if (argc > 1) {
@@ -80,6 +82,7 @@ int main(int argc, char** argv) {
     if (cmd == "measure") return runMeasure(argc, argv);
     if (cmd == "mapstats") return runMapStats(argc, argv);
     if (cmd == "xpass") return runXPass(argc, argv);
+    if (cmd == "revisit") return runRevisit(argc, argv);
   }
   scenario::Spec s;
   scenario::Options o;

@@ -16,13 +16,14 @@ endif()
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs video calib3d)
 
 set(CORE ${CMAKE_CURRENT_LIST_DIR}/../app/src/main/cpp/core)
-add_library(sfm_core STATIC ${CORE}/ba.cpp ${CORE}/dense.cpp ${CORE}/scanner.cpp ${CORE}/vio.cpp)
+add_library(sfm_core STATIC ${CORE}/ba.cpp ${CORE}/dense.cpp ${CORE}/scanner.cpp ${CORE}/vio.cpp ${CORE}/revisit.cpp)
 target_include_directories(sfm_core PUBLIC ${CORE})
 target_link_libraries(sfm_core PUBLIC sfm_inertial ${OpenCV_LIBS})
 target_compile_options(sfm_core PRIVATE -Wall -Wextra)
 
 add_executable(sfm_host main.cpp synth.cpp trajectory.cpp imusim.cpp eval.cpp scenario.cpp selfcheck.cpp
-               suite.cpp replay.cpp vicheck.cpp measure.cpp calba.cpp mapdump.cpp mapdump_scan.cpp mapstats.cpp xpass.cpp)
+               suite.cpp replay.cpp vicheck.cpp measure.cpp calba.cpp mapdump.cpp mapdump_scan.cpp mapstats.cpp xpass.cpp
+               revisit_tool.cpp)
 target_link_libraries(sfm_host PRIVATE sfm_core)
 target_compile_options(sfm_host PRIVATE -Wall -Wextra)
 
