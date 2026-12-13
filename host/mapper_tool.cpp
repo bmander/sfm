@@ -4,7 +4,7 @@
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //                            [--drift RATE SEED] [--split-points FILE K]
-//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR]
+//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR] [--drift-calib FILE] [--drift-cap CAP] [--drift-along SIGN]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -88,6 +88,16 @@ int runMapperPassTool(int argc, char** argv) {
   // --euroc-ref DIR (a EuRoC sequence folder): gravity against DIR/../openvins_gt/SEQ.csv, the
   // replay's reference and method (eval::evalMetric), with scale and rigid RMSE against the truth.
   std::string eurocDir;
+  // --drift-calib FILE: before any --truth-obs replacement, the unlabelled (label 0) points' drift
+  // against truth: per observation, its residual against the true projection (point triangulated
+  // through the true poses) minus the track's first one; per-axis RMS by keyframe age, less the
+  // two detections' noise (2 sigma^2, sigma from the first observations); and the --drift rate
+  // (px per dump frame, per axis) that fits it by least squares.
+  std::string calibPath;
+  double driftCap = 1e30;
+  // --drift-along SIGN: the drift points along (+1) or against (-1, a lag) the track's own image
+  // motion (its first to last true projection) instead of a random direction (0, the default).
+  double driftAlong = 0;  // --drift-cap CAP: the drift stops growing at CAP px per axis RMS
   int labelCol = 0;  // --label-col N: which label column of a label file (0: the last)
   // --gauge A|B|C|D: keyframe 0's velocity and biases. C (the default, MapperOptions'): velocity
   // free, biases under the window's prior; A: both held (the pre-ruling gauge); B: velocity free,
@@ -113,6 +123,9 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--truth-audit") truthAudit = true;
     else if (a == "--label-col") labelCol = next();
     else if (a == "--euroc-ref" && i + 1 < argc) eurocDir = argv[++i];
+    else if (a == "--drift-calib" && i + 1 < argc) calibPath = argv[++i];
+    else if (a == "--drift-cap" && i + 1 < argc) driftCap = std::atof(argv[++i]);
+    else if (a == "--drift-along" && i + 1 < argc) driftAlong = std::atof(argv[++i]);
     else if (a == "--gauge" && i + 1 < argc) {
       gauge = argv[++i][0];
       if (gauge < 'A' || gauge > 'D') {
@@ -381,7 +394,11 @@ int runMapperPassTool(int argc, char** argv) {
       std::fprintf(stderr, "mapperpass: the dump has no truth pose for every keyframe\n");
       return 1;
     }
-    if (all && (truthAudit || truthObs >= 0)) {
+    if (!calibPath.empty() && !all) {
+      std::fprintf(stderr, "mapperpass: --drift-calib needs a truth pose for every keyframe\n");
+      return 1;
+    }
+    if (all && (truthAudit || truthObs >= 0 || !calibPath.empty())) {
       const sfm::Intrinsics& K = job0.K;
       auto project = [&](const sfm::Pose& P, const cv::Vec3d& X, cv::Point2d& uv) {
         const cv::Vec3d c = P.R * X + P.t;
@@ -430,6 +447,78 @@ int runMapperPassTool(int argc, char** argv) {
         Xt[j] = X;
         ok[j] = 1;
       }
+      if (!calibPath.empty()) {
+        std::vector<char> lab(d.pts.size(), 0);
+        readLabels(calibPath, lab);
+        const int nb = 6;
+        const char* ageName[nb] = {"0", "1", "2-4", "5-9", "10-19", "20+"};
+        auto bin = [](int a) { return a == 0 ? 0 : a == 1 ? 1 : a <= 4 ? 2 : a <= 9 ? 3 : a <= 19 ? 4 : 5; };
+        double s0 = 0, n0 = 0, dd[nb] = {}, df2[nb] = {}, nn[nb] = {};
+        std::vector<std::pair<int, double>> obsDf;  // (age bin, frames since first) per observation
+        size_t used = 0;
+        for (size_t j = 0; j < job0.X.size(); j++) {
+          if (!ok[j] || lab[job0.pointId[j]]) continue;
+          std::vector<std::pair<int, cv::Point2f>> ob = job0.obs[j];
+          std::sort(ob.begin(), ob.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+          cv::Point2d uv;
+          if (ob.size() < 2 || !project(d.kfs[ob[0].first].truth, Xt[j], uv)) continue;
+          const cv::Vec2d r0(ob[0].second.x - uv.x, ob[0].second.y - uv.y);
+          s0 += r0.dot(r0);
+          n0 += 2;
+          used++;
+          for (size_t i = 1; i < ob.size(); i++) {
+            if (!project(d.kfs[ob[i].first].truth, Xt[j], uv)) continue;
+            const cv::Vec2d r(ob[i].second.x - uv.x - r0[0], ob[i].second.y - uv.y - r0[1]);
+            const int b = bin(ob[i].first - ob[0].first);
+            const double df = d.kfs[ob[i].first].frame - d.kfs[ob[0].first].frame;
+            dd[b] += r.dot(r);
+            df2[b] += 2 * df * df;
+            nn[b] += 2;
+            obsDf.push_back({b, df});
+          }
+        }
+        const double sig2 = s0 / std::max(1.0, n0);
+        // Weighted least squares over ages 1+ of the per-axis mean square difference against
+        // frames since the first observation: msd_b = a + rate^2 * rms(df)_b^2, a = the two
+        // detections' noise (2 sigma_d^2, fitted, not taken from the first residuals, which carry
+        // the triangulation through the drifting track).
+        double S = 0, Sx = 0, Sy = 0, Sxx = 0, Sxy = 0, msd[nb] = {}, dfr[nb] = {};
+        for (int b = 1; b < nb; b++) {
+          if (nn[b] < 1) continue;
+          msd[b] = dd[b] / nn[b];
+          dfr[b] = std::sqrt(df2[b] / nn[b]);
+          const double w = nn[b], x = dfr[b] * dfr[b], y = msd[b];
+          S += w, Sx += w * x, Sy += w * y, Sxx += w * x * x, Sxy += w * x * y;
+        }
+        const double c = (S * Sxy - Sx * Sy) / std::max(1e-12, S * Sxx - Sx * Sx), a0 = (Sy - c * Sx) / std::max(1e-12, S);
+        const double rate = std::sqrt(std::max(0.0, c));
+        std::printf("drift calibration on %zu unlabelled points: first-observation residual %.3f px per axis; fit: "
+                    "detection sigma %.3f px per axis, drift rate %.5f px per dump frame per axis\n  age: obs, frames since "
+                    "first (RMS), RMS difference from the first observation per axis, fit",
+                    used, std::sqrt(sig2), std::sqrt(std::max(0.0, a0 / 2)), rate);
+        for (int b = 1; b < nb; b++)
+          if (nn[b] >= 1)
+            std::printf("; %s: %.0f, %.1f, %.3f, %.3f", ageName[b], nn[b] / 2, dfr[b], std::sqrt(msd[b]),
+                        std::sqrt(std::max(0.0, a0 + c * dfr[b] * dfr[b])));
+        std::printf("\n");
+        // The capped drift --drift RATE SEED --drift-cap CAP injects: per axis min(RATE df, CAP)
+        // RMS. Grid fit of (RATE, CAP) to the per-axis RMS difference by age (no detection noise).
+        double best = 1e30, bR = 0, bC = 0;
+        for (double R = 0.002; R <= 0.08; R += 0.0005)
+          for (double C = 0.2; C <= 4.0; C += 0.02) {
+            double m[nb] = {}, e = 0;
+            for (const auto& q : obsDf) m[q.first] += std::pow(std::min(R * q.second, C), 2);
+            for (int b = 1; b < nb; b++)
+              if (nn[b] >= 1) e += nn[b] * std::pow(std::sqrt(m[b] / (nn[b] / 2)) - std::sqrt(msd[b]), 2);
+            if (e < best) best = e, bR = R, bC = C;
+          }
+        double m[nb] = {};
+        for (const auto& q : obsDf) m[q.first] += std::pow(std::min(bR * q.second, bC), 2);
+        std::printf("  capped fit: --drift %.4f SEED --drift-cap %.2f; per age", bR, bC);
+        for (int b = 1; b < nb; b++)
+          if (nn[b] >= 1) std::printf(" %s: %.3f (data %.3f)", ageName[b], std::sqrt(m[b] / (nn[b] / 2)), std::sqrt(msd[b]));
+        std::printf("\n");
+      }
       if (truthObs >= 0) {
         cv::RNG rng(4242);
         size_t replaced = 0, dropped = 0;
@@ -444,7 +533,16 @@ int runMapperPassTool(int argc, char** argv) {
           // since the track's first observation (per-axis RMS rate driftRate px/frame).
           cv::RNG tr(driftSeed * 1000003u + (unsigned)job0.pointId[j]);
           const double ang = tr.uniform(0.0, 2 * CV_PI), mag = driftRate * std::sqrt(2.0);
-          const cv::Vec2d u(std::cos(ang), std::sin(ang));
+          cv::Vec2d u(std::cos(ang), std::sin(ang));
+          if (driftAlong != 0 && ok[j]) {
+            int ka = 1 << 30, kb = -1;
+            for (const auto& o : job0.obs[j]) ka = std::min(ka, o.first), kb = std::max(kb, o.first);
+            cv::Point2d pa, pb;
+            if (project(d.kfs[ka].truth, Xt[j], pa) && project(d.kfs[kb].truth, Xt[j], pb)) {
+              const cv::Vec2d m(pb.x - pa.x, pb.y - pa.y);
+              if (cv::norm(m) > 1e-9) u = m * (driftAlong / cv::norm(m));
+            }
+          }
           for (auto& o : job0.obs[j]) {
             cv::Point2d uv;
             if (!ok[j] || !project(d.kfs[o.first].truth, Xt[j], uv)) {
@@ -452,8 +550,9 @@ int runMapperPassTool(int argc, char** argv) {
               continue;
             }
             const double df = d.kfs[o.first].frame - f0;
-            o.second = cv::Point2f((float)(uv.x + mag * df * u[0] + rng.gaussian(truthObs)),
-                                   (float)(uv.y + mag * df * u[1] + rng.gaussian(truthObs)));
+            const double dm = std::min(mag * df, driftCap * std::sqrt(2.0));
+            o.second = cv::Point2f((float)(uv.x + dm * u[0] + rng.gaussian(truthObs)),
+                                   (float)(uv.y + dm * u[1] + rng.gaussian(truthObs)));
             replaced++;
           }
         }
