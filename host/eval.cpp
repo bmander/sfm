@@ -236,6 +236,7 @@ void orthoViews(const sfm::Snapshot& snap, const std::vector<cv::Vec3d>& path, c
   const cv::Vec3d e2 = up.cross(e1);
   const cv::Vec3d c(snap.center[0], snap.center[1], snap.center[2]);
   double ext = 2.5 * snap.radius;
+  const std::vector<sfm::Vertex> cloud = sfm::worldPoints(snap);
   for (const cv::Vec3d& p : path) ext = std::max(ext, 1.1 * std::max(std::abs((p - c).dot(e1)), std::abs((p - c).dot(e2))));
   for (int view = 0; view < 2; view++) {
     const cv::Size size(900, view == 0 ? 900 : 600);
@@ -249,8 +250,7 @@ void orthoViews(const sfm::Snapshot& snap, const std::vector<cv::Vec3d>& path, c
     };
     cv::Mat img(size, CV_8UC3, cv::Scalar(30, 30, 30));
     cv::Mat zb(size, CV_32F, cv::Scalar(1e9f));
-    if (snap.points)
-      for (const sfm::Vertex& v : *snap.points) {
+    for (const sfm::Vertex& v : cloud) {
         double z;
         const cv::Point2d p = map(cv::Vec3d(v.x, v.y, v.z), z);
         const int x = (int)std::lround(p.x), y = (int)std::lround(p.y);

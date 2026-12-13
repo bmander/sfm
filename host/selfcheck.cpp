@@ -4,6 +4,8 @@
 // dead reckoning drifts, which is what a visual blackout costs.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <string>
 #include <algorithm>
 #include <vector>
@@ -13,6 +15,7 @@
 #include "dense.hpp"
 #include "eval.hpp"
 #include "imusim.hpp"
+#include "scenario.hpp"
 #include "trajectory.hpp"
 
 namespace {
@@ -390,6 +393,148 @@ int selfCheck(int argc, char** argv) {
     check(!threw, what);
     ok = run(0.02, 0.05, xyz, threw);  // even the far end (1800 px) is past it
     check(!threw && !ok, "whole range past the canvas edge: no exception, pair skipped");
+  }
+
+  // Dense chunks (S1): what a viewer builds from a snapshot's chunks and float matrices is the
+  // cloud savePly writes, and a transform of the map moves the matrices only. A short gentle run
+  // reaches Metric (so the map has been transformed already); then the map is transformed once
+  // more by hand.
+  std::printf("\n8. Dense chunks and the viewer\n");
+  {
+    const std::string exe = argv[0];
+    const size_t slash = exe.find_last_of('/');
+    const std::string cache = (slash == std::string::npos ? std::string(".") : exe.substr(0, slash)) + "/frame-cache";
+    scenario::Spec spec;
+    spec.name = "selfcheck-chunks";
+    scenario::Options o;
+    o.cacheDir = cache;
+    o.verbose = false;
+    scenario::ensureFrames(spec, cache, false);
+    char what[240];
+    o.atEnd = [&](sfm::Scanner& sc) {
+      // The viewer's arithmetic: float model matrix times float vertex, as the vertex shader does.
+      auto viewerCloud = [](const sfm::Snapshot& sn) {
+        std::vector<cv::Vec3f> out;
+        if (sn.points)
+          for (const sfm::Vertex& v : *sn.points) out.emplace_back(v.x, v.y, v.z);
+        for (const sfm::DenseChunk& c : sn.dense) {
+          const float* m = c.model;
+          for (const sfm::Vertex& v : *c.v)
+            out.emplace_back(m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12], m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13],
+                             m[2] * v.x + m[6] * v.y + m[10] * v.z + m[14]);
+        }
+        return out;
+      };
+      auto readPly = [](const std::string& path, std::vector<cv::Vec3f>& pts) {
+        std::ifstream f(path, std::ios::binary);
+        std::string line;
+        size_t n = 0;
+        while (std::getline(f, line) && line != "end_header")
+          if (line.rfind("element vertex ", 0) == 0) n = std::stoul(line.substr(15));
+        pts.resize(n);
+        for (size_t i = 0; i < n; i++) {
+          char b[15];
+          if (!f.read(b, 15)) return false;
+          std::memcpy(&pts[i][0], b, 12);
+        }
+        return true;
+      };
+      // Largest |a - b| / (|b| + 1 m) over the cloud; -1 if the counts differ.
+      auto worst = [](const std::vector<cv::Vec3f>& a, const std::vector<cv::Vec3f>& b) {
+        if (a.size() != b.size()) return -1.0;
+        double w = 0;
+        for (size_t i = 0; i < a.size(); i++)
+          w = std::max(w, cv::norm(cv::Vec3d(a[i]) - cv::Vec3d(b[i])) / (cv::norm(cv::Vec3d(b[i])) + 1));
+        return w;
+      };
+      auto hash = [](const std::vector<sfm::Vertex>& v) {
+        uint64_t h = 1469598103934665603ull;
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(v.data());
+        for (size_t i = 0; i < v.size() * sizeof(sfm::Vertex); i++) h = (h ^ p[i]) * 1099511628211ull;
+        return h;
+      };
+      auto epochsAgree = [](const sfm::Snapshot& sn) {
+        for (const sfm::DenseChunk& c : sn.dense)
+          if (c.epoch != sn.mapEpoch) return false;
+        return true;
+      };
+      // The live pose relative to the newest keyframe, from the snapshot's frustum.
+      auto liveRel = [&](const sfm::Snapshot& sn, sfm::Pose& rel) {
+        sfm::Pose live;
+        const auto kfs = sc.keyframePoses();
+        if (kfs.empty() || !eval::livePose(sn, live)) return false;
+        const sfm::Pose& K = kfs.back().second;
+        rel.R = live.R * K.R.t();
+        rel.t = live.t - rel.R * K.t;
+        return true;
+      };
+      auto plyCheck = [&](const sfm::Snapshot& sn, const char* when) {
+        const std::string path = cache + "/selfcheck-chunks.ply";
+        std::vector<cv::Vec3f> ply;
+        const bool ok = sc.savePly(path) && readPly(path, ply);
+        std::remove(path.c_str());
+        const double w = ok ? worst(viewerCloud(sn), ply) : -1;
+        std::snprintf(what, sizeof what, "%s: viewer cloud from %zu chunk matrices vs savePly, %zu points: worst %.2g of |X| + 1 m",
+                      when, sn.dense.size(), ply.size(), w);
+        check(ok && w >= 0 && w <= 1e-5, what);
+      };
+
+      const auto s0 = sc.snapshot();
+      size_t frozen = 0;
+      for (const sfm::DenseChunk& c : s0->dense) frozen += c.v.use_count() > 1;
+      std::snprintf(what, sizeof what, "end of the run: metric %d, map transformed %llu times, %zu dense chunks, %d dense points",
+                    (int)s0->metric, (unsigned long long)s0->mapEpoch, s0->dense.size(), s0->numDense);
+      check(s0->metric && s0->mapEpoch > 0 && s0->dense.size() > 10 && s0->numDense > 0, what);
+      check(epochsAgree(*s0), "(1) every chunk's matrix belongs to the snapshot's map epoch");
+      plyCheck(*s0, "before");
+
+      std::vector<std::pair<const void*, uint64_t>> before;
+      for (const sfm::DenseChunk& c : s0->dense) before.emplace_back(c.v.get(), hash(*c.v));
+      sfm::Pose rel0, rel1;
+      const bool haveRel0 = liveRel(*s0, rel0);
+      const std::vector<cv::Vec3f> view0 = viewerCloud(*s0);
+
+      const double sT = 1.05;
+      const cv::Matx33d RT = synth::expSO3(cv::Vec3d(0.1, -0.05, 0.15));
+      sc.testTransform(sT, RT);
+      const auto s1 = sc.snapshot();
+      std::snprintf(what, sizeof what, "transform s %.2f, %.1f deg: map epoch %llu -> %llu, poses version %llu -> %llu", sT,
+                    synth::angleDeg(RT), (unsigned long long)s0->mapEpoch, (unsigned long long)s1->mapEpoch,
+                    (unsigned long long)s0->posesVersion, (unsigned long long)s1->posesVersion);
+      check(s1->mapEpoch == s0->mapEpoch + 1 && s1->posesVersion != s0->posesVersion, what);
+      check(epochsAgree(*s1), "(1) after it, every chunk's matrix belongs to the new epoch");
+
+      bool same = s1->dense.size() == s0->dense.size(), versions = same;
+      size_t changedBytes = 0;
+      for (size_t i = 0; same && i < s1->dense.size(); i++) {
+        const sfm::DenseChunk &a = s0->dense[i], &b = s1->dense[i];
+        if (a.keyframe != b.keyframe || b.v.get() != before[i].first || hash(*b.v) != before[i].second) same = false;
+        if (a.version != b.version) {
+          versions = false;
+          changedBytes += b.v->size() * sizeof(sfm::Vertex);
+        }
+      }
+      std::snprintf(what, sizeof what, "(3) %zu chunks (%zu shared with the map) keep their vectors and bytes across it", s1->dense.size(), frozen);
+      check(same, what);
+      std::snprintf(what, sizeof what, "no chunk changes version: %zu dense bytes for a viewer to upload", changedBytes);
+      check(versions && changedBytes == 0, what);
+
+      const bool haveRel1 = liveRel(*s1, rel1);
+      const double dRot = haveRel0 && haveRel1 ? synth::angleDeg(rel1.R * rel0.R.t()) : -1;
+      const double dT = haveRel0 && haveRel1 ? cv::norm(rel1.t - sT * rel0.t) : -1;
+      std::snprintf(what, sizeof what, "(2) live camera relative to the newest keyframe: %.4f deg, %.4f mm off (translation x s)", dRot,
+                    1000 * dT);
+      check(haveRel0 && haveRel1 && dRot < 5e-3 && dT < 1e-4 * (1 + cv::norm(rel0.t)), what);
+
+      // The viewer's cloud moves with the map: X' = s R X.
+      std::vector<cv::Vec3f> moved;
+      for (const cv::Vec3f& X : view0) moved.push_back(cv::Vec3f(sT * (RT * cv::Vec3d(X))));
+      const double w = worst(viewerCloud(*s1), moved);
+      std::snprintf(what, sizeof what, "viewer cloud after it is s R times the one before: worst %.2g of |X| + 1 m", w);
+      check(w >= 0 && w <= 1e-5, what);
+      plyCheck(*s1, "after");
+    };
+    scenario::run(spec, o);
   }
 
   std::printf("\n%s\n", failures ? "SELF-CHECK FAILED" : "self-check passed");

@@ -1256,8 +1256,8 @@ int runMeasure(int argc, char** argv) {
   replayHooks().atEnd = [&](const sfm::Scanner& s, const std::map<int, int>&) {
     for (const auto& kf : s.keyframePoses()) kfFinal[kf.first] = kf.second;
     const auto snap = s.snapshot();
-    if (singleView && snap->points)
-      for (const auto& v : *snap->points) mapPts.emplace_back(v.x, v.y, v.z);
+    if (singleView)
+      for (const auto& v : sfm::worldPoints(*snap)) mapPts.emplace_back(v.x, v.y, v.z);
     metricEnd = snap->metric;
     inertialEnd = s.status().inertial;
     ended = true;
