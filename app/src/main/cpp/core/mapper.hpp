@@ -34,6 +34,12 @@
 namespace sfm {
 
 struct MapperOptions {
+  // Keyframe 0's velocity and biases held with its pose (the gauge needs only the pose: gravity
+  // is fixed, scale is left to the IMU). Held, its velocity anchors the map's scale at the start's.
+  bool fixFirstState = true;
+  // With fixFirstState off: a prior on keyframe 0's biases at the start's values, these sigmas
+  // (rad/s, m/s^2; 0: none).
+  double firstBiasSigmaG = 0, firstBiasSigmaA = 0;
   int maxIterations = 8;
   double maxLinkS = 2.5;      // until amendment 2's measured L replaces it
   double maxImuGapS = 0.05;   // a link over a raw-IMU gap longer than this is dropped

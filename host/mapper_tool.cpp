@@ -4,7 +4,7 @@
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //                            [--drift RATE SEED] [--split-points FILE K]
-//                            [--start-scale E] [--tight] [--label-col N]
+//                            [--start-scale E] [--tight] [--label-col N] [--free-v0] [--bias-prior SG SA]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -85,7 +85,9 @@ int runMapperPassTool(int argc, char** argv) {
   // --drop-points FILE: lines "<dump point index> <0|1>", points labelled 1 are left out of the
   // job; --drop-random N SEED: N points chosen at random are left out (the control).
   std::string dropPath;
-  int labelCol = 0;  // --label-col N: which label column of a label file (0: the last)
+  int labelCol = 0;
+  bool freeV0 = false;
+  double biasSigG = 0, biasSigA = 0;  // --bias-prior SG SA: with --free-v0, a prior on kf 0's biases  // --free-v0: keyframe 0's velocity and biases estimated (MapperOptions::fixFirstState off)  // --label-col N: which label column of a label file (0: the last)
   // --split-points FILE K: points labelled 1 are split into segments of at most K keyframes.
   std::string splitPath;
   int splitK = 0;
@@ -105,6 +107,11 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--imu-noise" && i + 1 < argc) imuScale = std::atof(argv[++i]);
     else if (a == "--truth-audit") truthAudit = true;
     else if (a == "--label-col") labelCol = next();
+    else if (a == "--free-v0") freeV0 = true;
+    else if (a == "--bias-prior" && i + 2 < argc) {
+      biasSigG = std::atof(argv[++i]);
+      biasSigA = std::atof(argv[++i]);
+    }
     else if (a == "--tight") {
       sfm::viBASparseStopGain() = 1e-14;  // run to the minimum (with --full for the iteration cap)
     }
@@ -251,6 +258,9 @@ int runMapperPassTool(int argc, char** argv) {
   o.huberPx = d.huberPx * 640.0 / d.width;
   o.pixelSigma = d.pixelSigma * 640.0 / d.width;
   o.crossVisitKernel = kernel;
+  o.fixFirstState = !freeV0;
+  o.firstBiasSigmaG = biasSigG;
+  o.firstBiasSigmaA = biasSigA;
   o.readoutS = readout;
   if (haveStartScale) {
     std::vector<cv::Vec3d> e, t;
@@ -466,6 +476,10 @@ int runMapperPassTool(int argc, char** argv) {
       const double cd = camMed(dumpPoses), sd = lastScaleErr, cp = camMed(r.poses), sp = lastScaleErr;
       std::printf("  against truth: camera median after similarity: dump %.2f mm, pass %.2f mm; scale (estimated / true - 1, "
                   "keyframe centres): dump %+.3f%%, pass %+.3f%%\n", cd, cp, sd, sp);
+      if (!r.bg.empty() && !r.ba.empty())
+        std::printf("  kf 0 biases: dump bg (%+.5f %+.5f %+.5f) ba (%+.4f %+.4f %+.4f); pass bg (%+.5f %+.5f %+.5f) ba "
+                    "(%+.4f %+.4f %+.4f)\n", d.kfs[0].bg[0], d.kfs[0].bg[1], d.kfs[0].bg[2], d.kfs[0].ba[0], d.kfs[0].ba[1],
+                    d.kfs[0].ba[2], r.bg[0][0], r.bg[0][1], r.bg[0][2], r.ba[0][0], r.ba[0][1], r.ba[0][2]);
     }
   };
 

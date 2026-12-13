@@ -202,7 +202,7 @@ MapperResult runMapperPass(const MapperJob& jobIn, const ImuLog& log, const Mapp
     f.ba = a.ba;
     f.inertial = a.hasState;
     f.poseFixed = k == 0;
-    f.speedBiasFixed = k == 0 || !a.hasState;
+    f.speedBiasFixed = (k == 0 && o.fixFirstState) || !a.hasState;
   }
   // IMU links: consecutive keyframes with state, complete raw IMU, span under maxLinkS.
   p.preint.resize(nK - 1);
@@ -222,6 +222,8 @@ MapperResult runMapperPass(const MapperJob& jobIn, const ImuLog& log, const Mapp
   // A state keyframe with no link on either side has nothing to hold its velocity.
   for (int k = 1; k < nK; k++)
     if (p.kfs[k].inertial && !linked[k]) p.kfs[k].speedBiasFixed = true;
+  if (!o.fixFirstState && nK > 0 && job.kfs[0].hasState && o.firstBiasSigmaG > 0 && o.firstBiasSigmaA > 0)
+    p.priors.push_back(ViPrior::biases(0, job.kfs[0].bg, job.kfs[0].ba, o.firstBiasSigmaG, o.firstBiasSigmaA));
   p.pts = job.X;
   // Cross-visit flags: observations after the point's first visit.
   std::vector<char> flag;
