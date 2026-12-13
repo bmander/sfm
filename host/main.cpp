@@ -9,6 +9,7 @@
 //   sfm_host vicheck DIR [options]  frame-by-frame visual rotation vs gyro, gravity (vicheck.cpp)
 //   sfm_host measure DATASET PICKS  tape-measured lengths against the reconstruction (measure.cpp)
 //   sfm_host mapstats DUMP          statistics of a map dump (SFM_DUMPMAP; mapstats.cpp)
+//   sfm_host xpass DUMP DATASET ... cross-pass point association on a dump (xpass.cpp)
 //
 // Synthetic run options:
 //   --out DIR          cloud.ply, view_side.png, view_top.png, trajectory_est/true.txt
@@ -66,6 +67,7 @@ int runEuroc(int argc, char** argv);
 int runViCheck(int argc, char** argv);
 int runMeasure(int argc, char** argv);
 int runMapStats(int argc, char** argv);
+int runXPass(int argc, char** argv);
 
 int main(int argc, char** argv) {
   if (argc > 1) {
@@ -77,6 +79,7 @@ int main(int argc, char** argv) {
     if (cmd == "vicheck") return runViCheck(argc, argv);
     if (cmd == "measure") return runMeasure(argc, argv);
     if (cmd == "mapstats") return runMapStats(argc, argv);
+    if (cmd == "xpass") return runXPass(argc, argv);
   }
   scenario::Spec s;
   scenario::Options o;
