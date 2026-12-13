@@ -2344,9 +2344,10 @@ void Scanner::finish() {
       d->lastFrame.mapEpoch = d->mapEpoch;
       if (d->vio && std::getenv("SFM_MAPPER_DEBUG"))
         std::printf("mapper: %d passes, %d applied, %d rejected, %d refused; live pose against the newest keyframe moved "
-                    "at most %.2g / %.2g rad by an apply; %d un-merged points; fuzz: %d skipped, %d collected at random frames\n",
+                    "at most %.2g / %.2g rad by an apply; %d un-merged points; fuzz: %d skipped, %d collected at random frames; "
+                    "rolling-shutter readout %.2f ms\n",
                     d->mapr.passes, d->mapr.applied, d->mapr.rejected, d->mapr.refused, d->mapr.maxLiveT, d->mapr.maxLiveR,
-                    d->mapr.unmerged, d->mapr.skipped, d->mapr.fuzzCollects);
+                    d->mapr.unmerged, d->mapr.skipped, d->mapr.fuzzCollects, 1e3 * d->cfg.readoutS);
     }
     // From here the dense worker merges each result as it is ready (denseLoop); this takes those
     // already done.
