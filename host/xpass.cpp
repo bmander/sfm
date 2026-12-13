@@ -4,7 +4,7 @@
 //
 //   sfm_host xpass DUMP IMAGES (--split FRAME | --gap KF) --out OUT [--radius PX] [--max-ham H]
 //                  [--ratio R] [--min-votes N] [--max-sep MM] [--only PAIRS] [--truth-scene N]
-//                  [--euroc-undistort]
+//                  [--euroc-undistort] [--truth-triangulate [--truth-csv CSV]] [--verify [--verify-px PX]]
 //
 // IMAGES: a dataset with frames.csv (phone recordings), a frame-cache folder of NNNNNN.jpg
 // (synthetic scenes), or a EuRoC cam0 folder (data.csv, data/; with --euroc-undistort the images
@@ -19,6 +19,11 @@
 // the projection, and within --max-sep mm of the pass-1 point in 3D (default 30), are compared
 // by Hamming distance (the smallest over the pass-1 point's
 // descriptors). The best is a vote if it is <= --max-ham and < --ratio times the second best.
+// --verify adds geometric verification per later keyframe: a PnP RANSAC (--verify-px, default
+// 3) of the earlier points against the keyframe's observations of their candidates; keyframes
+// with fewer than 8 inliers (or under 20% of the candidates) give no votes, the others vote
+// through a guided search, every earlier point projected with the verified pose and matched
+// within --verify-px (Hamming and ratio tests as before, no 3D gate).
 // A pass-1 point is merged with the pass-2 point that got most of its votes when that is at least
 // --min-votes and the choice is mutual: the pass-2 point's observations join the pass-1 point's
 // (keyframes it already has are skipped), at the pass-1 point's position, and the pass-2 point
@@ -30,13 +35,17 @@
 // --truth-scene N (synthetic dumps with truth poses; the scenario's scene number, 0 = the
 // default scene): each point's true surface point is the mean of the scene raycasts through its
 // observations from the true camera poses, so a merge's true separation tells a correct merge
-// (same surface point, within a few mm) from a false one.
+// (same surface point, within a few mm) from a false one. --truth-triangulate (real recordings
+// with ground-truth poses, e.g. EuRoC): each point's true position is instead triangulated from
+// its observations through the true poses (linear, then Gauss-Newton); the pixel test below
+// applies unchanged, and its "own point" figure shows how well the truth poses fit.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <string>
@@ -48,6 +57,7 @@
 
 #include "mapdump.hpp"
 #include "synth.hpp"
+#include "trajectory.hpp"
 
 namespace {
 
@@ -89,6 +99,80 @@ bool frameFiles(const std::string& dir, std::map<int, std::string>& files) {
   return !files.empty();
 }
 
+// --truth-csv FILE (EuRoC cam0 folder as IMAGES): replaces the dump's truth poses with ones built
+// from a state_groundtruth-format CSV (e.g. OpenVINS's recomputed one) at each keyframe's camera
+// timestamp, T_WC = T_WB T_BS(cam0).
+bool truthFromCsv(const std::string& csv, const std::string& cam0, mapdump::Dump& d) {
+  std::vector<long long> camNs;
+  {
+    std::ifstream f(cam0 + "/data.csv");
+    std::string line;
+    while (std::getline(f, line))
+      if (!line.empty() && line[0] != '#') camNs.push_back(std::atoll(line.c_str()));
+  }
+  std::vector<double> Tbs;
+  {
+    std::ifstream f(cam0 + "/sensor.yaml");
+    std::string line, all;
+    while (std::getline(f, line)) all += line + " ";
+    const size_t a = all.find("T_BS"), b = all.find("data:", a), l = all.find('[', b), r = all.find(']', l);
+    if (a == std::string::npos || l == std::string::npos || r == std::string::npos) return false;
+    std::stringstream ss(all.substr(l + 1, r - l - 1));
+    std::string tok;
+    while (std::getline(ss, tok, ',')) Tbs.push_back(std::atof(tok.c_str()));
+  }
+  if (Tbs.size() != 16 || camNs.empty()) return false;
+  const cv::Matx33d R_BC(Tbs[0], Tbs[1], Tbs[2], Tbs[4], Tbs[5], Tbs[6], Tbs[8], Tbs[9], Tbs[10]);
+  const cv::Vec3d t_BC(Tbs[3], Tbs[7], Tbs[11]);
+  struct G {
+    long long t;
+    cv::Vec3d p;
+    cv::Matx33d R;
+  };
+  std::vector<G> gt;
+  std::ifstream f(csv);
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::vector<double> v;
+    std::stringstream ss(line);
+    std::string tok;
+    long long t = 0;
+    for (int c = 0; std::getline(ss, tok, ','); c++) {
+      if (c == 0) t = std::atoll(tok.c_str());
+      else v.push_back(std::atof(tok.c_str()));
+    }
+    if (v.size() < 7) continue;
+    const double n = std::sqrt(v[3] * v[3] + v[4] * v[4] + v[5] * v[5] + v[6] * v[6]);
+    const double w = v[3] / n, x = v[4] / n, y = v[5] / n, z = v[6] / n;
+    gt.push_back({t, cv::Vec3d(v[0], v[1], v[2]),
+                  cv::Matx33d(1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), 2 * (x * y + w * z),
+                              1 - 2 * (x * x + z * z), 2 * (y * z - w * x), 2 * (x * z - w * y), 2 * (y * z + w * x),
+                              1 - 2 * (x * x + y * y))});
+  }
+  int n = 0;
+  for (mapdump::Keyframe& kf : d.kfs) {
+    kf.hasTruth = false;
+    if (kf.frame < 0 || kf.frame >= (int)camNs.size()) continue;
+    const long long t = camNs[kf.frame];
+    auto it = std::upper_bound(gt.begin(), gt.end(), t, [](long long a, const G& b) { return a < b.t; });
+    if (it == gt.begin() || it == gt.end()) continue;
+    const G &a = *(it - 1), &b = *it;
+    if (b.t - a.t > 200000000LL) continue;
+    const double u = double(t - a.t) / double(b.t - a.t);
+    const cv::Matx33d R_WB = a.R * synth::expSO3(u * synth::logSO3(a.R.t() * b.R));
+    const cv::Vec3d p_WB = (1 - u) * a.p + u * b.p;
+    const cv::Matx33d R_WC = R_WB * R_BC;
+    const cv::Vec3d C = p_WB + R_WB * t_BC;
+    kf.truth.R = R_WC.t();
+    kf.truth.t = -(kf.truth.R * C);
+    kf.hasTruth = true;
+    n++;
+  }
+  std::printf("xpass: truth poses for %d of %zu keyframes from %s\n", n, d.kfs.size(), csv.c_str());
+  return n > 0;
+}
+
 bool eurocDistortion(const std::string& dir, double D[5]) {
   std::ifstream f(dir + "/sensor.yaml");
   std::string line;
@@ -114,6 +198,9 @@ int runXPass(int argc, char** argv) {
   const std::string dumpPath = argv[2], dataset = argv[3];
   std::string out;
   int split = -1, gap = -1, maxHam = 50, minVotes = 2, truthScene = -1;
+  bool truthTri = false, verify = false;
+  std::string truthCsv;
+  double verifyPx = 3.0;
   double radius = 16, ratio = 0.8, maxSep = 0.03;
   std::string only;
   bool eurocUndistort = false;
@@ -130,6 +217,10 @@ int runXPass(int argc, char** argv) {
     else if (a == "--gap") gap = std::atoi(next().c_str());
     else if (a == "--only") only = next();
     else if (a == "--truth-scene") truthScene = std::atoi(next().c_str());
+    else if (a == "--truth-triangulate") truthTri = true;
+    else if (a == "--verify") verify = true;
+    else if (a == "--truth-csv") truthCsv = next();
+    else if (a == "--verify-px") verifyPx = std::atof(next().c_str());
     else if (a == "--euroc-undistort") eurocUndistort = true;
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -145,6 +236,10 @@ int runXPass(int argc, char** argv) {
   std::map<int, std::string> files;
   if (!frameFiles(dataset, files)) {
     std::fprintf(stderr, "xpass: no frames.csv, data.csv or frame cache in %s\n", dataset.c_str());
+    return 2;
+  }
+  if (!truthCsv.empty() && !truthFromCsv(truthCsv, dataset, d)) {
+    std::fprintf(stderr, "xpass: cannot build truth poses from %s and %s\n", truthCsv.c_str(), dataset.c_str());
     return 2;
   }
   double distortion[5] = {0, 0, 0, 0, 0};
@@ -214,6 +309,92 @@ int runXPass(int argc, char** argv) {
   // True surface points (--truth-scene).
   std::vector<cv::Vec3d> trueX(N, cv::Vec3d(NAN, NAN, NAN));
   std::vector<double> trueSpread(N, NAN);
+  // Triangulation through the true poses of point p's observations whose keyframe passes `use`.
+  auto triangulate = [&](const mapdump::Point& p, const std::function<bool(int)>& use, cv::Vec3d& X,
+                         double* worstPx) {
+      std::vector<std::pair<const sfm::Pose*, cv::Point2d>> v;
+      for (size_t j = 0; j < p.kf.size(); j++)
+        if (d.kfs[p.kf[j]].hasTruth && use(p.kf[j]))
+          v.push_back({&d.kfs[p.kf[j]].truth, cv::Point2d((p.px[j].x - d.K.cx) / d.K.fx, (p.px[j].y - d.K.cy) / d.K.fy)});
+      if (v.size() < 2) return false;
+      // Linear: minimise sum |(I - b b^T)(X - C)|^2 over the rays.
+      cv::Matx33d A = cv::Matx33d::zeros();
+      cv::Vec3d rhs(0, 0, 0);
+      for (const auto& o : v) {
+        cv::Vec3d b = o.first->R.t() * cv::Vec3d(o.second.x, o.second.y, 1.0);
+        b *= 1.0 / cv::norm(b);
+        const cv::Matx33d M = cv::Matx33d::eye() - b * b.t();
+        A += M;
+        rhs += M * o.first->center();
+      }
+      if (!cv::solve(A, rhs, X, cv::DECOMP_SVD)) return false;
+      for (int it = 0; it < 5; it++) {  // Gauss-Newton on the normalised reprojection error
+        cv::Matx33d H = cv::Matx33d::zeros();
+        cv::Vec3d g(0, 0, 0);
+        bool ok = true;
+        for (const auto& o : v) {
+          const cv::Vec3d c = o.first->apply(X);
+          if (c[2] < 1e-3) {
+            ok = false;
+            break;
+          }
+          const cv::Vec2d r(c[0] / c[2] - o.second.x, c[1] / c[2] - o.second.y);
+          const cv::Matx23d Jc(1 / c[2], 0, -c[0] / (c[2] * c[2]), 0, 1 / c[2], -c[1] / (c[2] * c[2]));
+          const cv::Matx23d J = Jc * o.first->R;
+          H += J.t() * J;
+          g += J.t() * r;
+        }
+        cv::Vec3d dx;
+        if (!ok || !cv::solve(H, -g, dx, cv::DECOMP_SVD)) break;
+        X += dx;
+      }
+      double sp = 0;
+      for (const auto& o : v) {
+        const cv::Vec3d c = o.first->apply(X);
+        sp = std::max(sp, cv::norm(cv::Vec2d(d.K.fx * (c[0] / c[2] - o.second.x), d.K.fy * (c[1] / c[2] - o.second.y))));
+      }
+      if (worstPx) *worstPx = sp;
+      return true;
+  };
+  if (truthTri) {
+    std::vector<double> spreads, cross;
+    for (int i = 0; i < N; i++) {
+      cv::Vec3d X;
+      double sp;
+      if (!triangulate(d.pts[i], [](int) { return true; }, X, &sp)) continue;
+      trueX[i] = X;
+      trueSpread[i] = sp;
+      spreads.push_back(sp);
+      // Baseline for the cross-visit pixel test: points the scanner itself kept across a gap
+      // (--gap), triangulated from their early observations and checked in their late ones.
+      if (gap < 0 || kfHi[i] - kfLo[i] <= gap) continue;
+      const int lo = kfLo[i];
+      cv::Vec3d Xe;
+      if (!triangulate(d.pts[i], [&](int k) { return k <= lo + gap / 2; }, Xe, nullptr)) continue;
+      std::vector<double> e;
+      const mapdump::Point& p = d.pts[i];
+      for (size_t j = 0; j < p.kf.size(); j++) {
+        const mapdump::Keyframe& kf = d.kfs[p.kf[j]];
+        cv::Point2d uv;
+        if (p.kf[j] <= lo + gap || !kf.hasTruth || !sfm::project(d.K, kf.truth, Xe, uv)) continue;
+        e.push_back(cv::norm(uv - cv::Point2d(p.px[j])));
+      }
+      if (e.empty()) continue;
+      std::nth_element(e.begin(), e.begin() + e.size() / 2, e.end());
+      cross.push_back(e[e.size() / 2]);
+    }
+    std::sort(cross.begin(), cross.end());
+    if (!cross.empty())
+      std::printf("xpass: baseline, the scanner's own points kept across the gap (%zu): early observations' true point "
+                  "in the late true cameras p50 %.2f p90 %.2f px, over 3 px %.1f%%\n",
+                  cross.size(), cross[cross.size() / 2], cross[cross.size() * 9 / 10],
+                  100.0 * (cross.end() - std::upper_bound(cross.begin(), cross.end(), 3.0)) / cross.size());
+    std::sort(spreads.begin(), spreads.end());
+    if (!spreads.empty())
+      std::printf("xpass: points triangulated with the true poses: %zu of %d; largest reprojection error per point p50 "
+                  "%.2f p90 %.2f px\n",
+                  spreads.size(), N, spreads[spreads.size() / 2], spreads[spreads.size() * 9 / 10]);
+  }
   if (truthScene >= 0) {
     const synth::Scene scene =
         truthScene == 0 ? synth::makeScene(7) : synth::makeRoomScene(truthScene, 7);  // as scenario.cpp
@@ -246,10 +427,45 @@ int runXPass(int argc, char** argv) {
                   spreads.size(), N, 1e3 * spreads[spreads.size() / 2], 1e3 * spreads[spreads.size() * 9 / 10]);
   }
 
-  // Votes: projection search of pass-1 points into each pass-2 keyframe.
+  // Votes: projection search of earlier points into each later keyframe. best match of point i
+  // among the partners observed in keyframe k within `gate` pixels of uv (and, if sep3d > 0, that
+  // close in 3D); -1 if the Hamming / ratio tests fail.
+  auto bestMatch = [&](int i, int k, const cv::Point2d& uv, double gate, double sep3d, long* nCand) {
+    int best = 1 << 20, second = 1 << 20, bestId = -1;
+    for (int q : obsAt[k]) {
+      if (!partner(i, q)) continue;
+      const mapdump::Point& p2 = d.pts[q];
+      size_t j = 0;
+      while (p2.kf[j] != k) j++;
+      if (cv::norm(cv::Point2d(p2.px[j]) - uv) > gate || desc[q][j].empty() ||
+          (sep3d > 0 && cv::norm(p2.X - d.pts[i].X) > sep3d))
+        continue;
+      if (nCand) (*nCand)++;
+      int h = 1 << 20;
+      for (const cv::Mat& m : desc[i])
+        if (!m.empty()) h = std::min(h, hamming(m, desc[q][j]));
+      if (h < best) {
+        second = best;
+        best = h;
+        bestId = q;
+      } else if (h < second) {
+        second = h;
+      }
+    }
+    return bestId >= 0 && best <= maxHam && best < ratio * second ? bestId : -1;
+  };
+  auto obsPx = [&](int q, int k) {
+    const mapdump::Point& p2 = d.pts[q];
+    size_t j = 0;
+    while (p2.kf[j] != k) j++;
+    return cv::Point2d(p2.px[j]);
+  };
   std::map<std::pair<int, int>, int> votes;
   long tries = 0, cand = 0;
+  int kfSearched = 0, kfVerified = 0;
+  long pnpCand = 0, pnpInl = 0, guided = 0;
   for (int k = 0; k < K && only.empty(); k++) {
+    std::vector<std::pair<int, int>> m;  // (i, q) candidates in keyframe k
     for (int i = 0; i < N; i++) {
       if (!searchIn(i, k)) continue;
       cv::Point2d uv;
@@ -258,30 +474,55 @@ int runXPass(int argc, char** argv) {
           uv.y >= d.height)
         continue;
       tries++;
-      int best = 1 << 20, second = 1 << 20, bestId = -1;
-      for (int q : obsAt[k]) {
-        if (!partner(i, q)) continue;
-        const mapdump::Point& p2 = d.pts[q];
-        size_t j = 0;
-        while (p2.kf[j] != k) j++;
-        if (cv::norm(cv::Point2d(p2.px[j]) - uv) > radius || desc[q][j].empty() ||
-            cv::norm(p2.X - d.pts[i].X) > maxSep)
-          continue;
-        cand++;
-        int h = 1 << 20;
-        for (const cv::Mat& m : desc[i])
-          if (!m.empty()) h = std::min(h, hamming(m, desc[q][j]));
-        if (h < best) {
-          second = best;
-          best = h;
-          bestId = q;
-        } else if (h < second) {
-          second = h;
-        }
-      }
-      if (bestId >= 0 && best <= maxHam && best < ratio * second) votes[{i, bestId}]++;
+      const int q = bestMatch(i, k, uv, radius, maxSep, &cand);
+      if (q >= 0) m.push_back({i, q});
+    }
+    if (m.empty()) continue;
+    kfSearched++;
+    if (!verify) {
+      for (const auto& c : m) votes[c]++;
+      continue;
+    }
+    // Geometric verification: PnP RANSAC of the earlier points against this keyframe's
+    // observations of their candidates (3 px), then a guided search through the verified pose.
+    if ((int)m.size() < 8) continue;
+    std::vector<cv::Point3d> obj;
+    std::vector<cv::Point2d> img;
+    for (const auto& c : m) {
+      obj.push_back(cv::Point3d(d.pts[c.first].X));
+      img.push_back(obsPx(c.second, k));
+    }
+    cv::Mat rvec, tvec;
+    cv::Rodrigues(cv::Mat(d.kfs[k].pose.R), rvec);
+    tvec = cv::Mat(d.kfs[k].pose.t).clone();
+    std::vector<int> inl;
+    pnpCand += (long)m.size();
+    if (!cv::solvePnPRansac(obj, img, cv::Mat(d.K.K()), cv::noArray(), rvec, tvec, true, 500, (float)verifyPx, 0.999,
+                            inl, cv::SOLVEPNP_ITERATIVE) ||
+        (int)inl.size() < std::max(8, (int)(0.2 * m.size())))
+      continue;
+    kfVerified++;
+    pnpInl += (long)inl.size();
+    cv::Matx33d R;
+    cv::Rodrigues(rvec, R);
+    sfm::Pose P;
+    P.R = R;
+    P.t = cv::Vec3d(tvec.at<double>(0), tvec.at<double>(1), tvec.at<double>(2));
+    for (int i = 0; i < N; i++) {
+      if (!searchIn(i, k)) continue;
+      cv::Point2d uv;
+      if (!sfm::project(d.K, P, d.pts[i].X, uv) || uv.x < 0 || uv.y < 0 || uv.x >= d.width || uv.y >= d.height)
+        continue;
+      const int q = bestMatch(i, k, uv, verifyPx, 0, nullptr);
+      if (q < 0) continue;
+      votes[{i, q}]++;
+      guided++;
     }
   }
+  if (verify)
+    std::printf("xpass: verification: %d of %d keyframes with candidates passed PnP (%ld of %ld candidates inliers "
+                "at %.1f px); %ld guided matches\n",
+                kfVerified, kfSearched, pnpInl, pnpCand, verifyPx, guided);
 
   // Mutual majority choice.
   std::map<int, std::pair<int, int>> best1, best2;  // point -> (votes, partner)
