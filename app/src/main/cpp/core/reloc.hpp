@@ -10,9 +10,10 @@
 // neighbours, matched by Hamming distance with a ratio test across distinct map points, one
 // match per point; P3P RANSAC on the 2D-3D matches, a robust pose refinement, and single-attempt
 // checks (inlier count and ratio, spread over the image, gravity, plausible position and depth).
-// Then a projection search over the candidate keyframes' points adds matches for tracking; it
-// never decides acceptance. The caller confirms a pose over consecutive attempts against the IMU
-// (see Scanner) and then tracks it on probation.
+// Then a projection search over the candidate keyframes' points adds matches for tracking, and
+// its found share per image quadrant among the points those keyframes predict in view refuses a
+// twin (negative evidence, S2.5 review M1). The caller confirms a pose over consecutive attempts
+// against the IMU (see Scanner) and then tracks it on probation.
 //
 // Threading: one worker thread, FIFO, owns the database. Keyframes and queries are posted from
 // the tracking thread with their own copies (or reference-counted, never-written cv::Mat headers)

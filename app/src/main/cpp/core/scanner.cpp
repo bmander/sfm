@@ -1464,6 +1464,8 @@ struct Scanner::Impl {
       return false;
     }
     // S2.5 review M1: the same acceptance as the whole-map relocalisation before tracking resumes.
+    // SFM_LOCAL_RELOC_UNCHECKED (diagnosis) logs the checks but accepts as before.
+    static const bool unchecked = std::getenv("SFM_LOCAL_RELOC_UNCHECKED") != nullptr;
     std::string why;
     const std::string neg = localNegativeEvidence(T, pyr, &why);
     std::string dr;
@@ -1474,7 +1476,7 @@ struct Scanner::Impl {
     }
     std::fprintf(stderr, "local reloc frame %d (t %.3f): %zu followed, %zu inliers; %s%s; %s%s\n", frameIdx, frameT, klt,
                  tracks.size(), neg.c_str(), dr.c_str(), why.empty() ? "accepted" : "rejected: ", why.c_str());
-    if (!why.empty()) {
+    if (!why.empty() && !unchecked) {
       tracks.clear();
       curPose = before;
       return false;
