@@ -4,7 +4,10 @@
 //   sfm_vitime DUMP [--solver dense|sparse|both] [--iters N | --converge] [--prefix N]
 //                   [--window W] [--links valid|all] [--link-td final|built] [--no-gravity]
 //                   [--check] [--restart-check] [--write-tum PREFIX] [--rs SKEW_MS] [--lever X,Y,Z]
-//                   [--lever-free]
+//                   [--lever-free] [--td-add MS] [--accel-scale S] [--focal-scale S]
+// Perturbations for sensitivity tests: --td-add shifts the IMU links' time offset, --accel-scale
+// multiplies the raw accelerometer samples, --focal-scale reinterprets the observations through
+// fx, fy times S.
 //
 // Problem (default "full"): every keyframe of the dump (or the first N with --prefix), the first
 // one's pose fixed (the gauge), gravity's direction estimated (--no-gravity: fixed at -z), all
@@ -61,6 +64,7 @@ struct Options {
   std::string tumPrefix;
   bool rs = false;
   bool lever = false, leverFree = false;
+  double tdAddMs = 0, accelScale = 1, focalScale = 1;  // --td-add, --accel-scale, --focal-scale
   cv::Vec3d leverArm = cv::Vec3d(0, 0, 0);  // --lever X,Y,Z: p_cam_imu (m) in place of the dump's
   double rsSkewMs = 0;  // --rs MS: rolling-shutter readout over the image rows (sparse solver)  // --write-tum: keyframe poses before/after, as replay's trajectory.txt
 };
@@ -183,6 +187,8 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
   sfm::ViBAProblem& p = B.p;
   p = sfm::ViBAProblem();
   p.K = d.K;
+  p.K.fx *= o.focalScale;  // the observations reinterpreted through a scaled K
+  p.K.fy *= o.focalScale;
   p.imu.enabled = true;
   p.imu.R_cam_imu = d.R_cam_imu;
   p.imu.p_cam_imu = o.lever ? o.leverArm : d.p_cam_imu;
@@ -191,14 +197,15 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
   p.imu.gyroBiasWalk = d.gyroBiasWalk;
   p.imu.accelBiasWalk = d.accelBiasWalk;
   p.imu.gravity = d.gravity;
-  p.imu.timeOffset = d.td;
+  const double td = d.td + 1e-3 * o.tdAddMs;
+  p.imu.timeOffset = td;
   p.gravity = cv::Vec3d(0, 0, -d.gravity);
   p.huber = d.huberPx;
   p.pixelSigma = d.pixelSigma;
   p.refineGravity = o.gravity;
   sfm::ImuBuffer buf;
   for (const auto& s : d.gyro) buf.addGyro(s.t, s.v);
-  for (const auto& s : d.accel) buf.addAccel(s.t, s.v);
+  for (const auto& s : d.accel) buf.addAccel(s.t, s.v * o.accelScale);
   const int K = o.prefix > 0 ? std::min(o.prefix, (int)d.kfs.size()) : (int)d.kfs.size();
   std::vector<int> camOf(K, -1);
   // Nearest keyframe with a state, for the biases of those without one.
@@ -275,7 +282,7 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
   p.preint.resize(p.kfs.size() - 1);
   for (int k = kStart; k + 1 < K; k++) {
     if (!linkOk(k)) continue;
-    double t0 = d.kfs[k].t + d.td, t1 = d.kfs[k + 1].t + d.td;
+    double t0 = d.kfs[k].t + td, t1 = d.kfs[k + 1].t + td;
     if (o.builtTd && d.kfs[k].link == 2) {
       t0 = d.kfs[k].linkT0;
       t1 = d.kfs[k].linkT1;
@@ -546,6 +553,12 @@ int main(int argc, char** argv) {
     else if (a == "--write-tum") o.tumPrefix = next();
     else if (a == "--lever") {
       o.lever = std::sscanf(next().c_str(), "%lf,%lf,%lf", &o.leverArm[0], &o.leverArm[1], &o.leverArm[2]) == 3;
+    } else if (a == "--td-add") {
+      o.tdAddMs = std::atof(next().c_str());
+    } else if (a == "--accel-scale") {
+      o.accelScale = std::atof(next().c_str());
+    } else if (a == "--focal-scale") {
+      o.focalScale = std::atof(next().c_str());
     } else if (a == "--lever-free") {
       o.leverFree = true;
     } else if (a == "--rs") {
