@@ -346,6 +346,13 @@ constexpr int kTdCollectFrames = 10;
 
 void Vio::startTimeOffset(double tFrame) {
   if (frames_.size() < 60 || frames_.back().t - frames_.front().t < 3.0) return;
+  // Only on a tracked history that reaches the present. While Lost or Coasting no frame is
+  // tracked: the search would rerun every 2-10 s on the same stale frames as their IMU samples
+  // age out of the buffer, fitting a shrinking subset of old data (215133: 49 searches, all
+  // rejected, in its last 97 s Lost). Nothing else in the inertial side learns while Lost: the
+  // alignment, refinements and window adjustment (lever arm, biases, gravity, scale) run at
+  // keyframes, the velocity update and the scanner's rotation predictors on tracked frames.
+  if (tFrame - frames_.back().t > 0.5) return;
   // Every 2 s until two estimates agree, then every 10 s (auto-exposure drifts it a little).
   const double every = tdAgreed_ >= 2 ? 10.0 : 2.0;
   if (tFrame - lastTdRun_ < every) return;
@@ -470,6 +477,8 @@ ViInitOptions Vio::options(double depthMetres) const {
     o.leverArmSigma = 0.05 * (leverAdopted_ ? 0.4 : 1.0);
     o.leverArmSigmaAxial = 0.005;
   }
+  static const bool links = std::getenv("SFM_VIO_LINKS") != nullptr;
+  o.linkResiduals = debug_ && links;
   return o;
 }
 
@@ -784,6 +793,19 @@ bool Vio::useRefinement(Transform* T) {
                 : fixGravity           ? "gravity used"
                                        : why.c_str(),
                 ms);
+  // SFM_VIO_LINKS (with SFM_VIO_DEBUG): where the refinement's misfit sits, per keyframe pair:
+  // chi2 of the rotation, velocity and position rows of its preintegration residual (3 dof each,
+  // so about 3 when the pair fits its noise model).
+  if (debug_ && r.solved && (int)r.linkChi2.size() == b - a) {
+    cv::Vec3d sum(0, 0, 0);
+    for (const cv::Vec3d& c : r.linkChi2) sum += c;
+    std::printf("vio: refine kf %d-%d links (kf, t, dt, chi2 rot vel pos):", a, b);
+    for (int k = a; k < b; k++) {
+      const cv::Vec3d& c = r.linkChi2[k - a];
+      std::printf(" %d %.2f %.2f %.1f %.1f %.1f;", k, kf[k].t, kf[k + 1].t - kf[k].t, c[0], c[1], c[2]);
+    }
+    std::printf(" mean %.1f %.1f %.1f\n", sum[0] / (b - a), sum[1] / (b - a), sum[2] / (b - a));
+  }
   // A wrong Metric claim. The jump rule above never applies a 10% change, so a map committed at
   // the wrong scale could not be repaired by refinement. A solved refinement with its halves
   // checked that finds the scale 10% or more off, by over 5 sigma (sigma at least what the
@@ -867,6 +889,13 @@ void Vio::transform(const Transform& T) {
     f.pose.R = f.pose.R * T.R.t();
     f.pose.t *= T.s;
   }
+}
+
+size_t Vio::memoryBytes() const {
+  size_t n = kf.capacity() * sizeof(Keyframe) + frames_.size() * sizeof(TimedPose);
+  for (const Keyframe& k : kf) n += k.next.storedSamples().capacity() * sizeof(ImuSample);
+  std::lock_guard<std::mutex> lk(mu_);
+  return n + buf_.sampleCount() * sizeof(std::pair<double, cv::Vec3d>);
 }
 
 }  // namespace sfm

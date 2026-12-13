@@ -72,15 +72,24 @@ bool stereoDepth(const Intrinsics& K, const Pose& Pi, const Pose& Pj, const cv::
   }
 
   // Disparity d = f * B / z in the rectified pair.
+  const int block = 5;
+  // The search must fit the canvas: SGBM needs Wc - (minD + num) > block / 2. Its full mode
+  // checks that; the 3-way mode used here does not, and sizes its row buffers from
+  // Wc + min(minD, 0) - (minD + num), so a range past the canvas edge asks for a negative
+  // allocation and throws (EuRoC V1_01 at back-end delay 6: zNear from a near outlier put maxD
+  // beyond the canvas). A disparity that large is a point too near for both views to contain
+  // it, so the range is cut at the canvas; if even the far end is beyond it, the pair has no
+  // usable overlap.
+  const int maxFit = Wc - block / 2 - 1;  // largest minD + num
   int minD = (int)std::floor(f * B / zFar);
-  int maxD = (int)std::ceil(f * B / zNear);
-  int num = ((maxD - minD + 15) / 16) * 16;
-  num = std::max(num, 16);
+  int maxD = std::min((int)std::ceil(f * B / zNear), maxFit);
+  if (minD + 16 > maxFit) return false;
+  int num = std::max(((maxD - minD + 15) / 16) * 16, 16);
   if (num > maxDisparities) {  // keep the near range, drop far background
     num = maxDisparities;
     minD = maxD - num;
   }
-  const int block = 5;
+  minD = std::min(minD, maxFit - num);  // rounding num up to 16 may overshoot the canvas
   cv::Ptr<cv::StereoSGBM> sgbm =
       cv::StereoSGBM::create(minD, num, block, 8 * block * block, 32 * block * block, 1, 31, 12,
                              150, 2, cv::StereoSGBM::MODE_SGBM_3WAY);

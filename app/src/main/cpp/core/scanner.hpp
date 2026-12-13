@@ -190,6 +190,10 @@ struct Config {
   int baWindow = 8;
   int baIterations = 6;
   bool dense = true;
+  // Each keyframe's dense result is merged into the map a fixed number of frames after the
+  // keyframe. true: wait for it there if it is not ready (reproducible clouds; the host harness).
+  // false (the app): merge it at the first frame it is ready, never stalling the camera.
+  bool denseWait = false;
   int maxDisparities = 192;
   double denseDepthTolerance = 0.025;  // relative depth agreement between two keyframes' stereo
   // Lens focus at capture, for the record (logged; the scanner does not use them). The
@@ -281,6 +285,9 @@ class Scanner {
     std::vector<std::pair<int, cv::Point2f>> obs;
   };
   std::vector<MapObservation> mapObservations() const;
+  // Where the scanner's heap goes, one line per holder (bytes, and per keyframe / per dense
+  // point), for profiling long scans. Any thread; takes the map lock.
+  std::string memoryReport() const;
 
  private:
   struct Impl;

@@ -170,6 +170,7 @@ Result run(const Spec& s, const Options& o) {
 
   sfm::Config cfg;
   cfg.dense = s.dense;
+  cfg.denseWait = true;  // reproducible clouds (see Config::denseWait)
   cfg.imu.enabled = s.imu;
   {
     // Extrinsics as given to the scanner: the truth, optionally off by a fixed small rotation

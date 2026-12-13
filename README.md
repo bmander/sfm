@@ -129,7 +129,7 @@ Environment variables, read once. None changes what the app does: the app never 
 
 | Variable | Effect |
 |---|---|
-| `SFM_VIO_DEBUG=1` | Logs every alignment, refinement (with why it was or was not used), VI-BA solve and velocity update. |
+| `SFM_VIO_DEBUG=1` | Logs every alignment, refinement (with why it was or was not used), VI-BA solve, velocity update and map transform (reason, scale, cumulative scale since the first keyframes). |
 | `SFM_TRACK_DEBUG=1`, `SFM_RELOC_DEBUG=1` | Log tracking and relocalisation. |
 | `SFM_VIO_REFDRY=1` | Refinements are computed and logged but never applied: the map's own scale, measured locally. |
 | `SFM_VIO_REFKFS=N` | Refinement window of N keyframes (default 40). A short one, with REFDRY, maps local scale drift. |
@@ -146,6 +146,8 @@ Environment variables, read once. None changes what the app does: the app never 
 | `SFM_REPLAY_REALTIME=1`, `SFM_REPLAY_EVERY=N` | replay: feed at recorded times; status every N frames. |
 | `SFM_REPLAY_PLANECHECK="A B x0,y0,x1,y1 ..."` | replay: a plane fitted to the map's points inside the box in keyframe A; the homography it induces warps A onto B, and the remaining image shifts (phase correlation) show where the map disagrees with the images. |
 | `SFM_REPLAY_PLANEVIEW=PREFIX` | replay, with PLANECHECK: a 1 mm/px top-down view of that plane from keyframe A, `PREFIX_kfA.png`. |
+| `SFM_REPLAY_SCALETIME=1` | replay/measure, Metric runs: per 10-keyframe run, the spread of the final map's keyframe centres over that of the live poses at their own frames: how the map's scale there changed after that time (times the final map's tape error, scale against the tape over time). |
+| `SFM_REPLAY_MEMORY=1` | replay: with every 30 s segment line, malloc's bytes in use and the scanner's heap by holder, per keyframe and per dense point (`Scanner::memoryReport`). The segment line's footprint is the process's physical footprint; its resident size also counts freed pages macOS keeps as reusable. |
 | `SFM_REPLAY_REVISIT=1` | replay: keyframe pairs at least 20 s apart that the map puts within 0.5 m and 25 deg; the map's relative pose scored against ORB matches (rotation, translation direction, epipolar distance). |
 | `SFM_HARNESS_PRETEND_METRIC=1` | scenarios: score the visual result as Metric (tests the harness). |
 
@@ -167,9 +169,12 @@ adb logcat -s sfmscan
 - The output is a point cloud, not a mesh.
 - Scale needs motion: about 0.2 m/s^2 of hand acceleration for a few seconds before Metric.
 - Scale accuracy on the Pixel desk recording is about 1% against tape, but runs that differ only
-  in back-end timing (collected 2, 4 or 6 frames after the keyframe) give -3.1 / -0.9 / +1.1%. On
-  EuRoC V1_01 the scale error is about -2% and gravity about 2 degrees, and the same timing
-  changes spread the ATE over 80-110 mm.
+  in back-end timing (collected 2, 4 or 6 frames after the keyframe) give +0.0 / +0.5 / -1.1%
+  (173213 and 173318: 1.5 and 2.6 points apart). The timing moves the keyframes, and scale is
+  set by a few discrete events: the alignment (1-4% apart between runs whose keyframes differ)
+  and each refinement that clears 3 sigma on its own; a residual under 3 sigma (1.5-3%) is never
+  corrected, and nothing averages the proposals. On EuRoC V1_01 the scale error is about -2% and
+  gravity about 2 degrees, and the same timing changes spread the ATE over 80-110 mm.
 - Tracking lost to blur or a blank wall is not recovered once the camera has moved on:
   relocalisation only tries near the last keyframe (phone3 215133 lost the last 150 s of a
   5.8-minute room scan this way).

@@ -52,6 +52,7 @@
 
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #endif
 
 namespace {
@@ -196,6 +197,7 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
 
   sfm::Config cfg;
   cfg.dense = o.dense;
+  cfg.denseWait = true;  // reproducible clouds (see Config::denseWait)
   cfg.imu = q.noise;
   cfg.imu.enabled = o.imu && !q.imu.gyro.empty() && !q.imu.accel.empty();
   cfg.imu.R_cam_imu = q.R_cam_imu;
@@ -244,12 +246,26 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
     int k0 = -1, k1 = -1, frames = 0;
   } coast;
   std::map<int, int> frameOf;  // scanner frame index -> dataset frame
+  std::map<int, std::pair<cv::Vec3d, bool>> liveAt;  // scanner frame index -> live centre, metric
   // Per 30 s of video: cost, states and map size (long recordings: does anything grow?).
   struct Segment {
     double t0 = -1;
     std::vector<double> ms, kfMs;
     int tracking = 0, coasting = 0, lost = 0, metric = 0, tracks = 0;
   } seg;
+  // The process's physical footprint (what the OS charges it, as Activity Monitor's "Memory"):
+  // dirty and compressed pages. The resident size also counts pages of freed large blocks that
+  // macOS malloc has marked reusable but the kernel has not yet taken back (1 GB of 2.1 on
+  // 215133 at 180 s), so it is not a measure of what the scanner holds.
+  auto footprintMb = []() -> double {
+#ifdef __APPLE__
+    task_vm_info_data_t info;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) == KERN_SUCCESS)
+      return info.phys_footprint / 1048576.0;
+#endif
+    return -1;
+  };
   auto residentMb = []() -> double {
 #ifdef __APPLE__
     mach_task_basic_info info;
@@ -329,6 +345,11 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
         }
       }
     }
+    // The pose this frame was given at its own time, for the scale-over-time table below.
+    {
+      const sfm::FramePose fp = scanner.framePose();
+      if (fp.source == sfm::PoseSource::Vision) liveAt[fp.frame] = {fp.pose.center(), fp.metric};
+    }
     // Live level: the true up (ground truth, else the phone's gravity sensor) against the map's
     // up (+z) and against the window's gravity, both through this frame's pose, per quarter.
     {
@@ -374,11 +395,20 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
         const auto sn = scanner.snapshot();
         std::printf("segment t %6.1f-%6.1f: %d frames, ms mean %.1f p95 %.1f (keyframe frames %zu, mean %.1f max %.1f); "
                     "tracking %d coasting %d lost %d, Metric %d; tracks/frame %.0f; total kf %d, mapped %d, sparse %d, "
-                    "dense %d; resident %.0f MB\n",
+                    "dense %d; footprint %.0f MB (resident %.0f)\n",
                     seg.t0 - t0, q.frameT[k] - t0, nf, mean(all), all.empty() ? 0.0 : all[(size_t)(0.95 * (all.size() - 1))],
                     seg.kfMs.size(), mean(seg.kfMs), seg.kfMs.empty() ? 0.0 : *std::max_element(seg.kfMs.begin(), seg.kfMs.end()),
                     seg.tracking, seg.coasting, seg.lost, seg.metric, nf ? (double)seg.tracks / nf : 0.0, st.keyframes,
-                    st.mapped, sn ? sn->numSparse : -1, sn ? sn->numDense : -1, residentMb());
+                    st.mapped, sn ? sn->numSparse : -1, sn ? sn->numDense : -1, footprintMb(), residentMb());
+        if (std::getenv("SFM_REPLAY_MEMORY")) {
+#ifdef __APPLE__
+          malloc_statistics_t ms;
+          malloc_zone_statistics(nullptr, &ms);
+          std::printf("malloc: in use %.0f MB, held by the allocator %.0f MB\n", ms.size_in_use / 1048576.0,
+                      ms.size_allocated / 1048576.0);
+#endif
+          std::printf("%s", scanner.memoryReport().c_str());
+        }
         seg = Segment();
       }
     }
@@ -400,6 +430,33 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   scanner.waitIdle();
   const auto snap = scanner.snapshot();
   const auto kfs = scanner.keyframePoses();
+  // Map scale over time without picks: each keyframe's centre as the live pose put it at its own
+  // frame (in the map as it was then) against its centre in the final map, over runs of 10
+  // keyframes. The ratio of their spreads about their means is how much bigger the final map is
+  // than the map was at that time, there; multiplied by the final map's scale against a tape it
+  // gives that time's scale against the tape. Printed once Metric (live poses in metres).
+  if (std::getenv("SFM_REPLAY_SCALETIME") && snap->metric) {
+    std::printf("map scale over time (final map / live map at the time, 10-keyframe runs, step 5):\n");
+    for (size_t a = 0; a + 10 <= kfs.size(); a += 5) {
+      std::vector<cv::Vec3d> L, F;
+      for (size_t b = a; b < a + 10; b++) {
+        const auto it = liveAt.find(kfs[b].first);
+        if (it == liveAt.end() || !it->second.second) continue;
+        L.push_back(it->second.first);
+        F.push_back(kfs[b].second.center());
+      }
+      if (L.size() < 6) continue;
+      cv::Vec3d lm(0, 0, 0), fm(0, 0, 0);
+      for (size_t i = 0; i < L.size(); i++) lm += L[i], fm += F[i];
+      lm *= 1.0 / L.size();
+      fm *= 1.0 / F.size();
+      double sl = 0, sf = 0;
+      for (size_t i = 0; i < L.size(); i++) sl += cv::norm(L[i] - lm, cv::NORM_L2SQR), sf += cv::norm(F[i] - fm, cv::NORM_L2SQR);
+      std::printf("  kf %3zu-%3zu  t %6.2f-%6.2f  spread %.3f m  final/live %.4f\n", a, a + 9,
+                  q.frameT[frameOf[kfs[a].first]] - t0, q.frameT[frameOf[kfs[a + 9].first]] - t0, std::sqrt(sf / F.size()),
+                  sl > 0 ? std::sqrt(sf / sl) : 0.0);
+    }
+  }
   if (levelN[0] + levelN[1] + levelN[2] + levelN[3] > 0) {
     std::printf("live level by quarter of the frames, mean deg (up error of the map's level | of the window's gravity | "
                 "between them), true up from %s:", q.hasTruth.empty() ? "the gravity sensor" : "ground truth");

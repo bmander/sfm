@@ -257,9 +257,9 @@ struct Scanner::Impl {
   Pose prevPose;          // the previous frame's pose, when it was tracked
   bool prevTracked = false;
 
-  // ---- the map: guarded by mapMu. The tracking thread is the only writer of keyframe poses,
-  // keyframe lists and map points, so it reads them without the lock and takes it to write. The
-  // dense thread owns the dense fields and takes the lock for every access.
+  // ---- the map: guarded by mapMu. The tracking thread is the only writer (keyframe poses and
+  // lists, map points, and the dense fields, which it fills from the dense worker's results), so
+  // it reads without the lock and takes it to write; other threads take it to read.
   mutable std::mutex mapMu;
   std::deque<Keyframe> kfs;
   std::vector<MapPoint> pts;
@@ -280,10 +280,23 @@ struct Scanner::Impl {
   std::atomic<int> aState{0}, aTracks{0}, aMapped{0}, aKfs{0}, aSparse{0}, aDense{0}, aInertial{0};
   std::atomic<bool> finished{false}, quit{false};
 
-  // ---- dense worker ----
+  // ---- dense worker (see enqueueDense) ----
+  struct DenseJob {
+    int id = -1, collectAt = 0;
+    // Inputs, copied on the tracking thread when the job is made.
+    int partner = -1;
+    Pose Pi, Pj;
+    cv::Mat gi, gj;
+    double zNear = 0, zFar = 0, scaleThen = 1;
+    // Output, written by the worker; `done` under qMu.
+    bool done = false, ok = false;
+    cv::Mat xyz;
+  };
   std::mutex qMu;
   std::condition_variable qCv;
-  std::deque<int> queue;
+  std::deque<std::shared_ptr<DenseJob>> queue;      // for the worker, oldest first
+  std::deque<std::shared_ptr<DenseJob>> denseJobs;  // tracking thread: made, not yet collected
+  std::atomic<int> densePending{0};                 // denseJobs.size(), for status()
   bool denseBusy = false;
   std::thread denseThread;
 
@@ -1125,6 +1138,12 @@ struct Scanner::Impl {
       Vio::Transform T;
       if (V.finishSolve(&T)) {
         transformMap(T);
+        if (V.debug()) {
+          const double ang = std::acos(std::max(-1.0, std::min(1.0, (cv::trace(T.R) - 1) / 2))) * 180 / CV_PI;
+          std::printf("vio: map transform at frame %d (t %.2f, kf %d, %s): scale x%.4f, turned %.3f deg; "
+                      "scale since the first keyframes x%.5g\n",
+                      frameIdx, frameT, id, wasMetric ? "refinement" : "alignment", T.s, ang, scaleTotal);
+        }
         // Just Metric: the window's first visual-inertial adjustment (another back end).
         viBA = !wasMetric && V.tightlyCoupled();
       }
@@ -1407,33 +1426,115 @@ struct Scanner::Impl {
 
   // ------------------------------------------------------------------ dense worker
 
+  // Dense stereo of keyframe `id`, in the back end's pattern so that a replay gives the same
+  // cloud every time. The job's inputs (the two poses and images, the depth range, the partner)
+  // are taken here on the tracking thread, at a fixed point in the frame sequence; the worker
+  // only computes the stereo; the result is merged into the map (integrateDense, against the
+  // poses and the previous dense keyframes as they are then) by the tracking thread kDenseFrames
+  // frames later, in order. Before, the worker read the poses and merged whenever it got to the
+  // job, relative to back-end collections that move them: two runs of one binary on V1_01 gave
+  // 1,172,680 and 1,188,861 dense points. With Config::denseWait (the host harness) a result not
+  // ready by then is waited for; the app takes it at the first frame after it is ready instead,
+  // never stalling the camera.
+  static constexpr int kDenseFrames = 6;
+
   void enqueueDense(int id) {
     if (!cfg.dense) return;
+    auto job = std::make_shared<DenseJob>();
+    job->id = id;
+    job->collectAt = frameIdx + kDenseFrames;
+    {
+      std::lock_guard<std::mutex> lk(mapMu);
+      job->scaleThen = scaleTotal;
+      const Keyframe& kf = kfs[id];
+      std::vector<double> zs;
+      for (int m : kf.mps) {
+        if (pts[m].bad) continue;
+        double z = kf.pose.apply(pts[m].X)[2];
+        if (z > 0) zs.push_back(z);
+      }
+      if (zs.size() >= 30 && !kf.gray.empty()) {
+        job->zNear = 0.75 * percentile(zs, 0.02);
+        job->zFar = 1.4 * percentile(zs, 0.98);
+        job->partner = pickPartner(id, percentile(zs, 0.5));
+      }
+      if (job->partner >= 0) {
+        job->Pi = kf.pose;
+        job->Pj = kfs[job->partner].pose;
+        job->gi = kf.gray;
+        job->gj = kfs[job->partner].gray;
+      }
+    }
+    denseJobs.push_back(job);
+    densePending = (int)denseJobs.size();
     {
       std::lock_guard<std::mutex> lk(qMu);
-      queue.push_back(id);
+      if (job->partner < 0) job->done = true;  // nothing to compute; still collected in order
+      else queue.push_back(job);
     }
     qCv.notify_all();
   }
 
   void denseLoop() {
     for (;;) {
-      int id;
+      std::shared_ptr<DenseJob> job;
       {
         std::unique_lock<std::mutex> lk(qMu);
         qCv.wait(lk, [&] { return quit.load() || !queue.empty(); });
         if (quit) return;
-        id = queue.front();
+        job = queue.front();
         queue.pop_front();
         denseBusy = true;
       }
-      runDense(id);
+      cv::Mat xyz;
+      const bool ok = stereoDepth(K, job->Pi, job->Pj, job->gi, job->gj, job->zNear, job->zFar, cfg.maxDisparities, xyz);
       {
         std::lock_guard<std::mutex> lk(qMu);
+        job->ok = ok;
+        job->xyz = xyz;
+        job->done = true;
         denseBusy = false;
       }
-      markDirty(true);
+      qCv.notify_all();
+      // No more frames to collect at: the worker merges what is ready itself.
+      if (finished) {
+        std::lock_guard<std::mutex> lk(trackMu);
+        collectDense(true);
+      }
     }
+  }
+
+  // Merges dense results, oldest first: those due at this frame (waiting for them with
+  // Config::denseWait), or after finish() every one that is ready. Under trackMu (the tracking
+  // thread's, or after finish() whoever drains).
+  void collectDense(bool afterFinish) {
+    bool any = false;
+    while (!denseJobs.empty()) {
+      const std::shared_ptr<DenseJob> job = denseJobs.front();
+      if (!afterFinish && frameIdx < job->collectAt) break;
+      {
+        std::unique_lock<std::mutex> lk(qMu);
+        if (!job->done) {
+          if (afterFinish || !cfg.denseWait) break;
+          qCv.wait(lk, [&] { return job->done; });
+        }
+      }
+      denseJobs.pop_front();
+      densePending = (int)denseJobs.size();
+      std::lock_guard<std::mutex> lk(mapMu);
+      if (job->ok) {
+        cv::Mat xyz = job->xyz;
+        if (scaleTotal != job->scaleThen) xyz *= scaleTotal / job->scaleThen;  // rescaled meanwhile
+        integrateDense(job->id, xyz);
+      }
+      // Keyframes far enough behind are never paired again.
+      for (; imagesReleased < job->id - 8; imagesReleased++) {
+        kfs[imagesReleased].gray.release();
+        kfs[imagesReleased].colorHalf.release();
+      }
+      any = true;
+    }
+    if (any) markDirty(true);
   }
 
   // Must hold mapMu. Picks an earlier keyframe to pair with: sideways baseline, similar viewing
@@ -1461,49 +1562,6 @@ struct Scanner::Impl {
       }
     }
     return best;
-  }
-
-  void runDense(int id) {
-    Pose Pi, Pj;
-    cv::Mat gi, gj;
-    double zNear = 0, zFar = 0, scaleThen;
-    int partner = -1;
-    {
-      std::lock_guard<std::mutex> lk(mapMu);
-      scaleThen = scaleTotal;
-      const Keyframe& kf = kfs[id];
-      std::vector<double> zs;
-      for (int m : kf.mps) {
-        if (pts[m].bad) continue;
-        double z = kf.pose.apply(pts[m].X)[2];
-        if (z > 0) zs.push_back(z);
-      }
-      if (zs.size() >= 30 && !kf.gray.empty()) {
-        zNear = 0.75 * percentile(zs, 0.02);
-        zFar = 1.4 * percentile(zs, 0.98);
-        partner = pickPartner(id, percentile(zs, 0.5));
-      }
-      if (partner >= 0) {
-        Pi = kf.pose;
-        Pj = kfs[partner].pose;
-        gi = kf.gray;
-        gj = kfs[partner].gray;
-      }
-    }
-    cv::Mat xyz;
-    bool ok = partner >= 0 &&
-              stereoDepth(K, Pi, Pj, gi, gj, zNear, zFar, cfg.maxDisparities, xyz);
-
-    std::lock_guard<std::mutex> lk(mapMu);
-    if (ok) {
-      if (scaleTotal != scaleThen) xyz *= scaleTotal / scaleThen;  // the map was rescaled meanwhile
-      integrateDense(id, xyz);
-    }
-    // Keyframes far enough behind are never paired again.
-    for (; imagesReleased < id - 8; imagesReleased++) {
-      kfs[imagesReleased].gray.release();
-      kfs[imagesReleased].colorHalf.release();
-    }
   }
 
   // Must hold mapMu. Cross-checks keyframe id's raw stereo against the two previous dense
@@ -1761,6 +1819,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
   m.prevMean = mean;
   const std::vector<cv::Mat>& kltPyr = gainPyr.empty() ? pyr : gainPyr;
   if (m.be.pending && m.frameIdx >= m.be.collectAt) m.finishBackend();
+  m.collectDense(false);
   m.predictFrame();
 
   switch (m.state) {
@@ -1848,8 +1907,11 @@ void Scanner::finish() {
   {
     std::lock_guard<std::mutex> lk(d->trackMu);
     while (d->be.pending) d->finishBackend();
+    // From here the dense worker merges each result as it is ready (denseLoop); this takes those
+    // already done.
+    d->finished = true;
+    d->collectDense(true);
   }
-  d->finished = true;
   d->aState = (int)State::Finished;
 }
 
@@ -1859,7 +1921,7 @@ void Scanner::waitIdle() {
     bool busy;
     {
       std::lock_guard<std::mutex> lk(m.qMu);
-      busy = !m.queue.empty() || m.denseBusy;
+      busy = !m.queue.empty() || m.denseBusy || m.densePending > 0;
     }
     if (!busy) {
       std::lock_guard<std::mutex> lk(m.pubMu);
@@ -1880,10 +1942,7 @@ Status Scanner::status() const {
   st.tracks = m.aTracks;
   st.mapped = m.aMapped;
   st.inertial = (InertialState)m.aInertial.load();
-  {
-    std::lock_guard<std::mutex> lk(m.qMu);
-    st.denseQueue = (int)m.queue.size() + (m.denseBusy ? 1 : 0);
-  }
+  st.denseQueue = m.densePending;
   return st;
 }
 
@@ -1993,6 +2052,62 @@ std::vector<Scanner::MapObservation> Scanner::mapObservations() const {
     for (const Obs& o : mp.obs) m.obs.emplace_back(o.kf, o.px);
     out.push_back(std::move(m));
   }
+  return out;
+}
+
+std::string Scanner::memoryReport() const {
+  auto mat = [](const cv::Mat& m) -> size_t { return m.empty() ? 0 : m.total() * m.elemSize(); };
+  auto pyr = [&](const std::vector<cv::Mat>& v) {
+    size_t n = 0;
+    for (const cv::Mat& m : v) n += mat(m);  // a shared border-padded buffer counts once per level
+    return n;
+  };
+  size_t kfImg = 0, kfColor = 0, kfGrid = 0, kfDense = 0, kfMps = 0, kfHeld = 0, nDense = 0;
+  size_t ptsB = 0, obsB = 0, tracksB = 0, relocB = 0, snapB = 0, vioB = 0;
+  {
+    std::lock_guard<std::mutex> lk(d->mapMu);
+    for (const Keyframe& kf : d->kfs) {
+      kfImg += mat(kf.gray);
+      kfColor += mat(kf.colorHalf);
+      kfGrid += mat(kf.zgrid) + mat(kf.idx);
+      kfDense += kf.dpts.capacity() * sizeof(DensePt);
+      nDense += kf.dpts.size();
+      kfMps += kf.mps.capacity() * sizeof(int);
+      kfHeld += !kf.gray.empty() || !kf.colorHalf.empty();
+    }
+    ptsB = d->pts.capacity() * sizeof(MapPoint);
+    for (const MapPoint& mp : d->pts) obsB += mp.obs.capacity() * sizeof(Obs);
+    for (const Track& t : d->tracks) tracksB += sizeof(Track) + t.obs.capacity() * sizeof(Obs);
+    for (const auto& r : d->reloc)
+      relocB += pyr(r.pyr) + mat(r.small) + r.pts.capacity() * sizeof(cv::Point2f) + r.mps.capacity() * sizeof(int);
+    relocB += pyr(d->prevPyr) + mat(d->refGray) + mat(d->refColor);
+    if (d->vio) vioB = d->vio->memoryBytes();
+  }
+  if (const auto sn = snapshot()) snapB = (sn->points ? sn->points->capacity() * sizeof(Vertex) : 0) + sn->lines.capacity() * sizeof(Vertex);
+  const size_t nk = std::max<size_t>(1, d->kfs.size());
+  std::string out;
+  char buf[160];
+  auto line = [&](const char* what, size_t b, bool perPoint) {
+    std::snprintf(buf, sizeof buf, "  %-34s %8.1f MB  %8.1f kB/kf%s", what, b / 1048576.0, b / 1024.0 / nk, perPoint ? "" : "\n");
+    out += buf;
+    if (perPoint) {
+      std::snprintf(buf, sizeof buf, "  %5.1f B/dense point\n", nDense ? (double)b / nDense : 0.0);
+      out += buf;
+    }
+  };
+  std::snprintf(buf, sizeof buf, "scanner heap, %zu keyframes (%zu still holding images), %zu dense points:\n", d->kfs.size(), kfHeld, nDense);
+  out += buf;
+  line("keyframe grey images", kfImg, false);
+  line("keyframe half-size colour", kfColor, false);
+  line("keyframe depth/index grids", kfGrid, false);
+  line("keyframe dense points", kfDense, true);
+  line("keyframe map-point lists", kfMps, false);
+  line("map points + observations", ptsB + obsB, false);
+  line("tracks", tracksB, false);
+  line("pyramids, reloc targets, reference", relocB, false);
+  line("published snapshot (points, lines)", snapB, true);
+  line("inertial (records, samples, buffer)", vioB, false);
+  line("total accounted", kfImg + kfColor + kfGrid + kfDense + kfMps + ptsB + obsB + tracksB + relocB + snapB + vioB, true);
   return out;
 }
 
