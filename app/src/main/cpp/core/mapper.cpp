@@ -93,10 +93,12 @@ namespace {
 // Host-only test hook (reviewer R7 controls): SFM_MAPPER_TEST="focal=1.01,td=0.02,corrupt=N,px=4"
 // gives every pass a wrong model (focal scale, extra time offset, a rolling-shutter readout the
 // frames do not have: readout=S) or corrupts the observations
-// of pass N's ten newest keyframes by +-px pixels (deterministic). Never set in the app.
+// of pass N's ten newest keyframes by +-px pixels (deterministic), or in pass N (merge=N) gives
+// a fraction (frac, 0.05) of the points the observations of a point from the other half of the
+// job, as false merges would. Never set in the app.
 struct TestHook {
-  double focal = 1, td = 0, px = 4, readout = -1;
-  int corrupt = 0;
+  double focal = 1, td = 0, px = 4, readout = -1, frac = 0.05;
+  int corrupt = 0, merge = 0;
   bool any = false;
 };
 
@@ -120,6 +122,8 @@ const TestHook& testHook() {
         else if (k == "corrupt") t.corrupt = (int)v;
         else if (k == "px") t.px = v;
         else if (k == "readout") t.readout = v;
+        else if (k == "merge") t.merge = (int)v;
+        else if (k == "frac") t.frac = v;
       }
       i = j + 1;
     }
@@ -151,6 +155,16 @@ MapperResult runMapperPass(const MapperJob& jobIn, const ImuLog& log, const Mapp
             h = h * 1103515245u + 12345u;
             o2.second.y += (float)(((h >> 16) & 1) ? th.px : -th.px);
           }
+    }
+  }
+  if (th.any && th.merge == passCount) {
+    const size_t n = jobT.obs.size(), step = std::max<size_t>(1, (size_t)(1 / std::max(th.frac, 1e-3)));
+    for (size_t j = 0; j < n; j += step) {
+      const size_t j2 = (j + n / 2) % n;
+      std::vector<int> have;
+      for (const auto& ob : jobT.obs[j]) have.push_back(ob.first);
+      for (const auto& ob : jobIn.obs[j2])
+        if (std::find(have.begin(), have.end(), ob.first) == have.end()) jobT.obs[j].push_back(ob);
     }
   }
   const MapperJob& job = th.any ? jobT : jobIn;
