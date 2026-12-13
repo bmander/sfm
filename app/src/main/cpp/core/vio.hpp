@@ -173,6 +173,20 @@ class Vio {
   // Applies a map transform to the states held here (velocities, gravity, anchor).
   void transform(const Transform& T);
 
+  // ---- S4a global mapper (mapper.hpp) ----
+  // A pass was applied: world coordinates moved by X' = s R X + t after its newest keyframe (the
+  // anchor, the velocity fix and the tracked frames move with it; keyframe states are set by
+  // the scanner), and the map's gravity is now g.
+  void mapperApplied(double s, const cv::Matx33d& R, const cv::Vec3d& t, const cv::Vec3d& g);
+  // Who owns scale and gravity (reviewer R8): the mapper from an applied pass, Vio again from a
+  // refused one (rejected at the gate, a disagreeing confirmation pair, or the revisit detector).
+  void setMapperOwns(bool owns) { mapperOwns_ = owns; }
+  bool mapperOwns() const { return mapperOwns_; }
+  // Refinements that currently contradict the Metric claim (0 or 1; see useRefinement).
+  int contradictions() const { return contradictions_; }
+  // The log scale ratio of the open contradiction (the first refinement that raised it).
+  double contradictionLog() const { return contradictLog_; }
+
   // Whether the images rotate with the body closely enough for the visual-inertial bundle
   // adjustment, which ties every keyframe's camera orientation to the gyro at ~0.01 degree. A
   // stabilised stream's keyframe-to-keyframe rotations are 1-2 degrees off the gyro's (the
@@ -243,6 +257,14 @@ class Vio {
   // newest keyframe of the first, and its log scale.
   int contradictions_ = 0, contradictFirstB_ = -1;
   int claimB_ = -1;  // newest keyframe of the alignment that made the Metric claim
+  // S4a (reviewer R8): the global mapper owns the map's scale and gravity from an applied pass
+  // until a pass is refused (the scanner's setOwner). While it does, a refinement only monitors:
+  // it neither transforms the map nor withdraws the Metric claim (a contradiction stays counted
+  // and withdraws once the mapper has applied two further passes, or at the first refinement after
+  // ownership returns; the scanner returns it at once for a contradiction beyond the mapper's
+  // scale bound). While Vio owns, refinement and withdrawal are the mapper-off code path.
+  bool mapperOwns_ = false;
+  int mapperApplied_ = 0, contradictApplied_ = 0;  // applied passes so far; and when the contradiction was raised
   double contradictLog_ = 0;
   bool testErrorUsed_ = false;  // ImuConfig::testScaleError applied
 

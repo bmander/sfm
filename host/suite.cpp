@@ -58,7 +58,7 @@ struct Thresholds {
   double metricTimeS = kMetricTimeS;  // from the first frame
   double scalePct = kScalePct, gravDeg = kGravDeg;
   double ateMm = 30, surfMm = 10;
-  int metricDrops = 0;  // times the scenario must leave Metric (a withdrawn claim)
+  int metricDrops = 0;  // times the scenario must leave Metric (a withdrawn claim); < 0: not checked
 };
 
 struct Entry {
@@ -199,6 +199,25 @@ std::vector<Entry> scenarios() {
     t.scalePct = 6;
     add(s, t, "extrinsics given 1 deg and 5 mm off");
   }
+  return v;
+}
+
+// S4a's acceptance (brief s4a3), run with SFM_MAPPER=1: gentle-wrong as in the suite and its
+// x1.5 variant, which must end within 5% of the true scale (by withdrawal or by the mapper).
+// Not in the default suite.
+std::vector<Entry> mapperScenarios() {
+  std::vector<Entry> v;
+  for (const Entry& e : scenarios())
+    if (e.spec.name == "gentle-wrong") {
+      Entry w = e;
+      w.th.metricDrops = -1;  // the mapper may repair it without a withdrawal
+      v.push_back(w);
+      Entry x = w;
+      x.spec.name = "gentle-wrong15";
+      x.spec.scaleError = 1.5;
+      x.what = "Metric claimed at 1.5x the true scale after 8 s: withdrawn and re-aligned, or repaired by the mapper";
+      v.push_back(x);
+    }
   return v;
 }
 
@@ -354,11 +373,11 @@ int runSuite(int argc, char** argv) {
       return 2;
     }
   }
-  if (!group.empty() && group != "room") {
-    std::fprintf(stderr, "unknown group %s (known: room)\n", group.c_str());
+  if (!group.empty() && group != "room" && group != "mapper") {
+    std::fprintf(stderr, "unknown group %s (known: room, mapper)\n", group.c_str());
     return 2;
   }
-  std::vector<Entry> all = group == "room" ? roomScenarios() : scenarios(), sel;
+  std::vector<Entry> all = group == "room" ? roomScenarios() : group == "mapper" ? mapperScenarios() : scenarios(), sel;
   std::set<std::string> want;
   std::stringstream ss(only);
   for (std::string x; std::getline(ss, x, ',');)
@@ -481,7 +500,7 @@ int runSuite(int argc, char** argv) {
         row += dash(7) + dash(6) + dash(6) + dash(7);
       }
       if (s.imu && r.firstMetric >= 0 && !r.snapMetric) why.push_back("reported Metric but the final snapshot is not metric");
-      if (s.imu && r.metricDrops != t.metricDrops) {
+      if (s.imu && t.metricDrops >= 0 && r.metricDrops != t.metricDrops) {
         std::snprintf(m, sizeof m, "left Metric %d times (expected %d)", r.metricDrops, t.metricDrops);
         if (inert) why.push_back(m);
       }

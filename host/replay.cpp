@@ -219,6 +219,7 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   for (int i = 0; i < 5; i++) cfg.distortion[i] = q.distortion[i];
   cfg.focusDiopters = q.focusDiopters;
   cfg.focalLengthMm = q.focalLengthMm;
+  cfg.readoutS = q.readoutS;
   sfm::Scanner scanner(q.K, q.size, cfg);
   synth::ImuFeeder feeder(q.imu, q.td, false, 1);
 
@@ -288,6 +289,14 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
 #endif
     return -1;
   };
+  // SFM_REPLAY_DIAG=N (host diagnostic): the live level error of every Metric frame, the
+  // keyframe poses as they stand when keyframe N exists (evaluated at the end on keyframes 0..N,
+  // aligned on those alone, beside the final map on the same keyframes), and a bootstrap
+  // standard error over keyframes of the per-quarter figures. With SFM_DIAG_DUMP=PATH, also a
+  // map dump at that moment.
+  const int diagKf = std::getenv("SFM_REPLAY_DIAG") ? std::atoi(std::getenv("SFM_REPLAY_DIAG")) : -1;
+  std::vector<std::pair<int, sfm::Pose>> diagPoses;
+  cv::Vec3d diagUp(0, 0, 1);
   double levelErr[4][3] = {};
   int levelN[4] = {};
   for (size_t j = 0; j < idx.size(); j++) {
@@ -385,10 +394,30 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
           levelErr[qq][1] += ang(fp.pose.R * (-gw), upTrue);
           levelErr[qq][2] += ang(cv::Vec3d(0, 0, 1), -gw);
           levelN[qq]++;
+          if (diagKf >= 0)
+            std::printf("diag: live level frame %zu kf %d: %.3f deg\n", j, scanner.status().keyframes - 1,
+                        ang(fp.pose.R * cv::Vec3d(0, 0, 1), upTrue));
         }
       }
     }
     const sfm::Status st = scanner.status();
+    if (diagKf >= 0 && diagPoses.empty() && st.keyframes > diagKf) {
+      diagPoses = scanner.keyframePoses();
+      const auto sn = scanner.snapshot();
+      diagUp = cv::Vec3d(sn->up[0], sn->up[1], sn->up[2]);
+      std::printf("diag: keyframe poses captured at frame %zu (%d keyframes, metric %d)\n", j, st.keyframes, (int)sn->metric);
+      // SFM_DIAG_DUMP=PATH: the map as it stands then, as a map dump (mapperpass).
+      if (const char* dp = std::getenv("SFM_DIAG_DUMP")) {
+        const mapdump::Dump dd =
+            mapdump::fromScanner(scanner, cfg, q.K, q.size, q.name, q.imu.gyro, q.imu.accel, [&](int jj, sfm::Pose* P) {
+              const auto it = frameOf.find(jj);
+              if (it == frameOf.end() || q.hasTruth.empty() || !q.hasTruth[it->second]) return false;
+              *P = q.truth[it->second];
+              return true;
+            });
+        std::printf("diag: map dump %s: %s\n", dp, mapdump::save(dp, dd) ? "written" : "NOT written");
+      }
+    }
     {
       if (seg.t0 < 0) seg.t0 = q.frameT[k];
       seg.tracking += st.state == sfm::State::Tracking;
@@ -934,6 +963,62 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
           std::printf(" [%+.1f%% %.2f deg]", mq.scaleErrPct, mq.gravDeg);
         }
         std::printf("\n");
+        if (diagKf >= 0) {
+          // Truth-matched lists for a set of keyframe poses, keyframes 0..last only.
+          auto matched = [&](const std::vector<std::pair<int, sfm::Pose>>& ps, int last, std::vector<cv::Vec3d>& E,
+                             std::vector<cv::Vec3d>& G, std::vector<sfm::Pose>& P, std::vector<cv::Vec3d>& U) {
+            for (int i = 0; i < (int)ps.size() && i <= last; i++) {
+              const int k = frameOf[ps[i].first];
+              if (!q.hasTruth[k]) continue;
+              E.push_back(ps[i].second.center());
+              G.push_back(q.truth[k].center());
+              P.push_back(ps[i].second);
+              U.push_back(refUp ? q.refUpCam[k] : q.truth[k].R * cv::Vec3d(0, 0, 1));
+            }
+          };
+          if (!diagPoses.empty()) {
+            std::vector<cv::Vec3d> E, G, U, E2, G2, U2;
+            std::vector<sfm::Pose> P, P2;
+            matched(diagPoses, diagKf, E, G, P, U);
+            matched(kfs, diagKf, E2, G2, P2, U2);
+            const eval::MetricEval a = eval::evalMetric(E, G, P, diagUp, U), b = eval::evalMetric(E2, G2, P2, upModel, U2);
+            std::printf("diag: keyframes 0-%d (%zu with truth), aligned on those alone: map at kf %d: scale error %+.2f%%, "
+                        "gravity error %.2f deg, rigid RMSE %.1f mm; final map: %+.2f%%, %.2f deg, %.1f mm\n",
+                        diagKf, E.size(), diagKf, a.scaleErrPct, a.gravDeg, a.ateRmseMm, b.scaleErrPct, b.gravDeg, b.ateRmseMm);
+          }
+          // Bootstrap over keyframes (200 resamples with replacement, within each quarter).
+          cv::RNG rng(12345);
+          std::printf("diag: bootstrap SE over keyframes (200 resamples): whole");
+          for (int qa = -1; qa < 4; qa++) {
+            const size_t nq4 = est.size() / 4;
+            const size_t a = qa < 0 ? 0 : qa * nq4, b = qa < 0 || qa == 3 ? est.size() : a + nq4;
+            if (b - a < 3) continue;
+            std::vector<double> sc, gr;
+            for (int r = 0; r < 200; r++) {
+              std::vector<cv::Vec3d> e1, g1, u1;
+              std::vector<sfm::Pose> p1;
+              for (size_t i = a; i < b; i++) {
+                const size_t m = a + (size_t)rng.uniform(0, (int)(b - a));
+                e1.push_back(est[m]);
+                g1.push_back(gt[m]);
+                u1.push_back(upCam[m]);
+                p1.push_back(estPoses[m]);
+              }
+              const eval::MetricEval mq = eval::evalMetric(e1, g1, p1, upModel, u1);
+              sc.push_back(mq.scaleErrPct);
+              gr.push_back(mq.gravDeg);
+            }
+            auto sd = [](const std::vector<double>& v) {
+              double m = 0, s2 = 0;
+              for (double x : v) m += x;
+              m /= v.size();
+              for (double x : v) s2 += (x - m) * (x - m);
+              return std::sqrt(s2 / (v.size() - 1));
+            };
+            std::printf("%s [scale %.2f pts, gravity %.3f deg]", qa < 0 ? "" : qa == 0 ? "; quarters" : "", sd(sc), sd(gr));
+          }
+          std::printf("\n");
+        }
       }
     }
   }
@@ -1078,7 +1163,7 @@ bool loadPhone(const std::string& dir, Sequence& q) {
     return K;
   };
   // frame_meta.csv: focus distance, lens state and (newer recordings) the per-frame calibration.
-  std::vector<double> focusAll;
+  std::vector<double> focusAll, skewAll;
   std::vector<std::vector<double>> perFrame[2];  // [0] lens moving, [1] at rest: fx fy cx cy k1 k2 k3 p1 p2
   {
     std::ifstream fm(dir + "/frame_meta.csv");
@@ -1109,6 +1194,7 @@ bool loadPhone(const std::string& dir, Sequence& q) {
       };
       double x;
       if (num("focus_distance_diopters", &x)) focusAll.push_back(x);
+      if (num("rolling_shutter_skew_ns", &x) && x > 0) skewAll.push_back(x * 1e-9);
       if (!haveCal) continue;
       std::vector<double> r(9);
       bool ok = true;
@@ -1181,6 +1267,7 @@ bool loadPhone(const std::string& dir, Sequence& q) {
   if (!cal["focal_length_mm"].empty()) q.focalLengthMm = cal["focal_length_mm"][0];
   if (!cal["focus_distance_diopters"].empty()) q.focusDiopters = cal["focus_distance_diopters"][0];
   else if (!focusAll.empty()) q.focusDiopters = median(focusAll);
+  if (!skewAll.empty()) q.readoutS = median(skewAll);
   if (q.focusDiopters > 0 && q.focalLengthMm > 0)
     std::printf("lens focus %.2f dpt, focal length %.2f mm\n", q.focusDiopters, q.focalLengthMm);
   if (q.frameGeometry == "raw") {

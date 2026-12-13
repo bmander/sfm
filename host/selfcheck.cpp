@@ -10,13 +10,15 @@
 #include <algorithm>
 #include <vector>
 
+#include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "dense.hpp"
 #include "eval.hpp"
 #include "imusim.hpp"
-#include "scenario.hpp"
+#include "mapper.hpp"
 #include "revisit.hpp"
+#include "scenario.hpp"
 #include "trajectory.hpp"
 
 namespace {
@@ -534,6 +536,123 @@ int selfCheck(int argc, char** argv) {
       std::snprintf(what, sizeof what, "viewer cloud after it is s R times the one before: worst %.2g of |X| + 1 m", w);
       check(w >= 0 && w <= 1e-5, what);
       plyCheck(*s1, "after");
+
+      // S4a: a global mapper pass applied (delta apply) is a transform of the same kind: it bumps
+      // mapEpoch once, leaves every dense chunk's vertices untouched (only the matrices move)
+      // and moves the viewer's cloud by exactly the pass's similarity.
+      std::vector<std::pair<const void*, uint64_t>> before2;
+      for (const sfm::DenseChunk& c : s1->dense) before2.emplace_back(c.v.get(), hash(*c.v));
+      const std::vector<cv::Vec3f> view1 = viewerCloud(*s1);
+      sfm::Pose relA;
+      const bool haveRelA = liveRel(*s1, relA);
+      const double sM = 0.97;
+      const cv::Matx33d RM = synth::expSO3(cv::Vec3d(-0.04, 0.08, 0.02));
+      const cv::Vec3d tM(0.3, -0.1, 0.05);
+      const bool applied = sc.testMapperApply(sM, RM, tM);
+      const auto s2 = sc.snapshot();
+      std::snprintf(what, sizeof what, "mapper apply s %.2f, %.1f deg, %.0f mm: map epoch %llu -> %llu (once), poses version changes",
+                    sM, synth::angleDeg(RM), 1000 * cv::norm(tM), (unsigned long long)s1->mapEpoch,
+                    (unsigned long long)s2->mapEpoch);
+      check(applied && s2->mapEpoch == s1->mapEpoch + 1 && s2->posesVersion != s1->posesVersion, what);
+      check(epochsAgree(*s2), "after the apply, every chunk's matrix belongs to the new epoch");
+      bool same2 = s2->dense.size() == s1->dense.size(), versions2 = same2;
+      for (size_t i = 0; same2 && i < s2->dense.size(); i++) {
+        const sfm::DenseChunk &a = s1->dense[i], &b = s2->dense[i];
+        if (a.keyframe != b.keyframe || b.v.get() != before2[i].first || hash(*b.v) != before2[i].second) same2 = false;
+        if (a.version != b.version) versions2 = false;
+      }
+      std::snprintf(what, sizeof what, "the apply leaves all %zu dense chunks' vectors, bytes and versions untouched", s2->dense.size());
+      check(same2 && versions2, what);
+      std::vector<cv::Vec3f> moved2;
+      for (const cv::Vec3f& X : view1) moved2.push_back(cv::Vec3f(sM * (RM * cv::Vec3d(X)) + tM));
+      const double w2 = worst(viewerCloud(*s2), moved2);
+      std::snprintf(what, sizeof what, "viewer cloud after the apply is s R X + t of the one before: worst %.2g of |X| + 1 m", w2);
+      check(w2 >= 0 && w2 <= 1e-5, what);
+      sfm::Pose relB;
+      const bool haveRelB = liveRel(*s2, relB);
+      const double dRot2 = haveRelA && haveRelB ? synth::angleDeg(relB.R * relA.R.t()) : -1;
+      const double dT2 = haveRelA && haveRelB ? cv::norm(relB.t - sM * relA.t) : -1;
+      std::snprintf(what, sizeof what, "(2) live camera relative to the newest keyframe after the apply: %.4f deg, %.4f mm off", dRot2,
+                    1000 * dT2);
+      check(haveRelA && haveRelB && dRot2 < 5e-3 && dT2 < 1e-4 * (1 + cv::norm(relA.t)), what);
+      plyCheck(*s2, "after the apply");
+
+      // S4a: a pass that ran while the map was transformed (a refinement during the pass) is
+      // moved with the map before it is applied (7552d01). The expected map is computed here from
+      // the map before the job copy: the transforms alone for an identity pass (bitwise), and
+      // the transforms after the pass's similarity for a known one (to 1e-9 of |X| + 1 m).
+      // Dense chunks: one epoch per transform plus one for the apply; no bytes change.
+      auto inFlightCase = [&](const char* name, double sP, const cv::Matx33d& RP, const cv::Vec3d& tP,
+                              const std::vector<std::pair<double, cv::Matx33d>>& T, bool identity) {
+        const auto sa = sc.snapshot();
+        const auto kfA = sc.keyframePoses();
+        const auto ptA = sc.mapObservations();
+        std::vector<std::pair<const void*, uint64_t>> denseA;
+        for (const sfm::DenseChunk& c : sa->dense) denseA.emplace_back(c.v.get(), hash(*c.v));
+        sfm::Sim3 S;
+        S.identity = false;
+        S.s = sP;
+        S.R = RP;
+        S.t = tP;
+        std::vector<sfm::Pose> kfE;
+        std::vector<cv::Vec3d> ptE;
+        for (const auto& k : kfA) {
+          sfm::Pose P = identity ? k.second : S.apply(k.second);
+          for (const auto& t : T) {
+            P.R = P.R * t.second.t();
+            P.t *= t.first;
+          }
+          kfE.push_back(P);
+        }
+        for (const auto& m : ptA) {
+          cv::Vec3d X = identity ? m.X : S.apply(m.X);
+          for (const auto& t : T) X = t.first * (t.second * X);
+          ptE.push_back(X);
+        }
+        const bool applied = sc.testMapperApply(sP, RP, tP, T);
+        const auto sb = sc.snapshot();
+        const auto kfB = sc.keyframePoses();
+        const auto ptB = sc.mapObservations();
+        bool countsOk = applied && kfB.size() == kfA.size() && ptB.size() == ptA.size();
+        size_t kfExact = 0, ptExact = 0;
+        double kfWorst = 0, ptWorst = 0;
+        for (size_t k = 0; countsOk && k < kfB.size(); k++) {
+          const sfm::Pose &b = kfB[k].second, &e = kfE[k];
+          kfExact += b.R == e.R && b.t == e.t;
+          const double dc = cv::norm(b.center() - e.center()) / (cv::norm(e.center()) + 1);
+          kfWorst = std::max({kfWorst, dc, synth::angleDeg(b.R * e.R.t()) * CV_PI / 180});
+        }
+        for (size_t i = 0; countsOk && i < ptB.size(); i++) {
+          ptExact += ptB[i].X == ptE[i];
+          ptWorst = std::max(ptWorst, cv::norm(ptB[i].X - ptE[i]) / (cv::norm(ptE[i]) + 1));
+        }
+        if (identity) {
+          std::snprintf(what, sizeof what, "%s: %zu/%zu keyframe poses and %zu/%zu points bitwise equal to the transform(s) alone",
+                        name, kfExact, kfB.size(), ptExact, ptB.size());
+          check(countsOk && kfExact == kfB.size() && ptExact == ptB.size(), what);
+        } else {
+          std::snprintf(what, sizeof what, "%s: keyframes and points are the transform(s) after the pass's similarity: worst %.2g "
+                        "(keyframes) and %.2g (points) of |X| + 1 m, rad; limit 1e-9", name, kfWorst, ptWorst);
+          check(countsOk && kfWorst <= 1e-9 && ptWorst <= 1e-9, what);
+        }
+        bool dense = sb->dense.size() == sa->dense.size();
+        size_t changed = 0;
+        for (size_t i = 0; dense && i < sb->dense.size(); i++) {
+          const sfm::DenseChunk &a = sa->dense[i], &b = sb->dense[i];
+          if (a.keyframe != b.keyframe || b.v.get() != denseA[i].first || hash(*b.v) != denseA[i].second) dense = false;
+          if (a.version != b.version) changed += b.v->size() * sizeof(sfm::Vertex);
+        }
+        std::snprintf(what, sizeof what, "%s: map epoch %llu -> %llu (%zu transform(s) + the apply); %zu dense chunks keep vectors "
+                      "and bytes, %zu dense bytes to upload", name, (unsigned long long)sa->mapEpoch,
+                      (unsigned long long)sb->mapEpoch, T.size(), sb->dense.size(), changed);
+        check(sb->mapEpoch == sa->mapEpoch + T.size() + 1 && dense && changed == 0 && epochsAgree(*sb), what);
+        plyCheck(*sb, name);
+      };
+      const std::pair<double, cv::Matx33d> T1(sT, RT), T2(0.98, synth::expSO3(cv::Vec3d(-0.03, 0.06, -0.02)));
+      inFlightCase("(a) identity pass, one transform in flight", 1.0, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0), {T1}, true);
+      inFlightCase("(b) known pass, one transform in flight", sM, RM, tM, {T1}, false);
+      inFlightCase("(c) known pass, two transforms in flight", sM, RM, tM, {T1, T2}, false);
+      inFlightCase("(d) identity pass, two transforms in flight", 1.0, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0), {T1, T2}, true);
     };
     scenario::run(spec, o);
   }
@@ -623,6 +742,121 @@ int selfCheck(int argc, char** argv) {
       turned.poses[k].t = -(turned.poses[k].R * C);
     }
     check(sfm::detectRevisits(turned).pairs.empty(), "return leg looking 50 deg away: no pair (axis limit 40 deg)");
+  }
+
+  std::printf("\nS4a mapper delta apply (core/mapper.hpp, applyMapperResult)\n");
+  {
+    // A job of 8 keyframes (ks 7); the map has 3 keyframes after ks and points
+    // the job never saw, and since the copy the local adjustment moved keyframes 6 and 7 (pose
+    // and velocity), their points and one of the extra points.
+    sfm::MapperJob job;
+    job.ks = 7;
+    auto rot = [](const cv::Vec3d& w) {
+      cv::Matx33d R;
+      cv::Rodrigues(w, R);
+      return R;
+    };
+    sfm::MapperMap map0;
+    for (int k = 0; k < 11; k++) {
+      sfm::Pose P;
+      P.R = rot(cv::Vec3d(0.05 * k, 0.3 - 0.02 * k, 0.01 * k * k));
+      P.t = -(P.R * cv::Vec3d(0.2 * k, 0.05 * std::sin(k), 0.01 * k));
+      const cv::Vec3d v(0.4, 0.1 * std::cos(k), -0.03 * k), bg(1e-3 * k, -2e-3, 3e-4), ba(0.02, -0.01 * k, 0.005);
+      map0.poses.push_back(P);
+      map0.v.push_back(v);
+      map0.bg.push_back(bg);
+      map0.ba.push_back(ba);
+      if (k <= job.ks) job.kfs.push_back({0.1 * k, P, v, bg, ba, true});
+    }
+    for (int p = 0; p < 72; p++) {
+      const int k0 = p % 11;  // in front of keyframe k0, 2-3 m away
+      const sfm::Pose& P = map0.poses[k0];
+      const cv::Vec3d Xc(0.4 * std::sin(1.7 * p), 0.3 * std::cos(2.3 * p), 2 + 0.5 * std::sin(0.9 * p));
+      map0.X.push_back(P.R.t() * (Xc - P.t));
+      map0.refKf.push_back(k0 <= job.ks ? k0 : -1);
+      if (p < 60 && k0 <= job.ks) {
+        job.pointId.push_back(p);
+        job.X.push_back(map0.X[p]);
+        std::vector<std::pair<int, cv::Point2f>> o;
+        for (int k = std::max(0, k0 - 1); k <= std::min(job.ks, k0 + 1); k++) o.push_back({k, cv::Point2f(0, 0)});
+        job.obs.push_back(o);
+      }
+    }
+    for (int k : {6, 7}) {
+      map0.poses[k].t += cv::Vec3d(1e-3, -2e-3, 5e-4);
+      map0.poses[k].R = rot(cv::Vec3d(2e-3, 0, -1e-3)) * map0.poses[k].R;
+      map0.v[k] += cv::Vec3d(0.01, 0, 0);
+    }
+    for (size_t j = 0; j < job.pointId.size(); j++)
+      if (job.obs[j].back().first >= 6) map0.X[job.pointId[j]] += cv::Vec3d(-1e-3, 1e-3, 2e-3);
+    map0.X[70] += cv::Vec3d(3e-3, 0, 0);
+    auto copyResult = [&] {
+      sfm::MapperResult r;
+      r.solved = true;
+      for (const auto& f : job.kfs) {
+        r.poses.push_back(f.pose);
+        r.v.push_back(f.v);
+        r.bg.push_back(f.bg);
+        r.ba.push_back(f.ba);
+      }
+      r.X = job.X;
+      return r;
+    };
+    auto same = [](const cv::Vec3d& a, const cv::Vec3d& b) { return std::memcmp(&a, &b, sizeof a) == 0; };
+    auto samePose = [](const sfm::Pose& a, const sfm::Pose& b) {
+      return std::memcmp(&a.R, &b.R, sizeof a.R) == 0 && std::memcmp(&a.t, &b.t, sizeof a.t) == 0;
+    };
+    {
+      sfm::MapperMap m = map0;
+      const sfm::MapperApplied a = sfm::applyMapperResult(job, copyResult(), &m);
+      bool ok = true;
+      for (size_t k = 0; k < m.poses.size(); k++)
+        ok = ok && samePose(m.poses[k], map0.poses[k]) && same(m.v[k], map0.v[k]) && same(m.bg[k], map0.bg[k]) &&
+             same(m.ba[k], map0.ba[k]);
+      for (size_t p = 0; p < m.X.size(); p++) ok = ok && same(m.X[p], map0.X[p]);
+      for (double f : a.denseScale) ok = ok && f == 1.0;
+      char what[200];
+      std::snprintf(what, sizeof what, "mapper result == copy: map bitwise unchanged (%d keyframes kept, %d points kept, %d moved)",
+                    a.kfKept, a.ptKept, a.ptMoved + a.ptDelta + a.ptMapper);
+      check(ok && a.kfKept == 8 && a.ptMoved + a.ptDelta + a.ptMapper == 0, what);
+    }
+    {
+      // The mapper returns the copy moved by a known similarity S: everything, including what
+      // the local adjustment moved since the copy and what the job never saw, moves by S.
+      sfm::Sim3 S;
+      S.identity = false;
+      S.s = 1.37;
+      S.R = rot(cv::Vec3d(0.2, -0.25, 0.1));
+      S.t = cv::Vec3d(0.5, -0.2, 1.1);
+      sfm::MapperResult r = copyResult();
+      for (size_t k = 0; k < r.poses.size(); k++) {
+        r.poses[k] = S.apply(r.poses[k]);
+        r.v[k] = S.turn(r.v[k]);
+      }
+      for (auto& X : r.X) X = S.apply(X);
+      sfm::MapperMap m = map0;
+      const sfm::MapperApplied a = sfm::applyMapperResult(job, r, &m);
+      double worstR = 0, worstT = 0, worstV = 0, worstX = 0, worstF = 0;
+      auto rel = [](const cv::Vec3d& a, const cv::Vec3d& b) { return cv::norm(a - b) / std::max(cv::norm(b), 1e-300); };
+      for (size_t k = 0; k < m.poses.size(); k++) {
+        const sfm::Pose e = S.apply(map0.poses[k]);
+        worstR = std::max(worstR, cv::norm(cv::Mat(m.poses[k].R - e.R), cv::NORM_INF));
+        worstT = std::max(worstT, rel(m.poses[k].t, e.t));
+        worstV = std::max(worstV, rel(m.v[k], S.turn(map0.v[k])));
+        worstF = std::max(worstF, std::abs(a.denseScale[k] / S.s - 1));
+      }
+      for (size_t p = 0; p < m.X.size(); p++) worstX = std::max(worstX, rel(m.X[p], S.apply(map0.X[p])));
+      bool biases = true;
+      for (size_t k = 0; k < m.poses.size(); k++) biases = biases && same(m.bg[k], map0.bg[k]) && same(m.ba[k], map0.ba[k]);
+      char what[300];
+      std::snprintf(what, sizeof what,
+                    "known similarity (x1.37, 20 deg, 1.2 m): keyframes %d mapper / %d delta / %d after, points %d/%d/%d; "
+                    "worst relative error R %.1e t %.1e v %.1e X %.1e dense %.1e (<= 1e-12)",
+                    a.kfMapper, a.kfDelta, a.kfAfter, a.ptMapper, a.ptDelta, a.ptMoved, worstR, worstT, worstV, worstX, worstF);
+      check(a.kfMapper == 6 && a.kfDelta == 2 && a.kfAfter == 3 && a.ptDelta > 0 && a.ptMoved == 72 - (int)job.pointId.size() &&
+                std::max({worstR, worstT, worstV, worstX, worstF}) <= 1e-12 && biases,
+            what);
+    }
   }
 
   std::printf("\n%s\n", failures ? "SELF-CHECK FAILED" : "self-check passed");

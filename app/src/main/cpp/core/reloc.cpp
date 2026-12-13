@@ -1605,11 +1605,12 @@ void RelocDriver::handleShadow(const RelocResult& r, const Frame& f) {
   }
 }
 
-void RelocDriver::transformWorld(double s, const cv::Matx33d& R) {
+void RelocDriver::transformWorld(double s, const cv::Matx33d& R, const cv::Vec3d& t) {
   epoch_++;
+  // A camera pose (x_cam = R_c X + t_c) under X' = s R X + t: R_c' = R_c R^T, t_c' = s t_c - R_c' t.
   probP0_.R = probP0_.R * R.t();
-  probP0_.t *= s;
-  lastC_ = s * (R * lastC_);
+  probP0_.t = s * probP0_.t - probP0_.R * t;
+  lastC_ = s * (R * lastC_) + t;
   episodeMap_.reset();
   chain_.clear();
   shChain_.clear();

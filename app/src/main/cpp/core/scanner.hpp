@@ -74,7 +74,7 @@ struct Snapshot {
   // sparse and dense together in world coordinates, as savePly() writes them.
   std::vector<DenseChunk> dense;
   uint64_t posesVersion = 0;  // changes when any chunk's model does
-  uint64_t mapEpoch = 0;      // counts the transforms of the whole map (see the top of this file)
+  uint64_t mapEpoch = 0;      // counts the transforms of the whole map (see the top of this file), S4a mapper passes included
   std::vector<Vertex> lines;   // segment list: camera path and the current camera frustum
   int numSparse = 0, numDense = 0, numKeyframes = 0;
   float center[3] = {0, 0, 0};  // robust centre of the model
@@ -197,6 +197,12 @@ struct InertialStatus {
   // Gravity in map coordinates (m/s^2) as the inertial bundle adjustment's window last
   // estimated it; the map's own is (0, 0, -g). Zero until Metric.
   cv::Vec3d windowGravity = cv::Vec3d(0, 0, 0);
+  // S4a global mapper (Config::mapper; all zero when off): passes posted, applied, refused by the
+  // revisit detector, rejected by the result gate; `mapperHold` > 0 while the last pass was held
+  // by that many unassociated revisit pairs; the map's epoch (applied passes).
+  bool mapperOn = false;
+  int mapperPasses = 0, mapperApplied = 0, mapperRefused = 0, mapperRejected = 0, mapperHold = 0;
+  uint64_t mapEpoch = 0;
 };
 // One line, e.g. "inertial Aligning: waiting for motion (scale sigma 7.2%, motion alone 6.9%) |
 // 22 kf 8.6 s accel 0.12 m/s2 chi2 1.4 grav 0.28 deg | image-gyro 0.04 deg/kf 0.02 deg/frame
@@ -248,6 +254,10 @@ struct Config {
   // replay is reproducible (host). false: collected at the first frame after it is ready; the
   // tracking thread never waits (app).
   bool relocWait = true;
+  // Rolling-shutter readout: seconds from the first row to the last (the frame's timestamp is at
+  // mid-readout); 0: global shutter or unknown. Used only by S4a's mapper (Config::mapper); the
+  // app's camera code sets it per session (SENSOR_ROLLING_SHUTTER_SKEW).
+  double readoutS = 0;
   ImuConfig imu;
   // S4a's global mapper (design briefs s4a1-3; work in progress, OFF by default; with it off
   // nothing in the scanner changes).
@@ -281,6 +291,7 @@ struct FramePose {
   PoseSource source = PoseSource::None;
   Pose pose;              // world-to-camera, in the map's coordinates as they were at that frame
   bool metric = false;    // `pose` is in metres (InertialState::Metric)
+  uint64_t mapEpoch = 0;  // Snapshot::mapEpoch of the map `pose` is in
 };
 
 class Scanner {
@@ -329,6 +340,14 @@ class Scanner {
     double sbg[2] = {-1, -1};  // the loss's bias measurement, from the history before and after
   };
   bool testGuardAcrossTransform(double s, const cv::Matx33d& R, GuardProbe* out);
+  // TEST ONLY (host selfcheck): applies a global mapper result that is the map up to the
+  // keyframe before the newest moved by X' = s R X + t, through the mapper's own apply (as
+  // applyMapperResult and the scanner do it, without a solve or the result gate). `inFlight`:
+  // map transforms X' = s R X (as testTransform) made after the job is copied and before the
+  // apply, as a refinement made while a pass runs. Needs an IMU; call after finish() and
+  // waitIdle().
+  bool testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t,
+                       const std::vector<std::pair<double, cv::Matx33d>>& inFlight = {});
   // One line on what the map snapshots cost a viewer so far (bytes to upload, map lock hold,
   // vertices copied under it); memoryReport() has it too.
   std::string viewerFeedSummary() const;

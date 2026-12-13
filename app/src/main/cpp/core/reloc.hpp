@@ -344,7 +344,8 @@ class RelocDriver {
   // The scanner moved its world frame (X' = s R X). What this driver keeps in world coordinates
   // follows (probation's start pose, the path's last centre); map snapshots and chains of passes
   // from before it are dropped, and an answer to a query posted before it is discarded.
-  void transformWorld(double s, const cv::Matx33d& R);
+  // A mapper apply passes its live correction's translation too (X' = s R X + t).
+  void transformWorld(double s, const cv::Matx33d& R, const cv::Vec3d& t = cv::Vec3d(0, 0, 0));
 
   void addKeyframe(int kf, double t, const cv::Mat& gray, std::vector<cv::Point2f> px, std::vector<int> ids) {
     q_.addKeyframe(kf, t, gray, std::move(px), std::move(ids));

@@ -73,6 +73,11 @@ struct Dump {
   cv::Vec3d windowGravity = cv::Vec3d(0, 0, 0);
   int sparseShown = -1, dense = -1;
   cv::Vec3d up = cv::Vec3d(0, 0, 0);  // zero: not recorded
+  // S4a global mapper ("mapper" line, written only when it was on): passes, applied, refused,
+  // rejected, the hold (unassociated revisit pairs of the last pass, 0: not held), epoch.
+  bool mapperOn = false;
+  int mapperPasses = 0, mapperApplied = 0, mapperRefused = 0, mapperRejected = 0, mapperHold = 0;
+  long long mapEpoch = 0;
   std::vector<Keyframe> kfs;
   std::vector<Point> pts;
   std::vector<Sample> gyro, accel;
