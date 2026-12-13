@@ -65,7 +65,7 @@ struct Options {
   std::string tumPrefix;
   std::string residualsPath;  // --residuals FILE: every observation's reprojection residual after the solve
   bool rs = false;
-  bool lever = false, leverFree = false;
+  bool lever = false, leverFree = false, tdFree = false, focalFree = false;  // --lever-free --td-free --focal-free
   double tdAddMs = 0, accelScale = 1, focalScale = 1;  // --td-add, --accel-scale, --focal-scale
   bool baPrior = false;
   cv::Vec3d baValue = cv::Vec3d(0, 0, 0);  // --ba-prior X,Y,Z: every keyframe's ba held there (sigma 1e-4)
@@ -593,6 +593,10 @@ int main(int argc, char** argv) {
       o.focalScale = std::atof(next().c_str());
     } else if (a == "--lever-free") {
       o.leverFree = true;
+    } else if (a == "--td-free") {
+      o.tdFree = true;
+    } else if (a == "--focal-free") {
+      o.focalFree = true;
     } else if (a == "--rs") {
       o.rs = true;
       o.rsSkewMs = std::atof(next().c_str());
@@ -635,15 +639,27 @@ int main(int argc, char** argv) {
                 o.rsSkewMs, d.height, -0.5 * o.rsSkewMs, 0.5 * o.rsSkewMs, wmax);
   }
   sfm::ViLeverArm leverModel;
-  if (o.leverFree) {
+  if (o.leverFree || o.tdFree || o.focalFree) {
     if (o.solver != "sparse") {
-      std::fprintf(stderr, "--lever-free needs --solver sparse\n");
+      std::fprintf(stderr, "--lever-free / --td-free / --focal-free need --solver sparse\n");
+      return 2;
+    }
+    if (o.tdFree && !o.rs) {
+      std::fprintf(stderr, "--td-free needs --rs (--rs 0 for a global shutter)\n");
       return 2;
     }
     gLever = &leverModel;
-    std::printf("lever arm free: prior mean (0, 0, 0), sigma (%.3f %.3f %.3f) m; starting at (%.4f %.4f %.4f)\n",
-                leverModel.priorSigma[0], leverModel.priorSigma[1], leverModel.priorSigma[2], B.p.imu.p_cam_imu[0],
-                B.p.imu.p_cam_imu[1], B.p.imu.p_cam_imu[2]);
+    leverModel.freeLever = o.leverFree;
+    leverModel.freeTd = o.tdFree;
+    leverModel.freeFocal = o.focalFree;
+    if (o.leverFree)
+      std::printf("lever arm free: prior mean (0, 0, 0), sigma (%.3f %.3f %.3f) m; starting at (%.4f %.4f %.4f)\n",
+                  leverModel.priorSigma[0], leverModel.priorSigma[1], leverModel.priorSigma[2], B.p.imu.p_cam_imu[0],
+                  B.p.imu.p_cam_imu[1], B.p.imu.p_cam_imu[2]);
+    if (o.tdFree)
+      std::printf("time offset free: prior 0 +- %.1f ms (observation times shifted against the keyframe states)\n",
+                  1e3 * leverModel.tdPriorSigma);
+    if (o.focalFree) std::printf("focal scale free: prior 1 +- %.3f\n", leverModel.focalPriorSigma);
   }
   if (o.check) {
     for (int its : {1, 5}) {
@@ -689,9 +705,23 @@ int main(int argc, char** argv) {
     const double l0 = load1();
     const RunOut r = solve(std::string(which) == "dense" ? &sfm::viBundleAdjust : &sparseSolve, p, o);
     report(which, r, p, l0);
-    if (gLever)
+    if (gLever && gLever->freeLever)
       std::printf("lever arm estimate (%.4f %.4f %.4f) m, sigma (%.4f %.4f %.4f)\n", p.imu.p_cam_imu[0],
                   p.imu.p_cam_imu[1], p.imu.p_cam_imu[2], gLever->sigma[0], gLever->sigma[1], gLever->sigma[2]);
+    if (gLever && gLever->freeTd)
+      std::printf("time offset estimate %+.3f ms, sigma %.3f ms\n", 1e3 * gLever->td, 1e3 * gLever->tdSigma);
+    if (gLever && gLever->freeFocal)
+      std::printf("focal scale estimate %.5f, sigma %.5f (fx %.2f)\n", gLever->focalScale, gLever->focalSigma, p.K.fx);
+    if (gLever && !gLever->cov.empty()) {
+      const cv::Mat& C = gLever->cov;
+      std::printf("calibration correlation (with gravity tilt; sigma in SI units):\n");
+      for (int r = 0; r < C.rows; r++) {
+        std::printf("  %-15s sd %.3e |", gLever->covNames[r].c_str(), std::sqrt(C.at<double>(r, r)));
+        for (int c = 0; c < C.cols; c++)
+          std::printf(" %+.2f", C.at<double>(r, c) / std::sqrt(C.at<double>(r, r) * C.at<double>(c, c)));
+        std::printf("\n");
+      }
+    }
     if (o.window <= 0) oracle(d, B, p, o);
   }
   return 0;
