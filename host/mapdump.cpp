@@ -88,6 +88,8 @@ bool load(const std::string& path, Dump& d, std::string* err) {
       is >> d.windowGravity[0] >> d.windowGravity[1] >> d.windowGravity[2];
     } else if (tag == "counts") {
       is >> d.sparseShown >> d.dense;
+    } else if (tag == "up") {
+      is >> d.up[0] >> d.up[1] >> d.up[2];
     } else if (tag == "end") {
       ended = true;
       break;
@@ -149,6 +151,7 @@ bool save(const std::string& path, const Dump& d) {
   std::fprintf(f, "ba %.9g %.9g\ntd %.12g\nmetric %d\nwindow_gravity %.12g %.12g %.12g\ncounts %d %d\n", d.huberPx,
                d.pixelSigma, d.td, (int)d.metric, d.windowGravity[0], d.windowGravity[1], d.windowGravity[2],
                d.sparseShown, d.dense);
+  if (cv::norm(d.up) > 0) std::fprintf(f, "up %.12g %.12g %.12g\n", d.up[0], d.up[1], d.up[2]);
   for (size_t i = 0; i < d.kfs.size(); i++) {
     const Keyframe& k = d.kfs[i];
     std::fprintf(f, "kf %zu %d %.9f", i, k.frame, k.t);

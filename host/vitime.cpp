@@ -3,7 +3,7 @@
 //
 //   sfm_vitime DUMP [--solver dense|sparse|both] [--iters N | --converge] [--prefix N]
 //                   [--window W] [--links valid|all] [--link-td final|built] [--no-gravity]
-//                   [--check]
+//                   [--check] [--restart-check]
 //
 // Problem (default "full"): every keyframe of the dump (or the first N with --prefix), the first
 // one's pose fixed (the gauge), gravity's direction estimated (--no-gravity: fixed at -z), all
@@ -24,7 +24,8 @@
 // < 1e-5); --converge runs it until an iteration changes the cost by less than 1e-6 (relative),
 // no step is accepted, or 50 iterations, calling it again when its own rule stops it earlier.
 // --check runs both solvers from the same start, 1 and then 5 iterations, and prints the
-// largest differences of the results (step equivalence).
+// largest differences of the results (step equivalence). --restart-check compares the cost
+// at the end of a call with the cost a fresh call computes on the same state, by term.
 //
 // Times depend on the machine's load: the 1-minute load average is printed with them.
 #include <algorithm>
@@ -48,7 +49,7 @@ struct Options {
   int iters = 10;
   bool converge = false;
   int prefix = -1, window = -1;
-  bool allLinks = false, builtTd = false, gravity = true, check = false;
+  bool allLinks = false, builtTd = false, gravity = true, check = false, restartCheck = false;
 };
 
 double load1() {
@@ -82,6 +83,81 @@ double simScale(const std::vector<cv::Vec3d>& a, const std::vector<cv::Vec3d>& b
   cv::SVD::compute(cv::Mat(C), w, u, vt);
   const double d = cv::determinant(cv::Mat(u)) * cv::determinant(cv::Mat(vt)) < 0 ? -1 : 1;
   return (w.at<double>(0) + w.at<double>(1) + d * w.at<double>(2)) / var;
+}
+
+// Umeyama alignment of `from` onto `to` (to ~ s R from + t), as eval::align does in sfm_host.
+struct Sim {
+  cv::Matx33d R = cv::Matx33d::eye();
+  cv::Vec3d t = cv::Vec3d(0, 0, 0);
+  double s = 1;
+  cv::Vec3d apply(const cv::Vec3d& x) const { return s * (R * x) + t; }
+};
+Sim umeyama(const std::vector<cv::Vec3d>& from, const std::vector<cv::Vec3d>& to, bool withScale) {
+  const int n = (int)from.size();
+  cv::Vec3d mf(0, 0, 0), mt(0, 0, 0);
+  for (int i = 0; i < n; i++) {
+    mf += from[i];
+    mt += to[i];
+  }
+  mf *= 1.0 / n;
+  mt *= 1.0 / n;
+  cv::Matx33d C = cv::Matx33d::zeros();
+  double var = 0;
+  for (int i = 0; i < n; i++) {
+    C += (to[i] - mt) * (from[i] - mf).t();
+    var += (from[i] - mf).dot(from[i] - mf);
+  }
+  cv::Mat w, u, vt;
+  cv::SVD::compute(cv::Mat(C), w, u, vt);
+  cv::Matx33d D = cv::Matx33d::eye();
+  if (cv::determinant(cv::Mat(u)) * cv::determinant(cv::Mat(vt)) < 0) D(2, 2) = -1;
+  Sim S;
+  S.R = cv::Matx33d(cv::Mat(u)) * D * cv::Matx33d(cv::Mat(vt));
+  S.s = withScale ? (w.at<double>(0) + w.at<double>(1) + D(2, 2) * w.at<double>(2)) / var : 1;
+  S.t = mt - S.s * (S.R * mf);
+  return S;
+}
+
+// Against the dump's ground truth, as sfm_host's replay reports it (eval::evalMetric): scale
+// error from the similarity fit, rigid-only ATE, mean angle between each keyframe's map up (in
+// camera axes) and the true up.
+struct TruthEval {
+  int n = 0;
+  double scaleErrPct = 0, ateMm = 0, simMm = 0, gravDeg = -1;
+};
+TruthEval truthEval(const mapdump::Dump& d, const std::vector<int>& kfOf, const std::vector<sfm::Pose>& poses,
+                    const cv::Vec3d& upModel) {
+  TruthEval e;
+  std::vector<cv::Vec3d> est, gt;
+  std::vector<sfm::Pose> ep;
+  std::vector<cv::Vec3d> upCam;
+  for (size_t i = 0; i < poses.size(); i++) {
+    const mapdump::Keyframe& k = d.kfs[kfOf[i]];
+    if (!k.hasTruth) continue;
+    est.push_back(poses[i].center());
+    gt.push_back(k.truth.center());
+    ep.push_back(poses[i]);
+    upCam.push_back(k.truth.R * cv::Vec3d(0, 0, 1));
+  }
+  e.n = (int)est.size();
+  if (e.n < 3) return e;
+  const Sim S = umeyama(est, gt, true), Rg = umeyama(est, gt, false);
+  e.scaleErrPct = 100 * (1 / S.s - 1);
+  double a = 0, b = 0;
+  for (int i = 0; i < e.n; i++) {
+    a += std::pow(cv::norm(Rg.apply(est[i]) - gt[i]), 2);
+    b += std::pow(cv::norm(S.apply(est[i]) - gt[i]), 2);
+  }
+  e.ateMm = 1000 * std::sqrt(a / e.n);
+  e.simMm = 1000 * std::sqrt(b / e.n);
+  if (cv::norm(upModel) > 0) {
+    const cv::Vec3d u = upModel * (1 / cv::norm(upModel));
+    double sum = 0;
+    for (int i = 0; i < e.n; i++)
+      sum += std::acos(std::max(-1.0, std::min(1.0, (ep[i].R * u).dot(upCam[i])))) * 180 / CV_PI;
+    e.gravDeg = sum / e.n;
+  }
+  return e;
 }
 
 struct Built {
@@ -322,6 +398,24 @@ void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& afte
   std::printf("oracle: keyframe centres after / before, similarity scale %.5f (%+.3f%%); gravity tilt from the map's -z "
               "%.3f deg; largest keyframe move %.3f, rotation %.3f deg\n",
               simScale(a, b), 100 * (simScale(a, b) - 1), tilt, mv, rot);
+  // Against the truth, when the dump has it: before (the scanner's map, with the up its snapshot
+  // reported, and with the problem's starting gravity, the map's -z) and after (up = -gravity).
+  std::vector<sfm::Pose> pb, pa;
+  for (size_t i = 0; i < after.kfs.size(); i++) {
+    pb.push_back(d.kfs[B.kfOf[i]].pose);
+    pa.push_back(after.kfs[i].pose);
+  }
+  const TruthEval e0 = truthEval(d, B.kfOf, pb, d.up), e0z = truthEval(d, B.kfOf, pb, cv::Vec3d(0, 0, 1)),
+                  e1 = truthEval(d, B.kfOf, pa, -g);
+  if (e0.n >= 3) {
+    std::printf("truth (%d keyframes): before: scale error %+.2f%%, gravity error %.2f deg (snapshot up%s; %.2f deg with "
+                "the map's +z), rigid ATE %.1f mm, similarity RMSE %.1f mm\n",
+                e0.n, e0.scaleErrPct, e0.gravDeg, cv::norm(d.up) > 0 ? "" : " not in the dump", e0z.gravDeg, e0.ateMm,
+                e0.simMm);
+    std::printf("truth: after:  scale error %+.2f%%, gravity error %.2f deg (up = -estimated gravity), rigid ATE %.1f mm, "
+                "similarity RMSE %.1f mm\n",
+                e1.scaleErrPct, e1.gravDeg, e1.ateMm, e1.simMm);
+  }
 }
 
 }  // namespace
@@ -341,6 +435,7 @@ int main(int argc, char** argv) {
     else if (a == "--link-td") o.builtTd = next() == "built";
     else if (a == "--no-gravity") o.gravity = false;
     else if (a == "--check") o.check = true;
+    else if (a == "--restart-check") o.restartCheck = true;
     else if (a[0] != '-' && path.empty()) path = a;
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -382,6 +477,24 @@ int main(int argc, char** argv) {
                   its, rd.initialCost, rd.finalCost, rd.iterations, rs.initialCost, rs.finalCost, rs.iterations, dt, dr, dv,
                   dp, scaleP, cv::norm(pd.gravity - ps.gravity));
     }
+    return 0;
+  }
+  if (o.restartCheck) {
+    // Why a second call can start above where the first ended: the first call's final cost by
+    // term against a zero-iteration call's (the restart's starting cost) on the same state, then
+    // again with the preintegrations re-integrated at the final biases beforehand (as the end of
+    // a call does when the biases moved past its threshold).
+    sfm::ViBAProblem p = B.p;
+    const sfm::ViBAResult r1 = sfm::viBundleAdjustSparse(p, o.iters);
+    const sfm::ViBAResult r0 = sfm::viBundleAdjustSparse(p, 0);
+    auto row = [](const char* what, const sfm::ViBAResult& r) {
+      std::printf("  %-44s total %.10g  reproj %.10g  imu %.10g  bias %.10g  prior %.10g\n", what, r.finalCost,
+                  r.reprojCost, r.imuCost, r.biasCost, r.priorCost);
+    };
+    std::printf("restart check (%d iterations, %d preintegrations re-integrated at the end of the call):\n",
+                r1.iterations, r1.repropagated);
+    row("end of the call (its in-loop cost)", r1);
+    row("same state, evaluated by a fresh call", r0);
     return 0;
   }
   for (const char* which : {"dense", "sparse"}) {

@@ -32,6 +32,7 @@ Dump fromScanner(const sfm::Scanner& sc, const sfm::Config& cfg, const sfm::Intr
   if (auto snap = sc.snapshot()) {
     d.sparseShown = snap->numSparse;
     d.dense = snap->numDense;
+    d.up = cv::Vec3d(snap->up[0], snap->up[1], snap->up[2]);
   }
   const auto kp = sc.keyframePoses();
   const auto ks = sc.keyframeStates();

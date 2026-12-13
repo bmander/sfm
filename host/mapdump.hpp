@@ -15,6 +15,8 @@
 //   metric 0|1
 //   window_gravity gx gy gz          the VI-BA window's last gravity (zero until Metric)
 //   counts sparse_shown dense        the final snapshot's sparse (shown) and dense counts
+//   up x y z                         the snapshot's up direction in the map (optional; what the
+//                                    harness's gravity error is measured against)
 //   kf i frame t R(9) t(3) v(3) bg(3) ba(3) hasState link linkT0 linkT1
 //                                    pose world-to-camera; link 0 none, 1 pending, 2 valid,
 //                                    3 broken, its span on the IMU clock when valid
@@ -69,6 +71,7 @@ struct Dump {
   bool metric = false;
   cv::Vec3d windowGravity = cv::Vec3d(0, 0, 0);
   int sparseShown = -1, dense = -1;
+  cv::Vec3d up = cv::Vec3d(0, 0, 0);  // zero: not recorded
   std::vector<Keyframe> kfs;
   std::vector<Point> pts;
   std::vector<Sample> gyro, accel;
