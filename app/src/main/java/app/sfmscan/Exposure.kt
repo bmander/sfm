@@ -9,7 +9,6 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
 
 /*
  * Exposure time held short, gain carrying the brightness (`--es exposure cap`).
@@ -35,9 +34,11 @@ import kotlin.math.sqrt
  *    CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY; the app sets SENSOR_EXPOSURE_TIME,
  *    the camera's own AE picks the gain (and the frame duration, which the 30-30 fps range pins).
  *  - MANUAL (fallback, or `--es exposure manual`): AE off (MANUAL_SENSOR), fixed exposure and
- *    frame duration, and the gain from a slow loop on the analysis frames' mean brightness. With
- *    AE off the camera no longer reports scene flicker, so the 50/60 Hz choice is the default
- *    (60) or `--ei flicker_hz`.
+ *    frame duration, and the gain from a loop on the analysis frames' mean brightness. The
+ *    camera's own AE runs for the first START_RESULTS results after binding (about 2/3 s, also
+ *    long enough for its 50/60 Hz flicker reading), and its exposure x gain sets the first gain,
+ *    so the frames do not start dark or blown out. With AE off the camera no longer reports
+ *    flicker; `--ei flicker_hz` forces the choice.
  * `--es exposure auto` (the default for now) leaves the camera's AE alone, as before.
  *
  * Nothing here changes what is recorded per frame: exposure_ns and iso are the capture result's
@@ -88,7 +89,13 @@ class ExposureControl(
     private var steps = LongArray(0)
     private var step = 0
     private var iso = 0                 // MANUAL: the gain asked for
+    // MANUAL: true until the camera's own AE has run for START_RESULTS results; its exposure x
+    // gain then gives the first gain (no dark or blown-out first second), see onResult.
+    private var starting = false
+    private val startProducts = ArrayList<Double>()
     private var luma = Float.NaN        // latest analysis frame, 0..255
+    private var lumaIso = 0             // the gain and exposure that frame was taken with (0: unknown)
+    private var lumaExpNs = 0L
     private var flicker50Run = 0
     private val winIso = IntArray(WINDOW)
     private val winLuma = FloatArray(WINDOW)
@@ -138,6 +145,8 @@ class ExposureControl(
         makeSteps()
         step = 0
         iso = isoRange?.let { min(max(INITIAL_ISO, it.lower), it.upper) } ?: INITIAL_ISO
+        starting = route == ExposureRoute.MANUAL
+        startProducts.clear()
         resetWindow()
         stepUpIso = -1
     }
@@ -151,7 +160,7 @@ class ExposureControl(
             CaptureRequest.CONTROL_AE_PRIORITY_MODE to CaptureRequest.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY,
             CaptureRequest.SENSOR_EXPOSURE_TIME to steps[step],
         ) else emptyList()
-        ExposureRoute.MANUAL -> listOf(
+        ExposureRoute.MANUAL -> if (starting) emptyList() else listOf(
             CaptureRequest.CONTROL_AE_MODE to CaptureRequest.CONTROL_AE_MODE_OFF,
             CaptureRequest.SENSOR_EXPOSURE_TIME to steps[step],
             CaptureRequest.SENSOR_SENSITIVITY to iso,
@@ -159,10 +168,15 @@ class ExposureControl(
         )
     }
 
-    /** Mean brightness of the latest analysis frame (0..255). Analysis thread. */
+    /**
+     * Mean brightness of the latest analysis frame (0..255), and the gain and exposure time its
+     * capture result reports (null when that result has not been seen). Analysis thread.
+     */
     @Synchronized
-    fun setLuma(v: Float) {
+    fun setLuma(v: Float, frameIso: Int?, frameExposureNs: Long?) {
         luma = v
+        lumaIso = frameIso ?: 0
+        lumaExpNs = frameExposureNs ?: 0L
     }
 
     /**
@@ -188,6 +202,17 @@ class ExposureControl(
             }
         }
         if (isoNow == null || exposureNs == null) return update(change, gain)
+        if (starting) {
+            // The camera's AE converges over the first frames: the later results count.
+            startProducts += exposureNs.toDouble() * isoNow
+            if (startProducts.size < START_RESULTS) return update(change, gain)
+            val tail = startProducts.takeLast(START_RESULTS / 2).sorted()
+            val r = isoRange!!
+            iso = min(r.upper, max(r.lower, (tail[tail.size / 2] / steps[step]).toInt()))
+            starting = false
+            return update("manual exposure starts at ISO $iso, ${ms(steps[step])} ms: the camera's AE had " +
+                "exposure x ISO ${"%.0f".format(Locale.US, tail[tail.size / 2] / 1e6)} ms", false)
+        }
         winIso[winN] = isoNow
         winLuma[winN] = luma
         winN++
@@ -208,11 +233,13 @@ class ExposureControl(
         roomBelow = if (step > 0 && medIso.toDouble() * steps[step] / steps[step - 1] <= 0.6 * ceiling) roomBelow + 1 else 0
         if (darkStalled >= 2 && step < steps.size - 1) {
             step++
+            if (route == ExposureRoute.MANUAL) rescaleIso(steps[step - 1], steps[step])
             stepUpIso = medIso
             darkStalled = 0
             change = "gain exhausted (ISO $medIso, mean luma ${"%.0f".format(Locale.US, meanLuma)}): cap up to ${ms(steps[step])} ms"
         } else if (roomBelow >= 3) {
             step--
+            if (route == ExposureRoute.MANUAL) rescaleIso(steps[step + 1], steps[step])
             roomBelow = 0
             if (step == 0) stepUpIso = -1
             change = "gain to spare (ISO $medIso): cap down to ${ms(steps[step])} ms"
@@ -224,17 +251,27 @@ class ExposureControl(
 
     private fun update(log: String?, gain: Boolean) = if (log != null || gain) ExposureUpdate(true, log) else null
 
+    /** MANUAL: the same brightness at a new exposure time. */
+    private fun rescaleIso(fromNs: Long, toNs: Long) {
+        val r = isoRange ?: return
+        iso = min(r.upper, max(r.lower, (iso.toDouble() * fromNs / toNs).toInt()))
+    }
+
     /**
-     * MANUAL: nudges the gain towards the target brightness every few results; true when it
-     * changed. Damped (square root of the ratio) and bounded, since the frames measured lag the
-     * request by a few frames.
+     * MANUAL: moves the gain towards the target brightness every few results; true when it
+     * changed. The correction is computed from the gain and exposure the measured frame was
+     * actually taken with (its capture result), not from the gain last asked for, so the few
+     * frames a request takes to show up in the image cannot make it overshoot; a frame whose
+     * result is unknown is skipped. Brightness is gamma-encoded, roughly gain^(1/2.2), so the
+     * exponent 1.5 closes about two thirds of the gap per step (and is still stable if the
+     * response were linear). Bounded to 4x either way per step.
      */
     private fun manualGain(): Boolean {
         val r = isoRange ?: return false
-        if (luma.isNaN() || ++sinceIsoChange < GAIN_EVERY) return false
+        if (luma.isNaN() || lumaIso <= 0 || lumaExpNs <= 0 || ++sinceIsoChange < GAIN_EVERY) return false
         sinceIsoChange = 0
-        val ratio = min(2f, max(0.5f, LUMA_TARGET / max(luma, 1f)))
-        val want = min(r.upper, max(r.lower, (iso * sqrt(ratio)).toInt()))
+        val ratio = min(4.0, max(0.25, Math.pow(LUMA_TARGET.toDouble() / max(luma, 1f), GAIN_EXPONENT)))
+        val want = min(r.upper, max(r.lower, (lumaIso * (lumaExpNs.toDouble() / steps[step]) * ratio).toInt()))
         if (abs(want - iso) <= 0.04 * iso) return false
         iso = want
         return true
@@ -289,6 +326,8 @@ class ExposureControl(
         const val FLICKER_RESULTS = 15
         const val GAIN_EVERY = 3
         const val INITIAL_ISO = 400
+        const val START_RESULTS = 20     // MANUAL: results of the camera's AE before taking over
+        const val GAIN_EXPONENT = 1.5
         const val LUMA_TARGET = 110f     // mean of the frame's centre, 0..255
         const val LUMA_DARK = 70f
 

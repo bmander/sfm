@@ -956,7 +956,12 @@ class MainActivity : ComponentActivity() {
 
     private fun analyze(image: ImageProxy) {
         try {
-            exposure?.let { if (it.route != ExposureRoute.NONE) it.setLuma(centreLuma(image)) }
+            exposure?.let {
+                if (it.route != ExposureRoute.NONE) {
+                    val fm = metas.find(image.imageInfo.timestamp)
+                    it.setLuma(centreLuma(image), fm?.iso, fm?.exposureNs)
+                }
+            }
             if (!scanning) return
             val rec = recorder
             val w = image.width
