@@ -4,6 +4,7 @@
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //                            [--drift RATE SEED] [--split-points FILE K]
+//                            [--start-scale E] [--tight] [--label-col N]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -36,6 +37,7 @@
 #include "eval.hpp"
 #include "mapdump.hpp"
 #include "mapper.hpp"
+#include "vi_ba_sparse.hpp"
 
 namespace {
 
@@ -83,6 +85,7 @@ int runMapperPassTool(int argc, char** argv) {
   // --drop-points FILE: lines "<dump point index> <0|1>", points labelled 1 are left out of the
   // job; --drop-random N SEED: N points chosen at random are left out (the control).
   std::string dropPath;
+  int labelCol = 0;  // --label-col N: which label column of a label file (0: the last)
   // --split-points FILE K: points labelled 1 are split into segments of at most K keyframes.
   std::string splitPath;
   int splitK = 0;
@@ -101,6 +104,10 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--readout" && i + 1 < argc) readout = std::atof(argv[++i]);
     else if (a == "--imu-noise" && i + 1 < argc) imuScale = std::atof(argv[++i]);
     else if (a == "--truth-audit") truthAudit = true;
+    else if (a == "--label-col") labelCol = next();
+    else if (a == "--tight") {
+      sfm::viBASparseStopGain() = 1e-14;  // run to the minimum (with --full for the iteration cap)
+    }
     else if (a == "--start-scale" && i + 1 < argc) {
       startScale = std::atof(argv[++i]);
       haveStartScale = true;
@@ -158,22 +165,31 @@ int runMapperPassTool(int argc, char** argv) {
   job0.imu.gravity = d.gravity;
   job0.gravity = cv::Vec3d(0, 0, -d.gravity);
   for (const auto& k : d.kfs) job0.kfs.push_back({k.t, k.pose, k.v, k.bg, k.ba, k.hasState});
+  // Label files: "<point index> <label> [<label> ...]" per line; --label-col picks the label
+  // column (1 = the first after the index; 0, the default, = the last).
+  auto readLabels = [&](const std::string& path, std::vector<char>& out) {
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+      std::istringstream is(line);
+      long idx;
+      std::vector<int> labs;
+      int v;
+      if (!(is >> idx)) continue;
+      while (is >> v) labs.push_back(v);
+      if (labs.empty() || idx < 0 || idx >= (long)out.size()) continue;
+      const int c = labelCol <= 0 ? (int)labs.size() : std::min(labelCol, (int)labs.size());
+      if (labs[c - 1]) out[idx] = 1;
+    }
+  };
   std::vector<char> drop(d.pts.size(), 0);
   std::vector<char> split(d.pts.size(), 0);
   size_t splitPts = 0, splitSegs = 0, splitLost = 0;
   if (!splitPath.empty()) {
-    std::ifstream f(splitPath);
-    long idx;
-    int lab;
-    while (f >> idx >> lab)
-      if (idx >= 0 && idx < (long)split.size() && lab) split[idx] = 1;
+    readLabels(splitPath, split);
   }
   if (!dropPath.empty()) {
-    std::ifstream f(dropPath);
-    long idx;
-    int lab;
-    while (f >> idx >> lab)
-      if (idx >= 0 && idx < (long)drop.size() && lab) drop[idx] = 1;
+    readLabels(dropPath, drop);
   }
   if (dropRandom > 0) {
     cv::RNG rng(dropSeed);

@@ -52,6 +52,9 @@ struct ViLeverArm {
   std::vector<std::string> covNames;                    // out, one per row of cov
 };
 
+// The relative cost decrease below which the solve stops (1e-5). A host diagnostic
+// (mapperpass --tight) lowers it to find the true minimum; nothing in the app changes it.
+double& viBASparseStopGain();
 ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs = nullptr,
                                 ViLeverArm* lever = nullptr);
 

@@ -184,6 +184,11 @@ std::vector<cv::Vec2d> viReprojResiduals(const ViBAProblem& p, const ViRollingSh
   return out;
 }
 
+double& viBASparseStopGain() {
+  static double g = 1e-5;
+  return g;
+}
+
 ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs, ViLeverArm* lever) {
   VIBA_CLOCK(tSetup0);
   ViBAResult res;
@@ -729,12 +734,12 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
     VIBA_PROF(prof_->it.back().cost = cur.total());
     // Stricter than ba.cpp's 1e-4: the inertial cost is orders of magnitude smaller than the
     // reprojection cost, so a relative test that loose can stop before the IMU terms settle.
-    const bool stop = !accepted || gain < 1e-5 || it + 1 >= maxIterations;
+    const bool stop = !accepted || gain < viBASparseStopGain() || it + 1 >= maxIterations;
     if (stop && calFree && n > 0) {
       covPass = true;
       continue;
     }
-    if (!accepted || gain < 1e-5) break;
+    if (!accepted || gain < viBASparseStopGain()) break;
   }
 
   VIBA_CLOCK(tF0);
