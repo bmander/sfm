@@ -2,6 +2,7 @@
 // the scanner as a phone would, and measure the result against the truth.
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -128,6 +129,9 @@ struct Options {
   std::string recordDir; // the run as a phone-format dataset (see replay.cpp), with truth.txt
   bool rawFrames = false; // skip the JPEG round trip (exactly the old harness's pixels; no cache)
   bool verbose = true;
+  // Called after finish() and waitIdle(), before anything is measured (selfcheck's dense chunk
+  // checks). It may change the scanner's map: the Result then describes the changed map.
+  std::function<void(sfm::Scanner&)> atEnd;
 };
 
 const synth::Scene& scene();
