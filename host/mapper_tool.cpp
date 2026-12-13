@@ -2,6 +2,7 @@
 //
 //   sfm_host mapperpass DUMP [--iters N] [--passes N] [--full N] [--force]
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
+//                            [--truth-audit] [--truth-obs SIGMA]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -64,7 +65,13 @@ int runMapperPassTool(int argc, char** argv) {
   int iters = 8, passes = 5, full = 100;
   bool force = false, kernel = true;
   double readout = 0;  // --readout SECONDS: rolling-shutter readout (Config::readoutS)
-  double imuScale = 1;  // --imu-noise K: the IMU's noise and bias walk densities times K (a diagnostic)
+  double imuScale = 1;
+  // Diagnostics against the dump's truth poses: --truth-audit prints the observations' residuals
+  // against points triangulated through the true poses, by track age (keyframes since the
+  // point's first) and image region; --truth-obs SIGMA replaces every observation by that
+  // point's true projection plus iid Gaussian noise of SIGMA px (0: none) before the solves.
+  bool truthAudit = false;
+  double truthObs = -1;  // --imu-noise K: the IMU's noise and bias walk densities times K (a diagnostic)
   std::string mergedPath, pairsPath;
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
@@ -76,6 +83,8 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--no-kernel") kernel = false;
     else if (a == "--readout" && i + 1 < argc) readout = std::atof(argv[++i]);
     else if (a == "--imu-noise" && i + 1 < argc) imuScale = std::atof(argv[++i]);
+    else if (a == "--truth-audit") truthAudit = true;
+    else if (a == "--truth-obs" && i + 1 < argc) truthObs = std::atof(argv[++i]);
     else if (a == "--merged" && i + 1 < argc) mergedPath = argv[++i];
     else if (a == "--pairs" && i + 1 < argc) pairsPath = argv[++i];
     else if (a[0] != '-' && path.empty()) path = a;
@@ -129,6 +138,142 @@ int runMapperPassTool(int argc, char** argv) {
   o.pixelSigma = d.pixelSigma * 640.0 / d.width;
   o.crossVisitKernel = kernel;
   o.readoutS = readout;
+  {
+    bool all = !d.kfs.empty();
+    for (const auto& k : d.kfs) all = all && k.hasTruth;
+    if ((truthAudit || truthObs >= 0) && !all) {
+      std::fprintf(stderr, "mapperpass: the dump has no truth pose for every keyframe\n");
+      return 1;
+    }
+    if (all && (truthAudit || truthObs >= 0)) {
+      const sfm::Intrinsics& K = job0.K;
+      auto project = [&](const sfm::Pose& P, const cv::Vec3d& X, cv::Point2d& uv) {
+        const cv::Vec3d c = P.R * X + P.t;
+        if (c[2] <= 1e-6) return false;
+        uv = cv::Point2d(K.fx * c[0] / c[2] + K.cx, K.fy * c[1] / c[2] + K.cy);
+        return true;
+      };
+      // Triangulate each job point through the true poses: linear, then Gauss-Newton.
+      std::vector<cv::Vec3d> Xt(job0.X.size());
+      std::vector<char> ok(job0.X.size(), 0);
+      for (size_t j = 0; j < job0.X.size(); j++) {
+        const auto& ob = job0.obs[j];
+        cv::Mat A((int)(2 * ob.size()), 4, CV_64F);
+        for (size_t i = 0; i < ob.size(); i++) {
+          const sfm::Pose& P = d.kfs[ob[i].first].truth;
+          const double x = (ob[i].second.x - K.cx) / K.fx, y = (ob[i].second.y - K.cy) / K.fy;
+          for (int c = 0; c < 4; c++) {
+            const double r0 = c < 3 ? P.R(0, c) : P.t[0], r1 = c < 3 ? P.R(1, c) : P.t[1], r2 = c < 3 ? P.R(2, c) : P.t[2];
+            A.at<double>((int)(2 * i), c) = x * r2 - r0;
+            A.at<double>((int)(2 * i + 1), c) = y * r2 - r1;
+          }
+        }
+        cv::Mat w, u, vt;
+        cv::SVD::compute(A, w, u, vt);
+        const double h = vt.at<double>(3, 3);
+        if (std::abs(h) < 1e-12) continue;
+        cv::Vec3d X(vt.at<double>(3, 0) / h, vt.at<double>(3, 1) / h, vt.at<double>(3, 2) / h);
+        bool good = true;
+        for (int it = 0; it < 5 && good; it++) {
+          cv::Matx33d H = cv::Matx33d::zeros();
+          cv::Vec3d g(0, 0, 0);
+          for (const auto& o : ob) {
+            const sfm::Pose& P = d.kfs[o.first].truth;
+            const cv::Vec3d c = P.R * X + P.t;
+            if (c[2] <= 1e-6) { good = false; break; }
+            const double iz = 1 / c[2];
+            const cv::Matx23d Jc(K.fx * iz, 0, -K.fx * c[0] * iz * iz, 0, K.fy * iz, -K.fy * c[1] * iz * iz);
+            const cv::Matx23d J = Jc * P.R;
+            const cv::Vec2d r(K.fx * c[0] * iz + K.cx - o.second.x, K.fy * c[1] * iz + K.cy - o.second.y);
+            H += J.t() * J;
+            g += J.t() * r;
+          }
+          if (good) X -= H.inv(cv::DECOMP_CHOLESKY) * g;
+        }
+        if (!good) continue;
+        Xt[j] = X;
+        ok[j] = 1;
+      }
+      if (truthAudit) {
+        // Mean residual by track age (keyframes since the point's first observation), along the
+        // track's image motion at that observation (towards the next observation of the point;
+        // the last one uses the previous) and across it. SE clustered by point: the per-point
+        // mean in the bin, its spread over points / sqrt(points).
+        const int nb = 6;
+        const char* ageName[nb] = {"0", "1", "2-4", "5-9", "10-19", "20+"};
+        auto bin = [](int a) { return a == 0 ? 0 : a == 1 ? 1 : a <= 4 ? 2 : a <= 9 ? 3 : a <= 19 ? 4 : 5; };
+        std::vector<std::vector<double>> ptAlong(nb), ptAcross(nb);
+        size_t nObs[nb] = {};
+        double rms[nb] = {};
+        for (size_t j = 0; j < job0.X.size(); j++) {
+          if (!ok[j]) continue;
+          std::vector<std::pair<int, cv::Point2f>> ob = job0.obs[j];
+          std::sort(ob.begin(), ob.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+          if (ob.size() < 2) continue;
+          double sa[nb] = {}, sc[nb] = {};
+          int cnt[nb] = {};
+          for (size_t i = 0; i < ob.size(); i++) {
+            cv::Point2d uv;
+            if (!project(d.kfs[ob[i].first].truth, Xt[j], uv)) continue;
+            const cv::Point2f other = i + 1 < ob.size() ? ob[i + 1].second : ob[i - 1].second;
+            cv::Vec2d m(other.x - ob[i].second.x, other.y - ob[i].second.y);
+            if (i + 1 >= ob.size()) m = -m;
+            const double mn = cv::norm(m);
+            if (mn < 0.5) continue;  // too little motion to give a direction
+            m *= 1 / mn;
+            const cv::Vec2d r(ob[i].second.x - uv.x, ob[i].second.y - uv.y);
+            const int b = bin(ob[i].first - ob[0].first);
+            sa[b] += r.dot(m);
+            sc[b] += r[0] * -m[1] + r[1] * m[0];
+            cnt[b]++;
+            nObs[b]++;
+            rms[b] += r.dot(r);
+          }
+          for (int b = 0; b < nb; b++)
+            if (cnt[b]) {
+              ptAlong[b].push_back(sa[b] / cnt[b]);
+              ptAcross[b].push_back(sc[b] / cnt[b]);
+            }
+        }
+        auto meanSe = [](const std::vector<double>& v, double& m, double& se) {
+          m = 0;
+          for (double x : v) m += x;
+          m /= std::max<size_t>(1, v.size());
+          double s2 = 0;
+          for (double x : v) s2 += (x - m) * (x - m);
+          se = v.size() > 1 ? std::sqrt(s2 / (v.size() - 1) / v.size()) : 0;
+        };
+        std::printf("truth audit: observation minus the true-pose projection of the point triangulated through the true "
+                    "poses (px), by age in keyframes; along / across the track's image motion; SE clustered by point\n");
+        for (int b = 0; b < nb; b++) {
+          if (!nObs[b]) continue;
+          double ma, sea, mc, sec;
+          meanSe(ptAlong[b], ma, sea);
+          meanSe(ptAcross[b], mc, sec);
+          std::printf("  age %-5s: %6zu obs on %5zu points, RMS %.3f; along %+.4f (SE %.4f, %+.1f SE); across %+.4f (SE %.4f, "
+                      "%+.1f SE)\n",
+                      ageName[b], nObs[b], ptAlong[b].size(), std::sqrt(rms[b] / nObs[b]), ma, sea, sea > 0 ? ma / sea : 0.0, mc,
+                      sec, sec > 0 ? mc / sec : 0.0);
+        }
+      }
+      if (truthObs >= 0) {
+        cv::RNG rng(4242);
+        size_t replaced = 0, dropped = 0;
+        for (size_t j = 0; j < job0.X.size(); j++)
+          for (auto& o : job0.obs[j]) {
+            cv::Point2d uv;
+            if (!ok[j] || !project(d.kfs[o.first].truth, Xt[j], uv)) {
+              dropped++;
+              continue;
+            }
+            o.second = cv::Point2f((float)(uv.x + rng.gaussian(truthObs)), (float)(uv.y + rng.gaussian(truthObs)));
+            replaced++;
+          }
+        std::printf("truth observations: %zu replaced by true projections + %.2f px noise (%zu left as they were)\n",
+                    replaced, truthObs, dropped);
+      }
+    }
+  }
   int nState = 0;
   for (const auto& k : job0.kfs) nState += k.hasState;
   size_t nObs = 0;
