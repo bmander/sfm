@@ -2232,7 +2232,11 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
     case State::Finished:
       break;
   }
-  if (m.guard) m.guard->endFrame(m.frameT, m.state == State::Tracking, m.curPose);  // S2.5
+  if (m.guard) {  // S2.5
+    const bool healthy = m.mappedCount() >= RelocDriver::kProbationMapped && m.pnpN > 0 &&
+                         m.pnpInliers >= RelocDriver::kProbationRatio * m.pnpN;
+    m.guard->endFrame(m.frameT, m.state == State::Tracking, m.curPose, healthy);
+  }
   if (m.greloc) m.globalReloc(in, gray, pyr);  // S2.5
   m.prevPyr = std::move(pyr);
   m.prevTracked = m.state == State::Tracking;

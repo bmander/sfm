@@ -266,7 +266,9 @@ class LossGuard {
 
   // Once per frame after the state machine: a tracked frame becomes the reference, any other
   // carries the attitude forward to t.
-  void endFrame(double t, bool tracking, const Pose& pose);
+  // healthy: tracked by the probation criterion (RelocDriver::kProbationMapped mapped tracks, PnP
+  // inlier ratio kProbationRatio); diagnosis of the reference attitude only.
+  void endFrame(double t, bool tracking, const Pose& pose, bool healthy = true);
 
   struct Verdict {
     bool ok = true;
@@ -276,6 +278,7 @@ class LossGuard {
     double rotDeg = -1, rotSigDeg = -1;   // < 0: the rotation check did not run
     double rotSigAltDeg = -1;             // sigma with the other s_bg measurement
     double rotEarlyDeg = -1;              // diagnosis: the rotation against R0early_
+    double rotHealthyDeg = -1, healthyAgeS = -1;  // diagnosis: against the last healthy frame's attitude
     double turnedDeg = 0;                 // gyro rotation since the loss
     const char* rotState = "";            // why it did not: "horizon", "gyro gap", "no gyro", ...
   };
@@ -312,6 +315,9 @@ class LossGuard {
   cv::Matx33d R0_;
   cv::Matx33d R0early_;      // diagnosis: the attitude at t0 from the tracked frame ~kEarlyRefS before it
   bool haveEarly_ = false;
+  cv::Matx33d Rhealthy_, R0healthy_;  // diagnosis: the last healthy frame's attitude, and it carried to t0
+  double tHealthy_ = -1, healthyAgeS_ = -1;
+  bool haveHealthy0_ = false;
   std::deque<std::pair<double, cv::Matx33d>> hist_;  // tracked frames, last ~kBiasSpanS + 3 s
   std::vector<Carried> prop_;                         // the loss so far: carried attitude per frame
   bool off_ = false;  // SFM_RELOC_NO_DR
