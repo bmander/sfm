@@ -30,8 +30,13 @@ inline double rho(double e2, double h) {
 struct Factors {
   Mat3 R_cb;
   Vec3 p_cb;
+  Intrinsics K;            // the problem's K with fx, fy times focalScale
   bool leverFree = false;  // p_cb is an unknown with this prior (diagonal information)
   Vec3 leverMean = Vec3::Zero(), leverInfo = Vec3::Zero();
+  bool tdFree = false, focalFree = false;  // the other calibration unknowns (ViLeverArm)
+  double tdShift = 0, tdInfo = 0;          // observation-time shift (s), prior mean 0
+  double focalScale = 1, focalInfo = 0;    // prior mean 1
+  int nCal() const { return (leverFree ? 3 : 0) + (tdFree ? 1 : 0) + (focalFree ? 1 : 0); }
   double G = 9.81;
   double sigma = 1, h = 2;  // pixel sigma, Huber threshold in sigmas
   std::vector<char> imuUse;
@@ -52,8 +57,9 @@ struct Costs {
 // readout shift the camera at the shifted body pose.
 inline const BodyCamera& obsCamera(const ViRollingShutter* rs, const Factors& f, const std::vector<NavState>& X,
                                    const std::vector<BodyCamera>& cams, const BAObs& o, size_t i, BodyCamera* tmp) {
-  if (!rs || rs->obsDt[i] == 0) return cams[o.cam];
-  const double dt = rs->obsDt[i];
+  if (!rs) return cams[o.cam];
+  const double dt = rs->obsDt[i] + f.tdShift;
+  if (dt == 0) return cams[o.cam];
   const NavState& x = X[o.cam];
   const cv::Vec3d& w = rs->omega[o.cam];
   *tmp = bodyCamera(f.R_cb, f.p_cb, x.R * imu_math::expSO3(Vec3(w[0], w[1], w[2]) * dt), x.p + x.v * dt);
@@ -72,7 +78,7 @@ Costs evalCost(const ViBAProblem& p, const Factors& f, const std::vector<NavStat
   for (size_t i = 0; i < p.obs.size(); i++) {
     const BAObs& o = p.obs[i];
     Vec2 r;
-    if (!reprojFactor(p.K, obsCamera(rs, f, X, cams, o, i, &tmp), toE(pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth, &r,
+    if (!reprojFactor(f.K, obsCamera(rs, f, X, cams, o, i, &tmp), toE(pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth, &r,
                       nullptr, nullptr)) {
       c.reproj += behind;
       continue;
@@ -99,6 +105,8 @@ Costs evalCost(const ViBAProblem& p, const Factors& f, const std::vector<NavStat
     const Vec3 r = f.p_cb - f.leverMean;
     c.prior += 0.5 * r.dot(f.leverInfo.cwiseProduct(r));
   }
+  if (f.tdFree) c.prior += 0.5 * f.tdInfo * f.tdShift * f.tdShift;
+  if (f.focalFree) c.prior += 0.5 * f.focalInfo * (f.focalScale - 1) * (f.focalScale - 1);
   return c;
 }
 
@@ -144,6 +152,7 @@ void addFactorBlocks(BlockSystem& H, Eigen::VectorXd& b, const std::vector<SegV>
 
 std::vector<cv::Vec2d> viReprojResiduals(const ViBAProblem& p, const ViRollingShutter* rs) {
   Factors f;
+  f.K = p.K;
   f.R_cb = toE(p.imu.R_cam_imu);
   f.p_cb = toE(p.imu.p_cam_imu);
   std::vector<NavState> X(p.kfs.size());
@@ -162,7 +171,7 @@ std::vector<cv::Vec2d> viReprojResiduals(const ViBAProblem& p, const ViRollingSh
   for (size_t i = 0; i < p.obs.size(); i++) {
     const BAObs& o = p.obs[i];
     Vec2 r;
-    if (reprojFactor(p.K, obsCamera(rs, f, X, cams, o, i, &tmp), toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
+    if (reprojFactor(f.K, obsCamera(rs, f, X, cams, o, i, &tmp), toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
                      &r, nullptr, nullptr))
       out[i] = cv::Vec2d(r[0], r[1]);
   }
@@ -185,6 +194,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
   }
 
   Factors f;
+  f.K = p.K;
   f.R_cb = toE(p.imu.R_cam_imu);
   f.p_cb = toE(p.imu.p_cam_imu);
   f.G = cv::norm(p.gravity);
@@ -192,10 +202,28 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
   f.sigma = p.pixelSigma > 0 ? p.pixelSigma : 1.0;
   f.h = p.huber / f.sigma;
   if (lever) {
-    f.leverFree = true;
+    f.leverFree = lever->freeLever;
     f.leverMean = toE(lever->priorMean);
     for (int a = 0; a < 3; a++) f.leverInfo[a] = 1.0 / (lever->priorSigma[a] * lever->priorSigma[a]);
+    f.tdFree = lever->freeTd && rs;  // the time shift moves the body along omega and v
+    f.tdInfo = 1.0 / (lever->tdPriorSigma * lever->tdPriorSigma);
+    f.focalFree = lever->freeFocal;
+    f.focalInfo = 1.0 / (lever->focalPriorSigma * lever->focalPriorSigma);
+    // Resume from an earlier call on the same problem: p.K already carries lever->focalScale.
+    if (f.tdFree) f.tdShift = lever->td;
+    if (f.focalFree) f.focalScale = lever->focalScale;
   }
+  Intrinsics Knom = p.K;  // the K the focal scale multiplies
+  Knom.fx /= f.focalScale;
+  Knom.fy /= f.focalScale;
+  const int nC = f.nCal();
+  const bool calFree = nC > 0;
+  const int cTd = f.leverFree ? 3 : 0, cF = cTd + (f.tdFree ? 1 : 0);  // positions in the block
+  using MatC3 = Eigen::Matrix<double, Eigen::Dynamic, 3, 0, 5, 3>;
+  using MatC6 = Eigen::Matrix<double, Eigen::Dynamic, 6, 0, 5, 6>;
+  using MatCC = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, 5, 5>;
+  using VecC = Eigen::Matrix<double, Eigen::Dynamic, 1, 0, 5, 1>;
+  using Mat2C = Eigen::Matrix<double, 2, Eigen::Dynamic, 0, 2, 5>;
 
   std::vector<NavState> X(nK);
   for (int k = 0; k < nK; k++) {
@@ -263,8 +291,8 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
   }
   const int gOff = p.refineGravity ? n : -1;
   if (p.refineGravity) n += 2;
-  const int lOff = f.leverFree ? n : -1;  // the free lever arm: last, after gravity
-  if (f.leverFree) n += 3;
+  const int lOff = calFree ? n : -1;  // the free calibration unknowns: last, after gravity
+  n += nC;
 
   // Observations grouped by point and, within a point, ordered by keyframe (two stable
   // counting sorts). Since block offsets grow with the keyframe index, a point's later
@@ -308,10 +336,10 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
   if (lOff >= 0) {
     lVar = (int)Hs.off.size();
     Hs.off.push_back(lOff);
-    Hs.size.push_back(3);
+    Hs.size.push_back(nC);
   }
-  std::vector<Mat3> Hlp(f.leverFree ? nP : 0);                 // lever-point, per point
-  std::vector<Eigen::Matrix<double, 3, 6>> Slc(f.leverFree ? nK : 0);  // Schur lever-pose, per attempt
+  std::vector<MatC3> Hlp(calFree ? nP : 0);  // calibration-point, per point
+  std::vector<MatC6> Slc(calFree ? nK : 0);  // Schur calibration-pose, per attempt
   // Pose-pose blocks of the Schur complement ("slots"), one per pair of free poses that share a
   // point, both orders folded onto (newer, older); and for each point, the slot of each pair of
   // its observations (by its keyframe-ordered list), -1 where a pose is fixed.
@@ -421,14 +449,25 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
     for (int k = 0; k < nK; k++) cams[k] = bodyCamera(f.R_cb, f.p_cb, X[k].R, X[k].p);
     std::vector<Eigen::Matrix<double, 6, 6>> Hcc(nK, Eigen::Matrix<double, 6, 6>::Zero());
     std::vector<Vec6> bc(nK, Vec6::Zero());
-    std::vector<Eigen::Matrix<double, 3, 6>> Hlc(f.leverFree ? nK : 0, Eigen::Matrix<double, 3, 6>::Zero());
-    Mat3 Hll = Mat3::Zero();
-    Vec3 bl = Vec3::Zero();
-    if (f.leverFree) {
-      std::fill(Hlp.begin(), Hlp.end(), Mat3::Zero());
-      Hll = f.leverInfo.asDiagonal();
-      bl = f.leverInfo.cwiseProduct(f.p_cb - f.leverMean);
+    std::vector<MatC6> Hlc(calFree ? nK : 0, MatC6::Zero(nC, 6));
+    MatCC Hll = MatCC::Zero(nC, nC);
+    VecC bl = VecC::Zero(nC);
+    if (calFree) {
+      std::fill(Hlp.begin(), Hlp.end(), MatC3::Zero(nC, 3));
+      if (f.leverFree) {
+        Hll.topLeftCorner<3, 3>() = f.leverInfo.asDiagonal();
+        bl.head<3>() = f.leverInfo.cwiseProduct(f.p_cb - f.leverMean);
+      }
+      if (f.tdFree) {
+        Hll(cTd, cTd) = f.tdInfo;
+        bl[cTd] = f.tdInfo * f.tdShift;
+      }
+      if (f.focalFree) {
+        Hll(cF, cF) = f.focalInfo;
+        bl[cF] = f.focalInfo * (f.focalScale - 1);
+      }
     }
+    Mat2C Jcal(2, std::max(nC, 1));
     for (int i = 0; i < nO; i++) {
       const BAObs& o = p.obs[i];
       const int off = poseOff[o.cam];
@@ -438,23 +477,36 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       Mat2x3 Jp;
       BodyCamera tmp;
       const BodyCamera& cam = obsCamera(rs, f, X, cams, o, i, &tmp);
-      if (!reprojFactor(p.K, cam, toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
+      if (!reprojFactor(f.K, cam, toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
                         &r, off >= 0 ? &Jc : nullptr, &Jp))
         continue;
+      const Vec2 pred = r + Vec2(o.px.x, o.px.y);  // the predicted pixel (before scaling r)
       r *= is;
       Jp *= is;
       const double e = r.norm();
       const double w = e <= f.h ? 1.0 : f.h / e;
       Hpp[o.pt].noalias() += w * Jp.transpose() * Jp;
       bp[o.pt].noalias() += w * Jp.transpose() * r;
-      if (f.leverFree) {
+      if (calFree) {
         // X_c = R_cw X + t_cw with t_cw carrying + p_cb: d r / d p_cb = d proj / d X_c, and
         // Jp = d proj / d X_c * R_cw.
         const Mat2x3 Jl = Jp * cam.R_cw.transpose();
-        Hll.noalias() += w * Jl.transpose() * Jl;
-        bl.noalias() += w * Jl.transpose() * r;
-        Hlp[o.pt].noalias() += w * Jl.transpose() * Jp;
-        if (off >= 0) Hlc[o.cam].noalias() += w * Jl.transpose() * (Jc * is);
+        if (f.leverFree) Jcal.leftCols<3>() = Jl;
+        if (f.tdFree) {
+          // The body at R Exp(omega dt), p + v dt: d X_c / d dt = -R_cb (omega x X_b) - R_cw v,
+          // X_b the point in body axes (Jacobian at the shifted pose).
+          const cv::Vec3d& wv = rs->omega[o.cam];
+          const Vec3 Xb = f.R_cb.transpose() * (cam.R_cw * toE(p.pts[o.pt]) + cam.t_cw - f.p_cb);
+          const Vec3 dXc = -f.R_cb * Vec3(wv[0], wv[1], wv[2]).cross(Xb) - cam.R_cw * X[o.cam].v;
+          Jcal.col(cTd) = Jl * dXc;
+        }
+        if (f.focalFree)
+          Jcal.col(cF) = is * Vec2((pred[0] - f.K.cx) / f.focalScale, (pred[1] - f.K.cy) / f.focalScale);
+        const Mat2C Jk = Jcal.leftCols(nC);
+        Hll.noalias() += w * Jk.transpose() * Jk;
+        bl.noalias() += w * Jk.transpose() * r;
+        Hlp[o.pt].noalias() += w * Jk.transpose() * Jp;
+        if (off >= 0) Hlc[o.cam].noalias() += w * Jk.transpose() * (Jc * is);
       }
       if (off < 0) continue;
       Jc *= is;
@@ -467,11 +519,11 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       if (poseOff[k] < 0) continue;
       Hs.at(poseVar[k], poseVar[k]) += Hcc[k];
       b.segment<6>(poseOff[k]) += bc[k];
-      if (f.leverFree) Hs.at(lVar, poseVar[k]) += Hlc[k];
+      if (calFree) Hs.at(lVar, poseVar[k]) += Hlc[k];
     }
-    if (f.leverFree) {
+    if (calFree) {
       Hs.at(lVar, lVar) += Hll;
-      b.segment<3>(lOff) += bl;
+      b.segment(lOff, nC) += bl;
     }
     VIBA_PROF({
       prof_->it.emplace_back();
@@ -484,18 +536,18 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       VIBA_CLOCK(tA0);
       for (auto& B : slot) B.setZero();
       gv = b;
-      Mat3 Sll = Mat3::Zero();
-      if (f.leverFree) std::fill(Slc.begin(), Slc.end(), Eigen::Matrix<double, 3, 6>::Zero());
+      MatCC Sll = MatCC::Zero(nC, nC);
+      if (calFree) std::fill(Slc.begin(), Slc.end(), MatC6::Zero(nC, 6));
       for (int j = 0; j < nP; j++) {
         Mat3 Hd = Hpp[j];
         const double lam = covPass ? 0.0 : lambda;
         for (int a = 0; a < 3; a++) Hd(a, a) = Hd(a, a) * (1.0 + lam) + 1e-9;
         Hinv[j] = Hd.inverse();
         if (n == 0) continue;
-        if (f.leverFree) {
-          const Mat3 Yl = Hlp[j] * Hinv[j];
+        if (calFree) {
+          const MatC3 Yl = Hlp[j] * Hinv[j];
           Sll.noalias() -= Yl * Hlp[j].transpose();
-          gv.segment<3>(lOff) -= Yl * bp[j];
+          gv.segment(lOff, nC) -= Yl * bp[j];
           for (int ia = start[j]; ia < start[j + 1]; ia++) {
             const int oi = ord[ia];
             if (camOff[oi] >= 0) Slc[p.obs[oi].cam].noalias() -= Yl * Hcp[oi].transpose();
@@ -532,7 +584,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       };
       for (size_t q = 0; q < Hs.blocks.size(); q++) put(Hs.blockRC[q].first, Hs.blockRC[q].second, Hs.blocks[q]);
       for (size_t q = 0; q < slot.size(); q++) put(slotRC[q].first, slotRC[q].second, slot[q]);
-      if (f.leverFree) {
+      if (calFree) {
         put(lVar, lVar, Sll);
         for (int k = 0; k < nK; k++)
           if (poseVar[k] >= 0) put(lVar, poseVar[k], Slc[k]);
@@ -558,12 +610,32 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
         }
         llt.factorize(Ssp);
         if (covPass) {
-          if (llt.info() == Eigen::Success)
-            for (int a = 0; a < 3; a++) {
-              Eigen::VectorXd e = Eigen::VectorXd::Zero(n);
-              e[lOff + a] = 1;
-              lever->sigma[a] = std::sqrt(std::max(0.0, llt.solve(e)[lOff + a]));
+          if (llt.info() == Eigen::Success) {
+            std::vector<int> idx;
+            lever->covNames.clear();
+            const char* ln[3] = {"lever x", "lever y", "lever z"};
+            for (int a = 0; a < nC; a++) {
+              idx.push_back(lOff + a);
+              lever->covNames.push_back(f.leverFree && a < 3 ? ln[a] : (f.tdFree && a == cTd) ? "td" : "focal");
             }
+            if (gOff >= 0)
+              for (int a = 0; a < 2; a++) {
+                idx.push_back(gOff + a);
+                lever->covNames.push_back(a == 0 ? "gravity tilt 1" : "gravity tilt 2");
+              }
+            lever->cov = cv::Mat::zeros((int)idx.size(), (int)idx.size(), CV_64F);
+            for (size_t a = 0; a < idx.size(); a++) {
+              Eigen::VectorXd e = Eigen::VectorXd::Zero(n);
+              e[idx[a]] = 1;
+              const Eigen::VectorXd col = llt.solve(e);
+              for (size_t c = 0; c < idx.size(); c++) lever->cov.at<double>((int)c, (int)a) = col[idx[c]];
+            }
+            auto sd = [&](int a) { return std::sqrt(std::max(0.0, lever->cov.at<double>(a, a))); };
+            if (f.leverFree)
+              for (int a = 0; a < 3; a++) lever->sigma[a] = sd(a);
+            if (f.tdFree) lever->tdSigma = sd(cTd);
+            if (f.focalFree) lever->focalSigma = sd(cF);
+          }
           covDone = true;
           break;
         }
@@ -608,14 +680,20 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
           const int oi = ord[ia];
           if (camOff[oi] >= 0) v += Hcp[oi].transpose() * dx.segment<6>(camOff[oi]);
         }
-        if (f.leverFree) v += Hlp[j].transpose() * dx.segment<3>(lOff);
+        if (calFree) v += Hlp[j].transpose() * dx.segment(lOff, nC);
         candPts[j] -= toCv(Vec3(Hinv[j] * v));
       }
       Factors fc;
       const Factors* fe = &f;
-      if (f.leverFree) {
+      if (calFree) {
         fc = f;
-        fc.p_cb = f.p_cb + dx.segment<3>(lOff);
+        if (f.leverFree) fc.p_cb = f.p_cb + dx.segment<3>(lOff);
+        if (f.tdFree) fc.tdShift = f.tdShift + dx[lOff + cTd];
+        if (f.focalFree) {
+          fc.focalScale = f.focalScale + dx[lOff + cF];
+          fc.K.fx = Knom.fx * fc.focalScale;
+          fc.K.fy = Knom.fy * fc.focalScale;
+        }
         fe = &fc;
       }
 
@@ -629,7 +707,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
         X.swap(candX);
         p.pts.swap(candPts);
         R_wg = candRwg;
-        if (f.leverFree) f.p_cb = fc.p_cb;
+        if (calFree) f = fc;
         lambda = std::max(lambda / 5.0, 1e-9);
         accepted = true;
       } else {
@@ -646,7 +724,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
     // Stricter than ba.cpp's 1e-4: the inertial cost is orders of magnitude smaller than the
     // reprojection cost, so a relative test that loose can stop before the IMU terms settle.
     const bool stop = !accepted || gain < 1e-5 || it + 1 >= maxIterations;
-    if (stop && f.leverFree && n > 0) {
+    if (stop && calFree && n > 0) {
       covPass = true;
       continue;
     }
@@ -657,6 +735,11 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
   if (f.leverFree) {
     p.imu.p_cam_imu = toCv(f.p_cb);  // the camera poses below use the estimated lever arm
   }
+  if (lever) {
+    lever->td = f.tdShift;
+    lever->focalScale = f.focalScale;
+  }
+  if (f.focalFree) p.K = f.K;
   for (int k = 0; k < nK; k++) {
     ViKeyframe& kf = p.kfs[k];
     kf.pose = cameraPoseFromBody(toCv(X[k].R), toCv(X[k].p), p.imu);
