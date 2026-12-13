@@ -13,14 +13,16 @@ namespace synth {
 struct Face {  // textured rectangle: origin + a * eu + b * ev, a and b in [0, 1], eu perpendicular to ev
   cv::Vec3d origin, eu, ev;
   cv::Mat tex;  // CV_8UC3
+  bool plain = false;  // untextured (the room's blank panels): nothing on it can be tracked
 };
 
 struct Scene {
   std::vector<Face> faces;
   // Distance from a point to the nearest surface.
   double distance(const cv::Vec3d& X) const;
-  // Distance along the ray C + t dir to the first face hit (as render() finds it), or -1.
-  double raycast(const cv::Vec3d& C, const cv::Vec3d& dir) const;
+  // Distance along the ray C + t dir to the first face hit (as render() finds it), or -1; the
+  // face's index in *face when given.
+  double raycast(const cv::Vec3d& C, const cv::Vec3d& dir, int* face = nullptr) const;
 };
 
 Scene makeScene(unsigned seed);

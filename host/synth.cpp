@@ -109,9 +109,10 @@ double Scene::distance(const cv::Vec3d& X) const {
   return best;
 }
 
-double Scene::raycast(const cv::Vec3d& C, const cv::Vec3d& dir) const {
+double Scene::raycast(const cv::Vec3d& C, const cv::Vec3d& dir, int* face) const {
   double best = 1e18;
-  for (const Face& f : faces) {
+  for (size_t fi = 0; fi < faces.size(); fi++) {
+    const Face& f = faces[fi];
     const cv::Vec3d n = f.eu.cross(f.ev);
     const double dn = n.dot(dir);
     if (std::abs(dn) < 1e-12) continue;
@@ -121,6 +122,7 @@ double Scene::raycast(const cv::Vec3d& C, const cv::Vec3d& dir) const {
     const double a = q.dot(f.eu) / f.eu.dot(f.eu), b = q.dot(f.ev) / f.ev.dot(f.ev);
     if (a < 0 || a > 1 || b < 0 || b > 1) continue;
     best = t;
+    if (face) *face = (int)fi;
   }
   return best < 1e17 ? best : -1;
 }
@@ -155,9 +157,9 @@ Scene makeRoomScene(int variant, unsigned seed) {
   if (variant != kRoomTrap) addBox(s, cv::Vec3d(-0.6, -1.6, 0.15), cv::Vec3d(0.2, 0.15, 0.15), 30, rng);
   const cv::Mat plain(64, 64, CV_8UC3, cv::Scalar(150, 152, 155));
   if (variant == kRoomBlank || variant == kRoomTrap)
-    s.faces.push_back({cv::Vec3d(-W + 0.01, -0.9, 0.2), cv::Vec3d(0, 1.6, 0), cv::Vec3d(0, 0, 2.1), plain});  // P1
+    s.faces.push_back({cv::Vec3d(-W + 0.01, -0.9, 0.2), cv::Vec3d(0, 1.6, 0), cv::Vec3d(0, 0, 2.1), plain, true});  // P1
   if (variant == kRoomBlank)
-    s.faces.push_back({cv::Vec3d(W - 0.01, 0.2, 0.2), cv::Vec3d(0, 1.6, 0), cv::Vec3d(0, 0, 2.1), plain});    // P2
+    s.faces.push_back({cv::Vec3d(W - 0.01, 0.2, 0.2), cv::Vec3d(0, 1.6, 0), cv::Vec3d(0, 0, 2.1), plain, true});    // P2
   if (variant == kRoomTrap) {
     // Station 1 at the y = -L end; station 2 is it turned 180 degrees about the z axis.
     const cv::Mat rug = makeTexture(1024, 96, rng), blinds = blindsTexture(35);

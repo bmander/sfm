@@ -100,6 +100,7 @@ uint64_t cellKey(const cv::Vec3d& X, double cell) {
 }
 
 // The 10 cm surface cells a true pose sees: rays on a 24 x 18 grid over the image, sorted.
+// Cells on untextured faces (the plain panels) are left out: nothing there can be mapped.
 std::vector<uint64_t> seenCells(const synth::Scene& sc, const sfm::Intrinsics& K, cv::Size size, const sfm::Pose& P) {
   std::vector<uint64_t> v;
   const cv::Matx33d Rt = P.R.t();
@@ -109,8 +110,9 @@ std::vector<uint64_t> seenCells(const synth::Scene& sc, const sfm::Intrinsics& K
     for (int ix = 0; ix < gx; ix++) {
       const double px = (ix + 0.5) * size.width / gx, py = (iy + 0.5) * size.height / gy;
       const cv::Vec3d dir = Rt * cv::Vec3d((px - K.cx) / K.fx, (py - K.cy) / K.fy, 1);
-      const double t = sc.raycast(C, dir);
-      if (t > 0) v.push_back(cellKey(C + t * dir, 0.1));
+      int face = -1;
+      const double t = sc.raycast(C, dir, &face);
+      if (t > 0 && !sc.faces[face].plain) v.push_back(cellKey(C + t * dir, 0.1));
     }
   std::sort(v.begin(), v.end());
   v.erase(std::unique(v.begin(), v.end()), v.end());
