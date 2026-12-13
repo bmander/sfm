@@ -845,9 +845,9 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     if (z.size() >= 10) {
       std::sort(z.begin(), z.end());
       const double zlo = 0.8 * z[z.size() / 20], zhi = 1.25 * z[z.size() - 1 - z.size() / 20];
-      std::vector<char> found(map.X.size(), 0), seen(map.X.size(), 0);
+      std::vector<char> found(map.X.size(), 0), seen(map.X.size(), 0), inl(map.X.size(), 0);
       for (int id : r->ids) found[id] = 1;
-      for (int k : pre) found[m[k].id] = 1;
+      for (int k : pre) found[m[k].id] = inl[m[k].id] = 1;
       const double bd = 12 * s;
       for (int i : hk)
         for (int id : db_[i].ids) {
@@ -862,12 +862,21 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
           const int qd = (uv.x >= 0.5 * size_.width) + 2 * (uv.y >= 0.5 * size_.height);
           r->negN[qd]++;
           r->negFound[qd] += found[id];
+          if (!inl[id]) {  // the same without the points that solved the pose
+            r->negNx[qd]++;
+            r->negFoundX[qd] += found[id];
+          }
         }
       for (int qd = 0; qd < 4; qd++)
         if (r->negN[qd] >= kNegMinPredicted) {
           r->negQuads++;
           const double sh = (double)r->negFound[qd] / r->negN[qd];
           r->negMin = r->negMin < 0 ? sh : std::min(r->negMin, sh);
+        }
+      for (int qd = 0; qd < 4; qd++)
+        if (r->negNx[qd] >= kNegMinPredicted) {
+          const double sh = (double)r->negFoundX[qd] / r->negNx[qd];
+          r->negMinX = r->negMinX < 0 ? sh : std::min(r->negMinX, sh);
         }
     }
   }
@@ -877,7 +886,7 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   else if (r->hullPct < kMinHullPct) r->why = "hull";
   else if (r->gravityDeg > kMaxGravityDeg) r->why = "gravity";
   else if (!r->plausible) r->why = "implausible";
-  else if (r->negMin >= 0 && r->negMin < kMinFoundShare) r->why = "negative evidence";
+  else if (r->negMin >= 0 && r->negMin < kMinFoundShare && !noNegativeEvidence()) r->why = "negative evidence";
   else if (r->searchMoveCm > kMaxSearchMoveCm || r->searchMoveDeg > kMaxSearchMoveDeg) r->why = "search moved the pose";
   else r->why = "";
   if (!r->why.empty()) return;
@@ -886,6 +895,152 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
 }
 
 // ---------------------------------------------------------------------------- RelocDriver
+
+// ---------------------------------------------------------------------------- LossGuard
+
+bool noNegativeEvidence() {
+  static const bool off = std::getenv("SFM_RELOC_NO_NEG") != nullptr;
+  return off;
+}
+
+double LossGuard::sigmaDeg(double dt) const {
+  const double r0 = kRot0Deg * CV_PI / 180;
+  const double v = r0 * r0 + sbg_ * sbg_ * dt * dt + gn_ * gn_ * dt + gw_ * gw_ * dt * dt * dt / 3;
+  return std::sqrt(v) * 180 / CV_PI;
+}
+
+void LossGuard::beginLoss(double t) {
+  inLoss_ = true;
+  valid_ = true;
+  prop_.clear();
+  prop_.emplace_back(t0_, R0_);
+  // The bias residual: the tracked rotation over the last ~kBiasSpanS against the gyro's.
+  sbg_ = kBiasDefault;
+  sbgSpan_ = 0;
+  for (const auto& h : hist_) {
+    if (h.first < t0_ - kBiasSpanS - 1e-6) continue;
+    if (t0_ - h.first >= kBiasMinSpanS) {
+      cv::Matx33d Rg;
+      if (vio_->cameraRotation(h.first, t0_, &Rg)) {
+        const double ang = rotAngleDeg((R0_ * h.second.t()) * Rg.t()) * CV_PI / 180;
+        sbgSpan_ = t0_ - h.first;
+        sbg_ = std::max(kBiasFloor, ang / sbgSpan_);
+      }
+    }
+    break;
+  }
+  double horizon = 0;
+  while (horizon < 600 && sigmaDeg(horizon + 0.1) < kRotMaxSigmaDeg) horizon += 0.1;
+  std::fprintf(stderr, "loss guard: loss from t %.3f (first untracked frame t %.3f): s_bg %.5f rad/s %s %.1f s, rotation check horizon %.1f s\n",
+               t0_, t, sbg_, sbgSpan_ > 0 ? "measured over" : "default, span", sbgSpan_, horizon);
+}
+
+bool LossGuard::attitudeAt(double t, cv::Matx33d* R, double* sigDeg, const char** why) {
+  *why = "";
+  if (prop_.empty()) {
+    *why = "no reference";
+    return false;
+  }
+  if (t <= prop_.back().first + 1e-6) {
+    for (auto it = prop_.rbegin(); it != prop_.rend(); ++it)
+      if (std::abs(it->first - t) < 1e-6) {
+        *R = it->second;
+        *sigDeg = sigmaDeg(t - t0_);
+        return true;
+      }
+    *why = "not carried";
+    return false;
+  }
+  if (!valid_) {
+    *why = "gyro gap";
+    return false;
+  }
+  cv::Matx33d Rg;
+  if (!vio_->cameraRotation(prop_.back().first, t, &Rg)) {
+    // Samples not arrived yet are retried next frame; a gap ends the carried attitude.
+    if (t - prop_.back().first > kGapS) valid_ = false;
+    *why = valid_ ? "gyro behind" : "gyro gap";
+    return false;
+  }
+  prop_.emplace_back(t, Rg * prop_.back().second);
+  *R = prop_.back().second;
+  *sigDeg = sigmaDeg(t - t0_);
+  return true;
+}
+
+void LossGuard::endFrame(double t, bool tracking, const Pose& pose) {
+  static const bool off = std::getenv("SFM_RELOC_NO_DR") != nullptr;  // diagnosis
+  off_ = off;
+  if (!vio_ || t < 0) return;
+  if (tracking) {
+    haveRef_ = true;
+    inLoss_ = false;
+    t0_ = t;
+    R0_ = pose.R;
+    hist_.emplace_back(t, pose.R);
+    while (!hist_.empty() && hist_.front().first < t - kBiasSpanS - 2) hist_.pop_front();
+    prop_.clear();
+    return;
+  }
+  if (!haveRef_) return;
+  if (!inLoss_) beginLoss(t);
+  cv::Matx33d R;
+  double s;
+  const char* why;
+  attitudeAt(t, &R, &s, &why);
+}
+
+LossGuard::Verdict LossGuard::check(double t, const Pose& P) {
+  Verdict v;
+  if (!vio_ || !haveRef_ || off_) {
+    v.rotState = off_ ? "off" : !vio_ ? "no imu" : "no reference";
+    return v;
+  }
+  if (!inLoss_) beginLoss(t);
+  v.lossS = t - t0_;
+  if (v.lossS < kPosWindowS && vio_->metric()) {
+    Pose Pp;
+    double sig = 0;
+    if (!vio_->predict(t, &Pp, &sig)) {
+      v.ok = false;
+      v.why = "no prediction";
+    } else {
+      v.posCm = 100 * cv::norm(P.center() - Pp.center());
+      v.posSigCm = 100 * sig;
+      if (v.posCm > kPosSigmas * v.posSigCm) {
+        v.ok = false;
+        v.why = "position vs dead reckoning";
+      }
+    }
+  }
+  cv::Matx33d R;
+  double sd = 0;
+  const char* why = "";
+  if (!attitudeAt(t, &R, &sd, &why)) {
+    v.rotState = why;
+  } else if (sd > kRotMaxSigmaDeg) {
+    v.rotState = "horizon";
+  } else {
+    v.rotDeg = rotAngleDeg(P.R * R.t());
+    v.rotSigDeg = sd;
+    if (v.ok && v.rotDeg > std::max(kRotMinDeg, kRotSigmas * sd)) {
+      v.ok = false;
+      v.why = "rotation vs gyro";
+    }
+  }
+  return v;
+}
+
+std::string LossGuard::describe(const Verdict& v) const {
+  char b[256];
+  int n = std::snprintf(b, sizeof b, "dead reckoning: loss %.2f s", v.lossS);
+  if (v.posCm >= 0) n += std::snprintf(b + n, sizeof b - n, ", position %.1f cm (sigma %.1f)", v.posCm, v.posSigCm);
+  if (v.rotDeg >= 0)
+    std::snprintf(b + n, sizeof b - n, ", rotation %.2f deg (sigma %.2f)", v.rotDeg, v.rotSigDeg);
+  else
+    std::snprintf(b + n, sizeof b - n, ", rotation unchecked (%s)", v.rotState);
+  return b;
+}
 
 RelocDriver::RelocDriver(const Intrinsics& K, cv::Size size, const Config& cfg, const cv::Mat& valid, Vio* vio)
     : q_(K, size, cfg, valid), vio_(vio) {
@@ -987,7 +1142,6 @@ bool RelocDriver::step(const Frame& f, const cv::Mat& gray, const std::vector<cv
                        const std::function<std::shared_ptr<RelocMap>()>& makeMap, Accept* out) {
   const bool lost = f.state == State::Lost && f.metric;
   if (f.state == State::Tracking) {
-    lastTrackedT_ = f.t;
     const cv::Vec3d C = f.pose.center();
     if (haveLastC_) pathSinceAccept_ += cv::norm(C - lastC_);
     lastC_ = C;
@@ -1108,14 +1262,18 @@ std::string attemptLine(const RelocResult& r) {
     top += (i ? "," : "") + std::to_string(r.topKfs[i]) + ":" + std::to_string(r.topVotes[i]);
   for (size_t i = 0; i < r.voteKfs.size(); i++)
     votes += (i ? "," : "") + std::to_string(r.voteKfs[i]) + ":" + std::to_string(r.voteKfDesc[i]);
-  for (int qd = 0; qd < 4; qd++) neg += (qd ? " " : "") + std::to_string(r.negFound[qd]) + "/" + std::to_string(r.negN[qd]);
-  char b[768];
+  std::string negx;
+  for (int qd = 0; qd < 4; qd++) {
+    neg += (qd ? " " : "") + std::to_string(r.negFound[qd]) + "/" + std::to_string(r.negN[qd]);
+    negx += (qd ? " " : "") + std::to_string(r.negFoundX[qd]) + "/" + std::to_string(r.negNx[qd]);
+  }
+  char b[1024];
   std::snprintf(b, sizeof b,
                 "%d corners, %d kf [top %s], %d matches, ransac %d, inliers %d (%.2f), quadrants %d, hull %.0f%%, gravity %.2f deg, "
-                "%s, search %d (moved %.1f cm %.2f deg), found %s (min %.2f), votes [%s]",
+                "%s, search %d (moved %.1f cm %.2f deg), found %s (min %.2f), without inliers %s (min %.2f), votes [%s]",
                 r.corners, r.candidates, top.c_str(), r.matches, r.ransacInliers, r.inliers, r.inlierRatio, r.quadrants, r.hullPct,
                 r.gravityDeg, r.plausible ? "plausible" : "implausible", r.guided, r.searchMoveCm, r.searchMoveDeg, neg.c_str(),
-                r.negMin, votes.c_str());
+                r.negMin, negx.c_str(), r.negMinX, votes.c_str());
   return b;
 }
 
@@ -1134,31 +1292,23 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
   nPass_ += r.pass;
   nSearched_ += r.searched;
   nNegative_ += r.why == "negative evidence";
-  // Dead reckoning (S2.5 review M1b): within kDrWindowS of the last tracked frame the IMU still
-  // knows where the camera is; a pose far from that is a twin, however well it matches.
+  // Dead reckoning (S2.5 review M1b, LossGuard): a pose far from where the IMU says the camera
+  // is, or turned from the gyro's attitude, is a twin, however well it matches.
   std::string drWhy;
-  double drCm = -1, drSigCm = -1, drDeg = -1;
   bool ok = r.pass;
-  if (ok && lastTrackedT_ >= 0 && r.t - lastTrackedT_ < kDrWindowS) {
-    Pose Pp;
-    double sig = 0;
-    if (!vio_->predict(r.t, &Pp, &sig)) {
-      drWhy = "dead reckoning unavailable";
-      nDrNone_++;
-    } else {
-      drCm = 100 * cv::norm(r.P.center() - Pp.center());
-      drSigCm = 100 * sig;
-      drDeg = rotAngleDeg(r.P.R * Pp.R.t());
-      if (drCm > kDrSigmas * drSigCm) {
-        drWhy = "dead reckoning position";
-        nDrPos_++;
-      } else if (drDeg > kDrMaxDeg) {
-        drWhy = "dead reckoning rotation";
-        nDrRot_++;
-      }
+  LossGuard::Verdict dv;
+  if (ok && guard_) {
+    dv = guard_->check(r.t, r.P);
+    if (!dv.ok) {
+      ok = false;
+      drWhy = dv.why;
+      const std::string w = dv.why;
+      nDrPos_ += w == "position vs dead reckoning";
+      nDrRot_ += w == "rotation vs gyro";
+      nDrNone_ += w == "no prediction";
     }
-    ok = drWhy.empty();
   }
+  const std::string drLine = guard_ && r.pass ? "; " + guard_->describe(dv) : "";
   std::string mwhy;
   double rotDeg = 0, posCm = 0;
   if (ok) {
@@ -1172,10 +1322,8 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
   }
   const bool confirmed = ok && (int)chain_.size() >= kConfirm;
   if (debug_) {
-    char dr[160] = "";
-    if (drCm >= 0) std::snprintf(dr, sizeof dr, "; dead reckoning %.1f cm (sigma %.1f) %.2f deg", drCm, drSigCm, drDeg);
     std::printf("greloc frame %d (posted %d): %s%s; run %zu, imu rot %.2f deg pos %.1f cm; %s%s [%.1f ms]\n", f.idx, r.frame,
-                attemptLine(r).c_str(), dr, chain_.size(), rotDeg, posCm,
+                attemptLine(r).c_str(), drLine.c_str(), chain_.size(), rotDeg, posCm,
                 confirmed ? "CONFIRMED" : ok ? "pass" : r.pass ? "pass, " : "reject: ",
                 !r.pass ? r.why.c_str() : !drWhy.empty() ? drWhy.c_str() : mwhy.c_str(), r.ms);
   }
@@ -1200,14 +1348,12 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
              std::to_string(r.voteKfDesc[i]) + " votes)";
   for (size_t i = 0; i < r.topKfs.size() && i < 3; i++)
     top += (i ? "," : "") + std::to_string(r.topKfs[i]) + ":" + std::to_string(r.topVotes[i]);
-  char dr[160] = "";
-  if (drCm >= 0) std::snprintf(dr, sizeof dr, "; dead reckoning %.1f cm (sigma %.1f) %.2f deg", drCm, drSigCm, drDeg);
   std::fprintf(stderr,
                "global reloc ACCEPTED at frame %d (query frame %d, t %.3f): %d inliers (%.2f), %d tracks after search, "
                "quadrants %d, hull %.0f%%, gravity %.2f deg, found min %.2f over %d quadrants%s, imu rot %.2f deg pos %.1f cm; "
                "inliers held by keyframes %s; most votes %s; centre %.3f %.3f %.3f\n",
                f.idx, r.frame, r.t, r.inliers, r.inlierRatio, r.guided, r.quadrants, r.hullPct, r.gravityDeg, r.negMin, r.negQuads,
-               dr, rotDeg, posCm, votes.c_str(), top.c_str(), r.P.center()[0], r.P.center()[1], r.P.center()[2]);
+               drLine.c_str(), rotDeg, posCm, votes.c_str(), top.c_str(), r.P.center()[0], r.P.center()[1], r.P.center()[2]);
   *accepted = true;
 }
 

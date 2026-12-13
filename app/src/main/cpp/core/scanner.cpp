@@ -204,6 +204,7 @@ struct Scanner::Impl {
     std::vector<int> mps;
     cv::Mat small;  // 160x120 float, for the global shift
     double mean = 0;  // mean grey level
+    Pose pose;        // the keyframe's pose when taken (S2.5: its depth range)
   };
   std::deque<RelocTarget> reloc;
   static constexpr size_t kRelocTargets = 8;
@@ -219,6 +220,7 @@ struct Scanner::Impl {
   // S2.5 whole-map relocalisation (reloc.hpp); null without an IMU or with SFM_NO_GLOBAL_RELOC.
   // After vio: destroyed first.
   std::unique_ptr<RelocDriver> greloc;
+  std::unique_ptr<LossGuard> guard;  // dead reckoning across a loss, for both relocalisations (S2.5)
   int pnpN = 0, pnpInliers = 0;  // the last estimatePose's mapped tracks and RANSAC inliers
   // Set by the first whole-map relocalisation: from then on the window's bundle adjustment also
   // takes every older observation of its points, from keyframes held fixed, so a window that
@@ -353,7 +355,11 @@ struct Scanner::Impl {
     empty->points = std::make_shared<std::vector<Vertex>>();
     current = empty;
     if (cfg.imu.enabled) vio.reset(new Vio(cfg.imu));
-    if (vio && !std::getenv("SFM_NO_GLOBAL_RELOC")) greloc.reset(new RelocDriver(K, size, cfg, undistValid, vio.get()));  // S2.5
+    if (vio) guard.reset(new LossGuard(vio.get(), cfg.imu.gyroNoise, cfg.imu.gyroBiasWalk));  // S2.5
+    if (vio && !std::getenv("SFM_NO_GLOBAL_RELOC")) {
+      greloc.reset(new RelocDriver(K, size, cfg, undistValid, vio.get()));  // S2.5
+      greloc->setGuard(guard.get());
+    }
     pubThread = std::thread([this] { publishLoop(); });
     if (cfg.dense) denseThread = std::thread([this] { denseLoop(); });
   }
@@ -1319,6 +1325,7 @@ struct Scanner::Impl {
     cv::resize(gray, small, cv::Size(160, 120), 0, 0, cv::INTER_AREA);
     small.convertTo(r.small, CV_32F);
     r.mean = cv::mean(gray)[0];
+    r.pose = curPose;
     // Keyframes taken while tracking was failing (a few dozen mapped corners) are poor targets:
     // one replaces the newest target if that is weak too, so a stretch of them cannot push the
     // good views out (EuRoC V1_01 at 88 s: a fast turn, then four such keyframes, and the
@@ -1447,6 +1454,7 @@ struct Scanner::Impl {
     }
     static const bool dbg = std::getenv("SFM_RELOC_DEBUG") != nullptr;
     const size_t klt = tracks.size();
+    const Pose before = curPose;
     const bool posed = klt >= 30 && estimatePose();
     if (dbg)
       std::printf("reloc frame %d: target of %zu corners, %zu followed, pose %s (%zu inliers)\n", frameIdx, n, klt,
@@ -1455,10 +1463,95 @@ struct Scanner::Impl {
       tracks.clear();
       return false;
     }
+    // S2.5 review M1: the same acceptance as the whole-map relocalisation before tracking resumes.
+    std::string why;
+    const std::string neg = localNegativeEvidence(T, pyr, &why);
+    std::string dr;
+    if (why.empty() && guard) {
+      const LossGuard::Verdict v = guard->check(frameT, curPose);
+      dr = "; " + guard->describe(v);
+      if (!v.ok) why = v.why;
+    }
+    std::fprintf(stderr, "local reloc frame %d (t %.3f): %zu followed, %zu inliers; %s%s; %s%s\n", frameIdx, frameT, klt,
+                 tracks.size(), neg.c_str(), dr.c_str(), why.empty() ? "accepted" : "rejected: ", why.c_str());
+    if (!why.empty()) {
+      tracks.clear();
+      curPose = before;
+      return false;
+    }
     state = State::Tracking;
     framesSinceKf = 0;
     onTracked();
     return true;
+  }
+
+  // S2.5 review M1a for the local path: the target keyframe's points that should be in view at
+  // the solved pose (in front, inside the searched part of the image, depth within the keyframe's
+  // own range) are searched for by KLT from the keyframe, started at their projections; one is
+  // found when it converges within 4 s px of that, both ways. In each quadrant with at least
+  // GlobalReloc::kNegMinPredicted of them the found share must reach kMinFoundShare. Sets *why to
+  // "negative evidence" when not; returns the counts (with and without the pose's own inliers).
+  std::string localNegativeEvidence(const RelocTarget& T, const std::vector<cv::Mat>& pyr, std::string* why) {
+    std::vector<double> z;
+    for (int mp : T.mps)
+      if (!pts[mp].bad) {
+        const double zz = T.pose.apply(pts[mp].X)[2];
+        if (zz > 0) z.push_back(zz);
+      }
+    if (z.size() < 10) return "found: too few points";
+    std::sort(z.begin(), z.end());
+    const double zlo = 0.8 * z[z.size() / 20], zhi = 1.25 * z[z.size() - 1 - z.size() / 20];
+    std::vector<char> inl(pts.size(), 0);
+    for (const Track& t : tracks)
+      if (t.mp >= 0) inl[t.mp] = 1;
+    std::vector<cv::Point2f> from, to;
+    std::vector<int> qd;
+    std::vector<char> isInl;
+    const double bd = 12 * s;
+    for (size_t i = 0; i < T.mps.size(); i++) {
+      const int mp = T.mps[i];
+      if (pts[mp].bad) continue;
+      const cv::Vec3d Xc = curPose.apply(pts[mp].X);
+      if (Xc[2] < zlo || Xc[2] > zhi) continue;
+      cv::Point2d uv;
+      if (!project(K, curPose, pts[mp].X, uv) || uv.x < bd || uv.y < bd || uv.x >= size.width - bd || uv.y >= size.height - bd)
+        continue;
+      if (!undistValid.empty() && !undistValid.at<uchar>((int)uv.y, (int)uv.x)) continue;
+      from.push_back(T.pts[i]);
+      to.push_back(cv::Point2f((float)uv.x, (float)uv.y));
+      qd.push_back((uv.x >= 0.5 * size.width) + 2 * (uv.y >= 0.5 * size.height));
+      isInl.push_back(inl[mp]);
+    }
+    int nq[4] = {0, 0, 0, 0}, fq[4] = {0, 0, 0, 0}, nx[4] = {0, 0, 0, 0}, fx[4] = {0, 0, 0, 0};
+    if (!from.empty()) {
+      std::vector<cv::Point2f> cur(to), back(from);
+      std::vector<uchar> st, st2;
+      std::vector<float> err;
+      const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
+      cv::calcOpticalFlowPyrLK(T.pyr, pyr, from, cur, st, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      cv::calcOpticalFlowPyrLK(pyr, T.pyr, cur, back, st2, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      const double fb = cfg.fbThreshold * s;
+      for (size_t i = 0; i < from.size(); i++) {
+        const bool f = st[i] && st2[i] && cv::norm(back[i] - from[i]) <= fb && cv::norm(cur[i] - to[i]) <= 4 * s;
+        nq[qd[i]]++;
+        fq[qd[i]] += f;
+        if (!isInl[i]) {
+          nx[qd[i]]++;
+          fx[qd[i]] += f;
+        }
+      }
+    }
+    double mn = -1, mnx = -1;
+    for (int q = 0; q < 4; q++) {
+      if (nq[q] >= GlobalReloc::kNegMinPredicted) mn = mn < 0 ? (double)fq[q] / nq[q] : std::min(mn, (double)fq[q] / nq[q]);
+      if (nx[q] >= GlobalReloc::kNegMinPredicted) mnx = mnx < 0 ? (double)fx[q] / nx[q] : std::min(mnx, (double)fx[q] / nx[q]);
+    }
+    if (mn >= 0 && mn < GlobalReloc::kMinFoundShare && !noNegativeEvidence()) *why = "negative evidence";
+    char b[256];
+    std::snprintf(b, sizeof b, "found %d/%d %d/%d %d/%d %d/%d (min %.2f), without inliers %d/%d %d/%d %d/%d %d/%d (min %.2f)",
+                  fq[0], nq[0], fq[1], nq[1], fq[2], nq[2], fq[3], nq[3], mn, fx[0], nx[0], fx[1], nx[1], fx[2], nx[2], fx[3],
+                  nx[3], mnx);
+    return b;
   }
 
   // S2.5: whole-map relocalisation (reloc.hpp), once per frame after the state machine. Posts and
@@ -1990,6 +2083,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
     case State::Finished:
       break;
   }
+  if (m.guard) m.guard->endFrame(m.frameT, m.state == State::Tracking, m.curPose);  // S2.5
   if (m.greloc) m.globalReloc(in, gray, pyr);  // S2.5
   m.prevPyr = std::move(pyr);
   m.prevTracked = m.state == State::Tracking;

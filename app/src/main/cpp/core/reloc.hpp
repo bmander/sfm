@@ -90,6 +90,8 @@ struct RelocResult {
   bool searched = false;         // the projection search ran (every solution with enough inliers)
   int negN[4] = {0, 0, 0, 0}, negFound[4] = {0, 0, 0, 0};
   int negQuads = 0;              // quadrants with at least kNegMinPredicted predicted points
+  int negNx[4] = {0, 0, 0, 0}, negFoundX[4] = {0, 0, 0, 0};  // the same without the pre-search inliers
+  double negMinX = -1;
   double negMin = -1;            // the smallest found share over those quadrants (-1: none)
   double ms = 0;
 };
@@ -207,6 +209,63 @@ class Vio;
 // Shadow mode (SFM_RELOC_SHADOW, diagnosis): while Tracking and Metric, a query every
 // kShadowEvery frames against the keyframes older than kShadowAgeS, compared with the tracked
 // pose and never acted on; counts are printed by the destructor.
+// Dead reckoning across a loss of tracking (S2.5 review M1b), shared by the scanner's own
+// re-acquisition and the whole-map relocalisation: a candidate pose must agree with where the IMU
+// says the camera is.
+//  - Position: while the loss is under kPosWindowS, within kPosSigmas of Vio::predict (Metric
+//    only; with no prediction while Metric the candidate is refused).
+//  - Rotation: the camera's attitude at the last tracked frame carried forward frame by frame by
+//    the gyro alone (Vio::cameraRotation, current bias estimate). Its sigma grows from kRot0Deg
+//    with a bias residual s_bg times the time since the loss, plus white gyro noise and the bias
+//    random walk. s_bg is measured when the loss begins: the angle between the tracked rotation
+//    over the preceding ~kBiasSpanS and the gyro's over the same span, per second (floor
+//    kBiasFloor). While that sigma is under kRotMaxSigmaDeg the candidate's rotation must be
+//    within max(kRotMinDeg, kRotSigmas sigma) of it. A gyro gap (no rotation for kGapS) ends the
+//    carried attitude for the episode; the rotation check is then unavailable, not failed.
+// SFM_RELOC_NO_NEG (diagnosis): the negative-evidence check is skipped on both paths.
+bool noNegativeEvidence();
+
+class LossGuard {
+ public:
+  static constexpr double kPosWindowS = 3, kPosSigmas = 3;
+  static constexpr double kRot0Deg = 0.2, kRotMaxSigmaDeg = 2.5, kRotMinDeg = 5, kRotSigmas = 3;
+  static constexpr double kBiasSpanS = 10, kBiasMinSpanS = 2, kBiasFloor = 0.0005, kBiasDefault = 0.003, kGapS = 0.5;
+
+  LossGuard(Vio* vio, double gyroNoise, double gyroBiasWalk) : vio_(vio), gn_(gyroNoise), gw_(gyroBiasWalk) {}
+
+  // Once per frame after the state machine: a tracked frame becomes the reference, any other
+  // carries the attitude forward to t.
+  void endFrame(double t, bool tracking, const Pose& pose);
+
+  struct Verdict {
+    bool ok = true;
+    const char* why = "";  // "position vs dead reckoning", "rotation vs gyro", "no prediction"
+    double lossS = -1;
+    double posCm = -1, posSigCm = -1;     // < 0: the position check did not run
+    double rotDeg = -1, rotSigDeg = -1;   // < 0: the rotation check did not run
+    const char* rotState = "";            // why it did not: "horizon", "gyro gap", "no gyro", ...
+  };
+  // Judges a candidate camera pose at camera time t (this frame or an earlier one of the loss).
+  Verdict check(double t, const Pose& P);
+  std::string describe(const Verdict& v) const;
+
+  bool inLoss() const { return inLoss_; }
+
+ private:
+  bool attitudeAt(double t, cv::Matx33d* R, double* sigDeg, const char** why);
+  double sigmaDeg(double dt) const;
+  void beginLoss(double t);
+
+  Vio* vio_;
+  double gn_, gw_;
+  bool haveRef_ = false, inLoss_ = false, valid_ = false;
+  double t0_ = -1, sbg_ = 0, sbgSpan_ = 0, failSince_ = -1;
+  cv::Matx33d R0_;
+  std::deque<std::pair<double, cv::Matx33d>> hist_;  // tracked frames, last ~kBiasSpanS + 2 s
+  std::vector<std::pair<double, cv::Matx33d>> prop_;  // the loss so far: carried attitude per frame
+  bool off_ = false;  // SFM_RELOC_NO_DR
+};
+
 class RelocDriver {
  public:
   static constexpr int kEvery = 6, kEveryConfirm = 3, kCollect = 3, kConfirm = 3;
@@ -216,12 +275,12 @@ class RelocDriver {
   static constexpr double kUpWindowS = 1.0, kMaxForceErr = 0.3;
   static constexpr int kShadowEvery = 30;
   static constexpr double kShadowAgeS = 20;
-  // Dead reckoning (S2.5 review M1b): an attempt less than kDrWindowS after the last tracked frame
-  // must lie within kDrSigmas of the IMU's predicted position and kDrMaxDeg of its rotation.
-  static constexpr double kDrWindowS = 3, kDrSigmas = 3, kDrMaxDeg = 5;
 
   RelocDriver(const Intrinsics& K, cv::Size size, const Config& cfg, const cv::Mat& valid, Vio* vio);
   ~RelocDriver();
+
+  // The scanner's dead-reckoning guard (it updates it every frame); attempts must pass it.
+  void setGuard(LossGuard* g) { guard_ = g; }
 
   void addKeyframe(int kf, double t, const cv::Mat& gray, std::vector<cv::Point2f> px, std::vector<int> ids) {
     q_.addKeyframe(kf, t, gray, std::move(px), std::move(ids));
@@ -291,7 +350,8 @@ class RelocDriver {
   std::vector<Attempt> shChain_;
   // The last Tracking frame's time (the dead-reckoning gate), and the tracked path since the last
   // acceptance (diagnosis).
-  double lastTrackedT_ = -1, lastAcceptT_ = -1, pathSinceAccept_ = 0;
+  LossGuard* guard_ = nullptr;
+  double lastAcceptT_ = -1, pathSinceAccept_ = 0;
   int lastAcceptFrame_ = -1;
   cv::Vec3d lastC_;
   bool haveLastC_ = false, xvDone_ = false;
