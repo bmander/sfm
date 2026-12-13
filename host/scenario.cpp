@@ -177,8 +177,9 @@ void roomMetrics(const Spec& s, Result& r, const synth::Scene& sc, const sfm::In
   {
     int near = 0;
     std::vector<cv::Vec3d> dense;
-    for (int i = 0; i < (int)snap.points->size(); i++) {
-      const sfm::Vertex& v = (*snap.points)[i];
+    const std::vector<sfm::Vertex> cloud = sfm::worldPoints(snap);
+    for (int i = 0; i < (int)cloud.size(); i++) {
+      const sfm::Vertex& v = cloud[i];
       const cv::Vec3d X = A.apply(cv::Vec3d(v.x, v.y, v.z));
       if (i < snap.numSparse) near += sc.distance(X) < 0.03;
       else dense.push_back(X);
@@ -531,12 +532,14 @@ Result run(const Spec& s, const Options& o) {
   r.lateSamples = feeder.late();
   scanner.finish();
   scanner.waitIdle();
+  if (o.atEnd) o.atEnd(scanner);
   r.msPerFrame = trackMs / n;
   if (r.kfFrames) r.kfMs /= r.kfFrames;
   if (n > r.kfFrames) r.plainMs /= n - r.kfFrames;
 
   const auto kfs = scanner.keyframePoses();
   const auto snap = scanner.snapshot();
+  const std::vector<sfm::Vertex> cloud = sfm::worldPoints(*snap);
   r.keyframes = (int)kfs.size();
   // SFM_DUMPMAP=PATH ("{name}" -> the scenario's name): the final map for mapstats / sfm_vitime.
   mapdump::dumpIfAsked(s.name, [&] {
@@ -665,7 +668,7 @@ Result run(const Spec& s, const Options& o) {
                      double* relP90, double* far) {
     std::vector<double> d, rel;
     for (int i = a; i < b; i++) {
-      const sfm::Vertex& v = (*snap->points)[i];
+      const sfm::Vertex& v = cloud[i];
       const cv::Vec3d X = A.apply(cv::Vec3d(v.x, v.y, v.z));
       double range = 1e18;
       for (const cv::Vec3d& c : gt) range = std::min(range, cv::norm(X - c));
@@ -682,7 +685,7 @@ Result run(const Spec& s, const Options& o) {
       *far = d.empty() ? 0.0 : 100.0 * nf / d.size();
     }
   };
-  const int ns = snap->numSparse, nall = (int)snap->points->size();
+  const int ns = snap->numSparse, nall = (int)cloud.size();
   surface(S, 0, ns, r.sparseMedMm, r.sparseP90Mm, &r.sparseRelMed, &r.sparseRelP90, &r.sparseFar);
   surface(S, ns, nall, r.denseMedMm, r.denseP90Mm, &r.denseRelMed, &r.denseRelP90, &r.denseFar);
 
@@ -695,7 +698,7 @@ Result run(const Spec& s, const Options& o) {
     const int gu = std::max(1, (int)(lu / 0.01)), gv = std::max(1, (int)(lv / 0.01));
     std::vector<char> hit(gu * gv, 0);
     for (int i = ns; i < nall; i++) {
-      const sfm::Vertex& p = (*snap->points)[i];
+      const sfm::Vertex& p = cloud[i];
       const cv::Vec3d q = S.apply(cv::Vec3d(p.x, p.y, p.z)) - f.origin;
       if (std::abs(q.dot(nrm)) > 0.01) continue;
       const int a = (int)std::floor(q.dot(u) / 0.01), b = (int)std::floor(q.dot(v) / 0.01);
@@ -788,7 +791,7 @@ Result run(const Spec& s, const Options& o) {
     const sfm::Pose mid = synth::Trajectory(mp).pose(0.5 * s.motion.duration);
     int vi = 0;
     for (const sfm::Pose& view : {mid, top}) {
-      cv::Mat va = eval::splat(*snap->points, A, Kb, big, view);
+      cv::Mat va = eval::splat(cloud, A, Kb, big, view);
       cv::Mat vb = synth::render(sc, Kb, big, view, 1);
       cv::Mat both;
       cv::hconcat(va, vb, both);

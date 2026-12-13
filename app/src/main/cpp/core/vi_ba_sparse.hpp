@@ -10,6 +10,9 @@
 // is to adopt it). The app's build does not compile it.
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "vi_ba.hpp"
 
 namespace sfm {
@@ -24,13 +27,29 @@ struct ViRollingShutter {
   std::vector<cv::Vec3d> omega;   // per p.kfs
 };
 
-// Optional free lever arm (host diagnostics only): p.imu.p_cam_imu becomes one more unknown,
-// a 3-vector for the whole problem with a Gaussian prior (camera axes, metres); on return
-// p.imu.p_cam_imu holds the estimate and `sigma` its marginal standard deviations (from the
-// last, slightly damped, factorisation; in the units the pixel sigma implies).
+// Optional free calibration unknowns (host diagnostics only), one set for the whole problem,
+// each with a Gaussian prior, solved jointly as a border block of the reduced system:
+//  - lever arm (freeLever): p.imu.p_cam_imu (camera axes, metres); on return it holds the estimate;
+//  - time offset (freeTd): a shift of every observation's time against the keyframe states
+//    (seconds; the body moves by R Exp(omega dt), p + v dt, as in the rolling-shutter model, which
+//    must then be given, if only for omega); the estimate is returned in `td`;
+//  - focal scale (freeFocal): fx, fy times s; on return p.K holds the scaled focal lengths and
+//    `focalScale` the factor.
+// `td` and `focalScale` are also inputs: a later call on the same problem (whose p.K then already
+// carries focalScale) resumes from them; the priors stay at td 0 and focal scale 1.
+// After the last iteration the system is linearised at the solution and factorised undamped:
+// `sigma` / `tdSigma` / `focalSigma` are marginal standard deviations, and `cov` the joint
+// covariance of [the free unknowns in the order lever, td, focal; gravity's two tilt angles]
+// (in the units the pixel sigma implies).
 struct ViLeverArm {
+  bool freeLever = true, freeTd = false, freeFocal = false;
   cv::Vec3d priorMean = cv::Vec3d(0, 0, 0), priorSigma = cv::Vec3d(0.05, 0.05, 0.005);
-  cv::Vec3d sigma = cv::Vec3d(-1, -1, -1);  // out
+  double tdPriorSigma = 0.02, focalPriorSigma = 0.02;  // td prior mean 0 (no shift), focal 1
+  cv::Vec3d sigma = cv::Vec3d(-1, -1, -1);              // out
+  double td = 0, focalScale = 1;                        // in / out
+  double tdSigma = -1, focalSigma = -1;                 // out
+  cv::Mat cov;                                          // out, CV_64F
+  std::vector<std::string> covNames;                    // out, one per row of cov
 };
 
 ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs = nullptr,

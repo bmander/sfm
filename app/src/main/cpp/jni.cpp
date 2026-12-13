@@ -6,6 +6,7 @@
 #include <android/log.h>
 
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,9 +25,36 @@ std::shared_ptr<sfm::Scanner> gScanner;
 jlong gScanId = 0;
 
 // Snapshot the GL thread is drawing from. The direct buffers handed to Kotlin point into it, so
-// it only changes inside acquireSnapshot, which that same thread calls.
+// it only changes inside acquireSnapshot, which that same thread calls. gTable is its chunk
+// table (see Native.chunkTable), rebuilt when the held snapshot changes.
 std::shared_ptr<const sfm::Snapshot> gHeld;
 std::shared_ptr<const std::vector<sfm::Vertex>> gHeldPoints;
+struct ChunkRecord {
+  int32_t key, count;
+  int64_t version;
+  float model[16];
+};
+static_assert(sizeof(ChunkRecord) == 80, "Native.CHUNK_RECORD_BYTES");
+std::vector<ChunkRecord> gTable;
+
+void buildTable() {
+  gTable.clear();
+  if (!gHeld) return;
+  gTable.reserve(1 + gHeld->dense.size());
+  ChunkRecord r{};
+  r.key = -1;
+  r.count = gHeldPoints ? (int32_t)gHeldPoints->size() : 0;
+  r.version = (int64_t)gHeld->pointsVersion;
+  for (int i = 0; i < 4; i++) r.model[5 * i] = 1;
+  gTable.push_back(r);
+  for (const sfm::DenseChunk& c : gHeld->dense) {
+    r.key = c.keyframe;
+    r.count = (int32_t)c.v->size();
+    r.version = (int64_t)c.version;
+    std::memcpy(r.model, c.model, sizeof r.model);
+    gTable.push_back(r);
+  }
+}
 
 std::shared_ptr<sfm::Scanner> scanner() {
   std::lock_guard<std::mutex> lk(gMu);
@@ -228,9 +256,9 @@ JNIEXPORT jstring JNICALL Java_app_sfmscan_Native_inertialSummary(JNIEnv* env, j
   return env->NewStringUTF(s->inertialSummary().c_str());
 }
 
-// Pins the latest snapshot for drawing. meta: point count, line vertex count, centre xyz, radius,
-// up xyz, point spacing, metric (1 when the coordinates are metres). Returns an id that changes
-// whenever the points do.
+// Pins the latest snapshot for drawing. meta: sparse point count, line vertex count, centre xyz,
+// radius, up xyz, point spacing, metric (1 when the coordinates are metres). Returns an id that
+// changes with every snapshot (the scan in the high 32 bits).
 JNIEXPORT jlong JNICALL Java_app_sfmscan_Native_acquireSnapshot(JNIEnv* env, jobject,
                                                                 jfloatArray meta) {
   std::shared_ptr<sfm::Scanner> s;
@@ -244,12 +272,17 @@ JNIEXPORT jlong JNICALL Java_app_sfmscan_Native_acquireSnapshot(JNIEnv* env, job
   if (!s) {
     gHeld.reset();
     gHeldPoints.reset();
+    gTable.clear();
     if (env->GetArrayLength(meta) >= 11) env->SetFloatArrayRegion(meta, 0, 11, m);
     return scanId << 32;
   }
-  gHeld = s->snapshot();
-  gHeldPoints = gHeld->points;
-  m[0] = (jfloat)gHeldPoints->size();
+  std::shared_ptr<const sfm::Snapshot> snap = s->snapshot();
+  if (snap != gHeld) {
+    gHeld = std::move(snap);
+    gHeldPoints = gHeld->points;
+    buildTable();
+  }
+  m[0] = gHeldPoints ? (jfloat)gHeldPoints->size() : 0.f;
   m[1] = (jfloat)gHeld->lines.size();
   for (int i = 0; i < 3; i++) {
     m[2 + i] = gHeld->center[i];
@@ -259,7 +292,19 @@ JNIEXPORT jlong JNICALL Java_app_sfmscan_Native_acquireSnapshot(JNIEnv* env, job
   m[9] = gHeld->pointSpacing;
   m[10] = gHeld->metric ? 1.f : 0.f;
   if (env->GetArrayLength(meta) >= 11) env->SetFloatArrayRegion(meta, 0, 11, m);
-  return (scanId << 32) | (jlong)(gHeld->pointsVersion & 0xffffffffu);
+  return (scanId << 32) | (jlong)(gHeld->version & 0xffffffffu);
+}
+
+JNIEXPORT jobject JNICALL Java_app_sfmscan_Native_chunkTable(JNIEnv* env, jobject) {
+  if (gTable.empty()) return nullptr;
+  return env->NewDirectByteBuffer((void*)gTable.data(), (jlong)(gTable.size() * sizeof(ChunkRecord)));
+}
+
+JNIEXPORT jobject JNICALL Java_app_sfmscan_Native_chunkBuffer(JNIEnv* env, jobject, jint i) {
+  if (!gHeld || i < 0 || (size_t)i >= gTable.size()) return nullptr;
+  const std::vector<sfm::Vertex>* v = i == 0 ? gHeldPoints.get() : gHeld->dense[(size_t)i - 1].v.get();
+  if (!v || v->empty()) return nullptr;
+  return env->NewDirectByteBuffer((void*)v->data(), (jlong)(v->size() * sizeof(sfm::Vertex)));
 }
 
 // Vertex data of the pinned snapshot: 16 bytes each, float xyz then RGBA bytes.

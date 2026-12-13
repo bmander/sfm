@@ -22,6 +22,7 @@ object Native {
 
     const val STATUS_SIZE = 8
     const val META_SIZE = 11
+    const val CHUNK_RECORD_BYTES = 80
 
     /**
      * Starts a new scan for frames of this size and these pinhole intrinsics, in pixels.
@@ -81,15 +82,29 @@ object Native {
     external fun inertialSummary(): String?
 
     /**
-     * Pins the latest model for drawing and fills meta[0..10]: point count, line vertex count,
-     * centre xyz, radius, up xyz, point spacing, metric (1 if the coordinates are metres).
-     * The return value changes when the points change.
-     * GL thread only; the two buffers below stay valid until the next call.
+     * Pins the latest model for drawing and fills meta[0..10]: sparse point count, line vertex
+     * count, centre xyz, radius, up xyz, point spacing, metric (1 if the coordinates are metres).
+     * The return value changes with every new model (the scan in the high 32 bits); what
+     * changed is in [chunkTable].
+     * GL thread only; the buffers below stay valid until the next call.
      */
     external fun acquireSnapshot(meta: FloatArray): Long
 
-    /** 16 bytes per vertex: float x, y, z, then R, G, B, A bytes. */
+    /** The sparse points, world coordinates. 16 bytes per vertex: float x, y, z, then R, G, B, A bytes. */
     external fun pointsBuffer(): ByteBuffer?
+
+    /**
+     * The pinned model's point sets, [CHUNK_RECORD_BYTES] each, native byte order:
+     * int key, int count, long version, float model[16] (column-major). Record 0 is the sparse
+     * points (key -1, identity model, the version changes when they do); then one record per
+     * keyframe with dense points (key = keyframe index), in keyframe order. A set's vertices
+     * change only with its version; the model matrix (world from the set's coordinates) can
+     * change at any time, e.g. when the map is rescaled.
+     */
+    external fun chunkTable(): ByteBuffer?
+
+    /** Vertices of record i of [chunkTable] (16 bytes each, as [pointsBuffer]), or null if empty. */
+    external fun chunkBuffer(i: Int): ByteBuffer?
 
     external fun linesBuffer(): ByteBuffer?
 
