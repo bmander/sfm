@@ -43,9 +43,38 @@ The pipeline is in `app/src/main/cpp/core`, plain C++ on OpenCV with no Android 
 | Dense | In the background, each keyframe is rectified against an earlier one and matched with semi-global matching. A depth is kept once a second keyframe agrees with it. | `dense.cpp`, `scanner.cpp` |
 | Display | A snapshot of the points and camera path is published about ten times a second and drawn with OpenGL ES 3. | `scanner.cpp`, `CloudView.kt` |
 
-The model's scale is arbitrary (a single camera cannot measure size); its up direction comes from
-the phone's gravity sensor. The camera's focal length comes from the lens and sensor size the
-phone reports, and lens distortion is ignored.
+A single camera cannot measure size, so the scale comes from the gyroscope and accelerometer
+(`vio.cpp`, `vi_init.cpp`, `vi_ba.cpp`):
+
+- **Aligning.** At every keyframe the newest linked keyframes (up to 40) are fitted against the
+  IMU between them: one scale, gravity, a velocity per keyframe, the biases, and the camera-IMU
+  lever arm when it is not configured. The camera-IMU time offset is estimated alongside, from
+  the gyro against the image rotation. The fit is accepted when its scale sigma is under 2% and
+  its gravity sigma under 1 degree, and when the chain's two halves, solved separately, agree to
+  that. The map is then scaled and levelled once and the scanner reports `Metric`. Until then
+  the up direction shown comes from the phone's gravity sensor.
+- **Metric.** Each keyframe's bundle adjustment (8 keyframes, plus older ones that only anchor
+  points) includes the IMU factors between them. It runs on a background thread and is
+  collected 4 frames later. Frames the images cannot place (covered lens, blur) are bridged on the
+  IMU for up to about 2.5 s. Between keyframes the velocity is re-measured from two tracked frames
+  at least 0.5 s apart, so a hand that stops does not keep drifting.
+- **Refinement.** At each keyframe the alignment is solved again over the newest 40 keyframes. A
+  correction to the map's scale or level is adopted only if it passes the same tests, is beyond 3
+  sigma, and is not a jump (10% or 3 degrees, which only a broken track can cause). If two
+  refinements in a row, at least 4 keyframes apart and covering the keyframes the claim was made
+  on, say the scale is 10% or more off (beyond 5 sigma), the Metric claim is withdrawn. The
+  scanner then goes back to Aligning, and the next alignment rescales the map. Until then the map
+  stays in the old units.
+- **Status.** `describe(InertialStatus)` is one line. Once Metric it always shows the latest
+  refinement's scale ratio and sigma ("IMU check x1.007 +- 2.3%") and the withdrawals so far.
+
+The intrinsics are the camera's per-frame calibration (`LENS_INTRINSIC_CALIBRATION` in the
+capture results) at the locked focus, mapped to the stream. On the Pixel this is not the static
+characteristic: at 1.75 dpt its fx is 5% longer, and it grows about 1.2% per dioptre. With the
+camera's distortion correction on, frames are treated as pinhole. Frames recorded with it off
+(`frame_geometry raw`) carry the per-frame distortion, and the scanner undistorts them at input
+(`Config::distortion`, a `cv::remap` per frame). The phone2 recordings predate the per-frame
+columns; replay uses fx extrapolated from the phone's focus slope for them, and says so.
 
 The Android side is three small Kotlin files: `MainActivity.kt` (CameraX, the screen),
 `CloudView.kt` (the 3D view) and `TrackOverlay.kt` (the dots), plus `jni.cpp`.
@@ -75,7 +104,7 @@ options: `--no-imu`, `--noise none|phone|poor`, `--td S` (true camera-IMU offset
 recovery), `--cache DIR` (frame cache), `--dump DIR` (frames as JPEGs), `--record DIR` (the run as a
 phone dataset, below). The full list is at the top of `host/main.cpp`.
 
-The suite runs 16 scenarios (about 75 s once the frames are cached under the build directory; the
+The suite runs 19 scenarios (about 75 s once the frames are cached under the build directory; the
 first run renders them, about 4 minutes). Visual thresholds always apply; the inertial ones (scale,
 gravity, time to Metric, rigid-only trajectory and surface error, blackout drift) apply as soon as
 the scanner reports `InertialState::Metric` in any scenario.
@@ -94,6 +123,31 @@ rotation against the visual rotation between keyframes (which also fits the gyro
 offset and R_cam_imu), and the model's up against `gravity.csv`. EuRoC (ASL format) is undistorted
 and scored against its ground truth.
 
+### Diagnostic switches
+
+Environment variables, read once. None changes what the app does: the app never sets them.
+
+| Variable | Effect |
+|---|---|
+| `SFM_VIO_DEBUG=1` | Logs every alignment, refinement (with why it was or was not used), VI-BA solve and velocity update. |
+| `SFM_TRACK_DEBUG=1`, `SFM_RELOC_DEBUG=1` | Log tracking and relocalisation. |
+| `SFM_VIO_REFDRY=1` | Refinements are computed and logged but never applied: the map's own scale, measured locally. |
+| `SFM_VIO_REFKFS=N` | Refinement window of N keyframes (default 40). A short one, with REFDRY, maps local scale drift. |
+| `SFM_VIO_NOVELUPD=1` | No visual velocity update between keyframes (ablation). |
+| `SFM_VIO_GRAVFREE=1` | A refinement's gravity is adopted on its own tests even when its scale failed (ablation; no gain measured). |
+| `SFM_VIO_VISROT=1` | Alignment uses the images' rotations instead of the gyro's (stabilised streams). |
+| `SFM_VIO_NONAVG=1` | Propagation keeps the map's gravity instead of the VI-BA window's. |
+| `SFM_BACKEND_FRAMES=N` | Back end collected N frames after its keyframe (default 4; 0: at once). Re-running with 3/4/5 shows how much of a result is timing noise. |
+| `SFM_FOCAL_SCALE=S` | fx and fy given to the scanner times S (replay, EuRoC, scenarios; the frames are unchanged). |
+| `SFM_CALBA=1` | After the run, a visual-only bundle adjustment of the final map with the focal length (then also k1) free: halves and sigmas. About 1% biased low on the synthetic scenes; the formal sigma is optimistic. `SFM_CALBA_EXACT=px` replaces the observations with exact projections plus noise (solver check). |
+| `SFM_NOMINAL_INTRINSICS=1` | replay: calib.txt's intrinsics instead of camera_info's factory calibration. |
+| `SFM_P_CAM_IMU="x y z"`, `SFM_GYRO_SCALE="sx sy sz"` | replay: override the lever arm; scale the gyro axes. |
+| `SFM_REPLAY_BLACKOUT="A B ..."` | replay: frames A to B-1 fed black (coasting test). |
+| `SFM_REPLAY_REALTIME=1`, `SFM_REPLAY_EVERY=N` | replay: feed at recorded times; status every N frames. |
+| `SFM_REPLAY_PLANECHECK="A B x0,y0,x1,y1 ..."` | replay: a plane fitted to the map's points inside the box in keyframe A; the homography it induces warps A onto B, and the remaining image shifts (phase correlation) show where the map disagrees with the images. |
+| `SFM_REPLAY_PLANEVIEW=PREFIX` | replay, with PLANECHECK: a 1 mm/px top-down view of that plane from keyframe A, `PREFIX_kfA.png`. |
+| `SFM_HARNESS_PRETEND_METRIC=1` | scenarios: score the visual result as Metric (tests the harness). |
+
 The dumped frames can be replayed through the app on a device:
 
 ```sh
@@ -110,3 +164,15 @@ adb logcat -s sfmscan
 - Recovery after losing tracking only works near the last keyframe's viewpoint.
 - Flat, untextured or shiny surfaces produce no points.
 - The output is a point cloud, not a mesh.
+- Scale needs motion: about 0.2 m/s^2 of hand acceleration for a few seconds before Metric.
+- Scale accuracy on the Pixel desk recording is about 1% against tape, but runs that differ only
+  in back-end timing (collected 2, 4 or 6 frames after the keyframe) give -3.1 / -0.9 / +1.1%. On
+  EuRoC V1_01 the scale error is about -2% and gravity about 2 degrees, and the same timing
+  changes spread the ATE over 80-110 mm.
+- Tracking lost to blur or a blank wall is not recovered once the camera has moved on:
+  relocalisation only tries near the last keyframe (phone3 215133 lost the last 150 s of a
+  5.8-minute room scan this way).
+- A map whose scale drifts during a long scan (phone2 173050: about x0.85 over its last 20 s) is
+  reported by the refinements but not corrected. Only a drift that contradicts the original claim
+  withdraws Metric.
+- The level is good to about 0.6-1 degree against the phone's gravity sensor.

@@ -31,6 +31,9 @@ struct Spec {
   double tdGuess = 0;             // what Config::imu.timeOffset is told
   double perturbDeg = 0, perturbMm = 0;  // error in the extrinsics given to the scanner
   double scaleError = 1;          // ImuConfig::testScaleError: a wrong Metric claim, planted
+  // Lens distortion (OpenCV k1 k2 p1 p2 k3): the frames are distorted after rendering and the
+  // scanner is told (Config::distortion), as for a phone recording with frame_geometry raw.
+  double distortion[5] = {0, 0, 0, 0, 0};
   int feedUp = -1;                // FrameInput::up from the truth: 1 yes, 0 no, -1 only without IMU
   unsigned imuSeed = 1;
   // Samples measured in [imuGapA, imuGapB) (trajectory seconds) or before imuDelay are never

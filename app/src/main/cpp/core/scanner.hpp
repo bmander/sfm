@@ -155,6 +155,11 @@ struct InertialStatus {
   // for the last time.
   int withdrawals = 0;
   double withdrawnScale = 0;
+  // The latest solved refinement since the current Metric claim: the scale correction it found
+  // (1 = the map's scale agrees with the IMU) and its sigma as the decision used it (at least
+  // what the window's halves support); checkSigma < 0 until there is one. Shown on the status
+  // line whether or not it was used.
+  double checkScale = 1, checkSigma = -1;
   // Gravity in map coordinates (m/s^2) as the inertial bundle adjustment's window last
   // estimated it; the map's own is (0, 0, -g). Zero until Metric.
   cv::Vec3d windowGravity = cv::Vec3d(0, 0, 0);
@@ -187,14 +192,19 @@ struct Config {
   bool dense = true;
   int maxDisparities = 192;
   double denseDepthTolerance = 0.025;  // relative depth agreement between two keyframes' stereo
-  // Focus correction of the intrinsics (thin lens). A lens focused at distance 1/D sits further
-  // from the sensor than at infinity, which magnifies the image by 1 / (1 - f D): +1.0% for a
-  // 6.9 mm lens at 1.41 dpt, +1.6% at 2.3 dpt. If the factory intrinsics are for infinity focus,
-  // fx and fy should be scaled by that. Off by default until the data confirm it; the camera's
-  // own focus distance calibration may be only APPROXIMATE.
-  double focusDiopters = 0;      // locked focus distance, 1/m; 0: unknown
-  double focalLengthMm = 0;      // the lens's focal length, mm; 0: unknown
-  bool focusCorrection = false;  // scale fx, fy by 1 / (1 - f D) when both are known
+  // Lens focus at capture, for the record (logged; the scanner does not use them). The
+  // intrinsics given to the Scanner must already be the ones at this focus: the Pixel's per-frame
+  // LENS_INTRINSIC_CALIBRATION, which is 5% longer at 1.75 dpt than its static one.
+  double focusDiopters = 0;  // locked focus distance, 1/m; 0: unknown
+  double focalLengthMm = 0;  // the lens's focal length, mm; 0: unknown
+  // Lens distortion of the frames given to processFrame, OpenCV order (k1 k2 p1 p2 k3), in the
+  // normalised coordinates of the intrinsics given to the Scanner. All zero (the default): the
+  // frames are already pinhole (e.g. the camera's own distortion correction is on). Otherwise
+  // every frame is undistorted at input (cv::remap with maps made once) onto a pinhole image
+  // with the same intrinsics; the parts of it no sensor pixel reaches are black and kept out of
+  // feature detection. Everything the scanner outputs (poses, points, keyframe colours, dense
+  // depth) then refers to that pinhole image, not to the frames as given.
+  double distortion[5] = {0, 0, 0, 0, 0};
   ImuConfig imu;
 };
 

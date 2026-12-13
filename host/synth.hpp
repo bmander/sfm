@@ -31,4 +31,9 @@ sfm::Pose orbitPose(int k, int n, double sweepDeg, bool portrait);
 cv::Mat render(const Scene& scene, const sfm::Intrinsics& K, cv::Size size, const sfm::Pose& pose,
                unsigned noiseSeed);
 
+// The pinhole image `img` (intrinsics K) as a lens with distortion D (OpenCV k1 k2 p1 p2 k3,
+// about K) would have recorded it: what a phone gives with its distortion correction off.
+// Parts of the distorted image the pinhole one does not cover are black.
+cv::Mat distort(const cv::Mat& img, const sfm::Intrinsics& K, const double D[5]);
+
 }  // namespace synth

@@ -181,6 +181,14 @@ std::vector<Entry> scenarios() {
     add(s, vis(0.6, 5.5, 6.5, 0, 30), "accel at 197 Hz between gyro ticks, bursty late delivery, td 5 ms");
   }
   {
+    // Frames with the Pixel main lens's factory distortion (distortion correction off): the
+    // scanner undistorts them at input (Config::distortion) and must do as well as on gentle.
+    Spec s = base("gentle-raw", Profile::Gentle);
+    const double d[5] = {0.09572, -0.16983, 0, 0, 0.11538};
+    for (int i = 0; i < 5; i++) s.distortion[i] = d[i];
+    add(s, vis(0.6, 5.5, 6.5, 0, 30), "frames with lens distortion, undistorted at input");
+  }
+  {
     Spec s = base("gentle-extr", Profile::Gentle);
     s.perturbDeg = 1.0;
     s.perturbMm = 5.0;

@@ -183,6 +183,7 @@ Result run(const Spec& s, const Options& o) {
   }
   cfg.imu.timeOffset = s.tdGuess;
   cfg.imu.testScaleError = s.scaleError;
+  for (int i = 0; i < 5; i++) cfg.distortion[i] = s.distortion[i];
   if (s.noise.gyroNoise > 0) {
     cfg.imu.gyroNoise = s.noise.gyroNoise;
     cfg.imu.accelNoise = s.noise.accelNoise;
@@ -258,6 +259,9 @@ Result run(const Spec& s, const Options& o) {
       std::fprintf(stderr, "%s: frame %d missing\n", s.name.c_str(), k);
       break;
     }
+    if (s.distortion[0] != 0 || s.distortion[1] != 0 || s.distortion[2] != 0 || s.distortion[3] != 0 ||
+        s.distortion[4] != 0)
+      bgr = synth::distort(bgr, K, s.distortion);
     if (k >= s.blackA && k < s.blackB) bgr.setTo(cv::Scalar(20, 20, 20));
     if (!o.dumpDir.empty()) {
       char name[32];

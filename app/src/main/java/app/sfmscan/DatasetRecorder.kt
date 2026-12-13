@@ -33,8 +33,10 @@ import kotlin.math.min
  *                                     reported with that same K): the frames are distorted by
  *                                     this model about fx fy cx cy, in OpenCV's order and convention
  *                                     (normalised coordinates, so unchanged by the stream's scaling;
- *                                     cv::undistortPoints(pts, K, d) gives pinhole points). Absent:
- *                                     no distortion model applies, the host must not undistort.
+ *                                     cv::undistortPoints(pts, K, d) gives pinhole points). The live
+ *                                     scan gives the same values to the scanner (sfm::Config::
+ *                                     distortion), which undistorts every frame. Absent: no
+ *                                     distortion model applies, the host must not undistort.
  *                     intrinsics_source  where fx fy cx cy came from: per_frame_calibration (the
  *                                     capture results' LENS_INTRINSIC_CALIBRATION under the focus
  *                                     lock: it follows the focus), factory_calibration (the static
@@ -45,8 +47,8 @@ import kotlin.math.min
  *                                     unmapped (fx fy cx cy s, pre-correction active-array pixels),
  *                                     and intrinsics_per_frame_from how it was chosen (median of
  *                                     the first results under the focus lock, or a fallback)
- *                   and the focus, for a focus correction of the intrinsics (the factory values may
- *                   hold for another focus distance; thin lens: f_eff = f (1 + f D)):
+ *                   and the focus (informational: with per_frame_calibration the K is already the
+ *                   one the camera reports for this focus; the static one holds for another):
  *                     focus_distance_diopters  the distance the scan's focus is held at (the manual
  *                                     lock's, else the scan's first capture result's); absent if
  *                                     not reported

@@ -66,12 +66,14 @@ void maybeLogStatus(const sfm::Scanner& s, double timestamp) {
 extern "C" {
 
 // imu: null for visual-only, else R_cam_imu (9, row-major), p_cam_imu (3), time offset (1).
-// focusDiopters / focalLengthMm: sfm::Config's, 0 when unknown. focusCorrection is left at its
-// default (off): whether the scanner applies them is decided in core, not here.
+// focusDiopters / focalLengthMm: sfm::Config's, 0 when unknown; informational (the per-capture
+// lens calibration already gives the K for the locked focus).
+// distortion: null for pinhole frames, else the frames' lens distortion about K, OpenCV order
+// (k1 k2 p1 p2 k3): sfm::Config::distortion, which makes the scanner undistort every frame.
 JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint w, jint h, jfloat fx,
                                                      jfloat fy, jfloat cx, jfloat cy,
                                                      jdoubleArray imu, jdouble focusDiopters,
-                                                     jdouble focalLengthMm) {
+                                                     jdouble focalLengthMm, jdoubleArray distortion) {
   sfm::Intrinsics K;
   K.fx = fx;
   K.fy = fy;
@@ -80,6 +82,9 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
   sfm::Config cfg;
   cfg.focusDiopters = focusDiopters;
   cfg.focalLengthMm = focalLengthMm;
+  if (distortion && env->GetArrayLength(distortion) >= 5) {
+    env->GetDoubleArrayRegion(distortion, 0, 5, cfg.distortion);
+  }
   if (imu && env->GetArrayLength(imu) >= 13) {
     jdouble v[13];
     env->GetDoubleArrayRegion(imu, 0, 13, v);
@@ -90,9 +95,10 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
   }
   auto s = std::make_shared<sfm::Scanner>(K, cv::Size(w, h), cfg);
   resetStatusLog();
-  LOGI("start %dx%d f=%.1f,%.1f c=%.1f,%.1f imu %s, focus %.3f dpt, lens %.2f mm (correction %s)",
+  LOGI("start %dx%d f=%.1f,%.1f c=%.1f,%.1f imu %s, focus %.3f dpt, lens %.2f mm, "
+       "distortion %g %g %g %g %g",
        w, h, fx, fy, cx, cy, cfg.imu.enabled ? "on" : "off", cfg.focusDiopters, cfg.focalLengthMm,
-       cfg.focusCorrection ? "on" : "off");
+       cfg.distortion[0], cfg.distortion[1], cfg.distortion[2], cfg.distortion[3], cfg.distortion[4]);
   std::lock_guard<std::mutex> lk(gMu);
   gScanner = s;
   gScanId++;
@@ -213,18 +219,12 @@ JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_status(JNIEnv* env, jobject, 
   return JNI_TRUE;
 }
 
-// out: inertial state, attempted (0/1), scale, scaleSigma, withdrawals, withdrawnScale, from
-// sfm::InertialStatus (see scanner.hpp for their meaning in each state). For the status line.
-JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_inertialValues(JNIEnv* env, jobject,
-                                                                  jdoubleArray out) {
+// sfm::describe of the inertial status (the logcat line), for the on-screen status; null when
+// no scan is running.
+JNIEXPORT jstring JNICALL Java_app_sfmscan_Native_inertialSummary(JNIEnv* env, jobject) {
   std::shared_ptr<sfm::Scanner> s = scanner();
-  if (!s || env->GetArrayLength(out) < 6) return JNI_FALSE;
-  const sfm::InertialStatus st = s->inertialStatus();
-  const jdouble v[6] = {(jdouble)(int)st.state,   st.attempted ? 1.0 : 0.0,
-                        st.scale,                 st.scaleSigma,
-                        (jdouble)st.withdrawals,  st.withdrawnScale};
-  env->SetDoubleArrayRegion(out, 0, 6, v);
-  return JNI_TRUE;
+  if (!s) return nullptr;
+  return env->NewStringUTF(s->inertialSummary().c_str());
 }
 
 // Pins the latest snapshot for drawing. meta: point count, line vertex count, centre xyz, radius,

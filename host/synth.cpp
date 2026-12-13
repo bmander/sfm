@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 
+#include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 
 namespace synth {
@@ -169,6 +171,42 @@ cv::Mat render(const Scene& scene, const sfm::Intrinsics& K, cv::Size size, cons
   rng.fill(noise, cv::RNG::NORMAL, 0, 2.0);
   cv::Mat out;
   cv::add(img, noise, out, cv::noArray(), CV_8UC3);
+  return out;
+}
+
+cv::Mat distort(const cv::Mat& img, const sfm::Intrinsics& K, const double D[5]) {
+  // Each distorted pixel samples the pinhole image at its ideal position (the model inverted
+  // with undistortPoints, iterated to convergence). Maps are made once per size, K and D.
+  static std::mutex mu;
+  static cv::Mat mapX, mapY;
+  static std::vector<double> key;
+  const std::vector<double> want = {(double)img.cols, (double)img.rows, K.fx, K.fy, K.cx, K.cy, D[0], D[1], D[2], D[3], D[4]};
+  cv::Mat mx, my;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (key != want) {
+      std::vector<cv::Point2f> pts;
+      for (int y = 0; y < img.rows; y++)
+        for (int x = 0; x < img.cols; x++) pts.emplace_back((float)x, (float)y);
+      const cv::Matx33d Km(K.fx, 0, K.cx, 0, K.fy, K.cy, 0, 0, 1);
+      const cv::Mat Dm(1, 5, CV_64F, const_cast<double*>(D));
+      std::vector<cv::Point2f> ideal;
+      cv::undistortPoints(pts, ideal, Km, Dm, cv::noArray(), Km,
+                          cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 50, 1e-12));
+      mapX.create(img.size(), CV_32F);
+      mapY.create(img.size(), CV_32F);
+      for (int y = 0, i = 0; y < img.rows; y++)
+        for (int x = 0; x < img.cols; x++, i++) {
+          mapX.at<float>(y, x) = ideal[i].x;
+          mapY.at<float>(y, x) = ideal[i].y;
+        }
+      key = want;
+    }
+    mx = mapX;
+    my = mapY;
+  }
+  cv::Mat out;
+  cv::remap(img, out, mx, my, cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar::all(0));
   return out;
 }
 

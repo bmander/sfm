@@ -37,6 +37,7 @@
 #include <vector>
 
 #include <opencv2/calib3d.hpp>
+#include <opencv2/features2d.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -48,6 +49,10 @@
 #include "calba.hpp"
 #include "dataset.hpp"
 #include "replay_hooks.hpp"
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 namespace {
 
@@ -196,9 +201,9 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   cfg.imu.R_cam_imu = q.R_cam_imu;
   cfg.imu.p_cam_imu = q.p_cam_imu;
   cfg.imu.timeOffset = q.td;
+  for (int i = 0; i < 5; i++) cfg.distortion[i] = q.distortion[i];
   cfg.focusDiopters = q.focusDiopters;
   cfg.focalLengthMm = q.focalLengthMm;
-  cfg.focusCorrection = std::getenv("SFM_FOCUS_CORRECTION") != nullptr;  // Config::focusCorrection, default off
   sfm::Scanner scanner(q.K, q.size, cfg);
   synth::ImuFeeder feeder(q.imu, q.td, false, 1);
 
@@ -239,6 +244,21 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
     int k0 = -1, k1 = -1, frames = 0;
   } coast;
   std::map<int, int> frameOf;  // scanner frame index -> dataset frame
+  // Per 30 s of video: cost, states and map size (long recordings: does anything grow?).
+  struct Segment {
+    double t0 = -1;
+    std::vector<double> ms, kfMs;
+    int tracking = 0, coasting = 0, lost = 0, metric = 0, tracks = 0;
+  } seg;
+  auto residentMb = []() -> double {
+#ifdef __APPLE__
+    mach_task_basic_info info;
+    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &n) == KERN_SUCCESS)
+      return info.resident_size / 1048576.0;
+#endif
+    return -1;
+  };
   double levelErr[4][3] = {};
   int levelN[4] = {};
   for (size_t j = 0; j < idx.size(); j++) {
@@ -276,6 +296,7 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
     {
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
       (scanner.status().keyframes != kfBefore ? kfFrameMs : frameMs).push_back(ms);
+      (scanner.status().keyframes != kfBefore ? seg.kfMs : seg.ms).push_back(ms);
     }
     if (replayHooks().afterFrame) replayHooks().afterFrame((int)j, k, scanner);  // measure.cpp
     trackMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
@@ -333,6 +354,34 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
       }
     }
     const sfm::Status st = scanner.status();
+    {
+      if (seg.t0 < 0) seg.t0 = q.frameT[k];
+      seg.tracking += st.state == sfm::State::Tracking;
+      seg.coasting += st.state == sfm::State::Coasting;
+      seg.lost += st.state == sfm::State::Lost;
+      seg.metric += st.inertial == sfm::InertialState::Metric;
+      seg.tracks += st.tracks;
+      if (q.frameT[k] - seg.t0 >= 30 || j + 1 == idx.size()) {
+        const int nf = (int)(seg.ms.size() + seg.kfMs.size());
+        auto mean = [](const std::vector<double>& v) {
+          double a = 0;
+          for (double x : v) a += x;
+          return v.empty() ? 0.0 : a / v.size();
+        };
+        std::vector<double> all = seg.ms;
+        all.insert(all.end(), seg.kfMs.begin(), seg.kfMs.end());
+        std::sort(all.begin(), all.end());
+        const auto sn = scanner.snapshot();
+        std::printf("segment t %6.1f-%6.1f: %d frames, ms mean %.1f p95 %.1f (keyframe frames %zu, mean %.1f max %.1f); "
+                    "tracking %d coasting %d lost %d, Metric %d; tracks/frame %.0f; total kf %d, mapped %d, sparse %d, "
+                    "dense %d; resident %.0f MB\n",
+                    seg.t0 - t0, q.frameT[k] - t0, nf, mean(all), all.empty() ? 0.0 : all[(size_t)(0.95 * (all.size() - 1))],
+                    seg.kfMs.size(), mean(seg.kfMs), seg.kfMs.empty() ? 0.0 : *std::max_element(seg.kfMs.begin(), seg.kfMs.end()),
+                    seg.tracking, seg.coasting, seg.lost, seg.metric, nf ? (double)seg.tracks / nf : 0.0, st.keyframes,
+                    st.mapped, sn ? sn->numSparse : -1, sn ? sn->numDense : -1, residentMb());
+        seg = Segment();
+      }
+    }
     lost += st.state == sfm::State::Lost;
     if (firstKf < 0 && st.keyframes >= 2) firstKf = (int)j;
     if (firstMetric < 0 && st.inertial == sfm::InertialState::Metric) firstMetric = (int)j;
@@ -359,6 +408,153 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
         std::printf(" [%.2f | %.2f | %.2f]", levelErr[qq][0] / levelN[qq], levelErr[qq][1] / levelN[qq],
                     levelErr[qq][2] / levelN[qq]);
     std::printf("\n");
+  }
+  // Tracks against scene depth: map points binned by their depth in the first keyframe that
+  // observes them (metres once Metric), with how many keyframes observe them; and keyframes
+  // binned by the median depth of the points they observe, with how many they observe.
+  {
+    const auto mo = scanner.mapObservations();
+    const double edges[6] = {0, 0.5, 1, 2, 4, 1e9};
+    int np[5] = {}, nk[5] = {};
+    double obs[5] = {}, pts[5] = {};
+    std::vector<std::vector<double>> kfDepth(kfs.size());
+    for (const auto& m : mo) {
+      bool first = true;
+      for (const auto& o : m.obs) {
+        if (o.first < 0 || o.first >= (int)kfs.size()) continue;
+        const sfm::Pose& P = kfs[o.first].second;
+        const double z = (P.R * m.X + P.t)[2];
+        if (z <= 0) continue;
+        kfDepth[o.first].push_back(z);
+        if (first) {
+          for (int b = 0; b < 5; b++)
+            if (z >= edges[b] && z < edges[b + 1]) {
+              np[b]++;
+              obs[b] += m.obs.size();
+            }
+          first = false;
+        }
+      }
+    }
+    for (auto& d : kfDepth) {
+      if (d.empty()) continue;
+      std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+      const double z = d[d.size() / 2];
+      for (int b = 0; b < 5; b++)
+        if (z >= edges[b] && z < edges[b + 1]) {
+          nk[b]++;
+          pts[b] += d.size();
+        }
+    }
+    std::printf("tracks against depth (%s): bins <0.5 / 0.5-1 / 1-2 / 2-4 / >4:\n  points (first-seen depth)",
+                snap->metric ? "metres" : "map units");
+    for (int b = 0; b < 5; b++) std::printf(" %d", np[b]);
+    std::printf(", keyframes observing each, mean");
+    for (int b = 0; b < 5; b++) std::printf(" %.1f", np[b] ? obs[b] / np[b] : 0.0);
+    std::printf("\n  keyframes (median depth)");
+    for (int b = 0; b < 5; b++) std::printf(" %d", nk[b]);
+    std::printf(", map points observed per keyframe, mean");
+    for (int b = 0; b < 5; b++) std::printf(" %.0f", nk[b] ? pts[b] / nk[b] : 0.0);
+    std::printf("\n");
+  }
+  // SFM_REPLAY_REVISIT=1: places seen twice. Keyframe pairs at least 20 s apart whose cameras
+  // the map puts within 0.5 m and 25 deg of each other; for each, ORB matches between the two
+  // images give the relative rotation and the epipolar geometry independently of the map, and
+  // the map's relative pose is scored against them: rotation difference, angle between the
+  // translation directions, and the matches' epipolar distance under the map's pose (pixels; a
+  // consistent map leaves about the matching noise). A map that drifted between the passes lands
+  // the second visit away from the first: large values here.
+  if (std::getenv("SFM_REPLAY_REVISIT") && kfs.size() > 2) {
+    struct Pair { int a, b; double d; };
+    std::vector<Pair> pairs;
+    for (size_t a = 0; a < kfs.size(); a++) {
+      int best = -1;
+      double bd = 1e9;
+      const double ta = q.frameT[frameOf[kfs[a].first]];
+      for (size_t b = a + 1; b < kfs.size(); b++) {
+        if (q.frameT[frameOf[kfs[b].first]] - ta < 20) continue;
+        const sfm::Pose &A = kfs[a].second, &B = kfs[b].second;
+        const double d = cv::norm(A.center() - B.center());
+        const cv::Vec3d za(A.R(2, 0), A.R(2, 1), A.R(2, 2)), zb(B.R(2, 0), B.R(2, 1), B.R(2, 2));
+        const double ang = std::acos(std::max(-1.0, std::min(1.0, za.dot(zb)))) * 180 / CV_PI;
+        if (d < 0.5 && ang < 25 && d < bd) {  // metres once Metric
+          bd = d;
+          best = (int)b;
+        }
+      }
+      if (best >= 0) pairs.push_back({(int)a, best, bd});
+    }
+    // Spread over the run: at most one pair per 10 keyframes of A.
+    std::vector<Pair> pick;
+    for (const Pair& p : pairs)
+      if (pick.empty() || p.a - pick.back().a >= 10) pick.push_back(p);
+    std::printf("revisits: %zu keyframe pairs >= 20 s apart within 0.5 m and 25 deg (%zu examined)\n", pairs.size(),
+                pick.size());
+    const cv::Matx33d Km(q.K.fx, 0, q.K.cx, 0, q.K.fy, q.K.cy, 0, 0, 1);
+    const cv::Mat D(1, 5, CV_64F, q.distortion);
+    const bool undist = q.distortion[0] != 0 || q.distortion[1] != 0 || q.distortion[4] != 0;
+    auto gray = [&](int kf) {
+      cv::Mat g, u;
+      cv::cvtColor(q.load(frameOf[kfs[kf].first]), g, cv::COLOR_BGR2GRAY);
+      if (!undist) return g;
+      cv::undistort(g, u, Km, D, Km);
+      return u;
+    };
+    cv::Ptr<cv::ORB> orb = cv::ORB::create(2000);
+    cv::BFMatcher bf(cv::NORM_HAMMING);
+    for (const Pair& p : pick) {
+      const cv::Mat ga = gray(p.a), gb = gray(p.b);
+      std::vector<cv::KeyPoint> ka, kb;
+      cv::Mat da, db;
+      orb->detectAndCompute(ga, cv::noArray(), ka, da);
+      orb->detectAndCompute(gb, cv::noArray(), kb, db);
+      if (da.empty() || db.empty()) continue;
+      std::vector<std::vector<cv::DMatch>> mm;
+      bf.knnMatch(da, db, mm, 2);
+      std::vector<cv::Point2f> pa, pb;
+      for (const auto& m : mm)
+        if (m.size() == 2 && m[0].distance < 0.75 * m[1].distance) {
+          pa.push_back(ka[m[0].queryIdx].pt);
+          pb.push_back(kb[m[0].trainIdx].pt);
+        }
+      const double ta = q.frameT[frameOf[kfs[p.a].first]] - t0, tb = q.frameT[frameOf[kfs[p.b].first]] - t0;
+      if (pa.size() < 30) {
+        std::printf("  kf %d (t %.0f) - kf %d (t %.0f), %.2f apart: %zu matches, too few\n", p.a, ta, p.b, tb, p.d,
+                    pa.size());
+        continue;
+      }
+      cv::Mat inl;
+      const cv::Mat E = cv::findEssentialMat(pa, pb, Km, cv::RANSAC, 0.999, 1.0, inl);
+      if (E.empty() || E.rows != 3) continue;
+      cv::Mat Rm, tm;
+      const int ninl = cv::recoverPose(E, pa, pb, Km, Rm, tm, inl);
+      // Map's relative pose, A's camera to B's: x_b = R x_a + t.
+      const sfm::Pose &A = kfs[p.a].second, &B = kfs[p.b].second;
+      const cv::Matx33d Rab = B.R * A.R.t();
+      const cv::Vec3d tab = B.t - Rab * A.t;
+      const cv::Matx33d Ri(Rm);
+      const cv::Matx33d dR = Ri.t() * Rab;
+      const double rotDeg = std::acos(std::max(-1.0, std::min(1.0, (cv::trace(dR) - 1) / 2))) * 180 / CV_PI;
+      const cv::Vec3d ti(tm);
+      const double tDeg = cv::norm(tab) > 1e-9
+                              ? std::acos(std::max(-1.0, std::min(1.0, ti.dot(tab) / cv::norm(tab)))) * 180 / CV_PI
+                              : -1;
+      // Epipolar distance of the inliers under the map's pose.
+      const cv::Matx33d tx(0, -tab[2], tab[1], tab[2], 0, -tab[0], -tab[1], tab[0], 0);
+      const cv::Matx33d F = Km.inv().t() * (tx * Rab) * Km.inv();
+      std::vector<double> ed;
+      for (size_t i = 0; i < pa.size(); i++) {
+        if (!inl.at<uchar>((int)i)) continue;
+        const cv::Vec3d xa(pa[i].x, pa[i].y, 1), xb(pb[i].x, pb[i].y, 1);
+        const cv::Vec3d l = F * xa;
+        ed.push_back(std::abs(xb.dot(l)) / std::hypot(l[0], l[1]));
+      }
+      std::sort(ed.begin(), ed.end());
+      std::printf("  kf %d (t %.0f) - kf %d (t %.0f), cameras %.2f %s apart: %d inliers of %zu; map vs images: "
+                  "rotation %.2f deg, translation direction %.1f deg, epipolar distance median %.1f px, p90 %.1f\n",
+                  p.a, ta, p.b, tb, p.d, snap->metric ? "m" : "units", ninl, pa.size(), rotDeg, tDeg,
+                  ed.empty() ? -1.0 : ed[ed.size() / 2], ed.empty() ? -1.0 : ed[(size_t)(0.9 * (ed.size() - 1))]);
+    }
   }
   if (replayHooks().atEnd) replayHooks().atEnd(scanner, frameOf);  // measure.cpp
   // SFM_CALBA=1: visual-only self-calibration of the focal length (and k1) on the final map.
@@ -695,13 +891,21 @@ bool loadPhone(const std::string& dir, Sequence& q) {
     return false;
   }
   std::map<std::string, std::vector<double>> cal;
-  std::string device, tsSource;
+  std::string device, tsSource, intrinsicsSourceKey;
   for (std::string line; std::getline(cf, line);) {
     std::stringstream ls(trim(line));
     std::string key;
     if (!(ls >> key) || key[0] == '#') continue;
     if (key == "timestamp_source") {
       ls >> tsSource;
+      continue;
+    }
+    if (key == "frame_geometry" || key == "distortion_correction_mode" || key == "intrinsics_source") {
+      std::string v;
+      ls >> v;
+      if (key == "frame_geometry") q.frameGeometry = v;
+      if (key == "intrinsics_source") intrinsicsSourceKey = v;
+      std::printf("calib.txt: %s %s\n", key.c_str(), v.c_str());
       continue;
     }
     if (key == "device") {
@@ -721,67 +925,156 @@ bool loadPhone(const std::string& dir, Sequence& q) {
   q.K.fy = cal["fy"][0];
   q.K.cx = cal["cx"][0];
   q.K.cy = cal["cy"][0];
-  // camera_info.txt (newer recordings): the lens's factory intrinsics, in pre-correction
-  // active-array pixels. The stream is that array scaled to the frame width and cropped
-  // centrally to the frame's aspect; the camera's distortion correction makes it pinhole. The
-  // app's own focal length (from the focal length in mm and the sensor size) was 2.2% long on
-  // the Pixel's main lens. SFM_NOMINAL_INTRINSICS=1 keeps calib.txt's values.
-  {
-    std::ifstream ci(dir + "/camera_info.txt");
-    std::map<std::string, std::vector<double>> info;
-    for (std::string line; ci && std::getline(ci, line);) {
-      std::stringstream ls(trim(line));
-      std::string key;
-      if (!(ls >> key) || key[0] == '#') continue;
-      for (double x; ls >> x;) info[key].push_back(x);
-    }
-    const auto& lic = info["lens_intrinsic_calibration"];
-    const auto& pre = info["pre_correction_active_array"];
-    if (lic.size() >= 4 && pre.size() == 4 && !std::getenv("SFM_NOMINAL_INTRINSICS")) {
-      const double W = pre[2] - pre[0], H = pre[3] - pre[1];
-      const double sc = q.size.width / W;
-      const double cropY = 0.5 * (H - q.size.height / sc);  // rows cut off at the top
-      sfm::Intrinsics K = q.K;
-      K.fx = lic[0] * sc;
-      K.fy = lic[1] * sc;
-      K.cx = (lic[2] - pre[0] + 0.5) * sc - 0.5;
-      K.cy = (lic[3] - pre[1] - cropY + 0.5) * sc - 0.5;
-      std::printf("camera_info.txt: factory intrinsics fx %.1f fy %.1f cx %.1f cy %.1f (calib.txt had %.1f %.1f %.1f %.1f)\n",
-                  K.fx, K.fy, K.cx, K.cy, q.K.fx, q.K.fy, q.K.cx, q.K.cy);
-      q.K = K;
-    }
-    if (!info["focal_lengths_mm"].empty()) q.focalLengthMm = info["focal_lengths_mm"][0];
+  // Intrinsics, in order of preference:
+  //  1. calib.txt written from the per-frame calibration (intrinsics_source per_frame_calibration):
+  //     used as written, with its distortion_opencv for raw frames.
+  //  2. frame_meta.csv's per-frame LENS_INTRINSIC_CALIBRATION / LENS_DISTORTION columns: the
+  //     median over the frames with the lens at rest (focus locked), mapped to the stream.
+  //  3. phone2 recordings, which predate those columns: fx extrapolated from the static value with
+  //     the focus slope the phone reports (below), labelled as such.
+  //  4. camera_info.txt's static calibration (the Pixel's is not the one that applies at our
+  //     focus distances: per-frame fx is 5% longer at 1.75 dpt), else calib.txt as written.
+  // SFM_NOMINAL_INTRINSICS=1 keeps calib.txt's values. Calibrations are in pre-correction
+  // active-array pixels; the stream is that array scaled to the frame width and cropped centrally
+  // to the frame's aspect.
+  std::ifstream ci(dir + "/camera_info.txt");
+  std::map<std::string, std::vector<double>> info;
+  for (std::string line; ci && std::getline(ci, line);) {
+    std::stringstream ls(trim(line));
+    std::string key;
+    if (!(ls >> key) || key[0] == '#') continue;
+    for (double x; ls >> x;) info[key].push_back(x);
   }
-  // Focus: calib.txt's focus_distance_diopters and focal_length_mm (newer recordings), else the
-  // median of frame_meta.csv's per-frame focus_distance_diopters.
-  if (!cal["focal_length_mm"].empty()) q.focalLengthMm = cal["focal_length_mm"][0];
-  if (!cal["focus_distance_diopters"].empty()) {
-    q.focusDiopters = cal["focus_distance_diopters"][0];
-  } else {
+  if (!info["focal_lengths_mm"].empty()) q.focalLengthMm = info["focal_lengths_mm"][0];
+  const std::vector<double> pre = info["pre_correction_active_array"], lic = info["lens_intrinsic_calibration"];
+  auto toStream = [&](double fx, double fy, double cx, double cy) {
+    const double W = pre[2] - pre[0], H = pre[3] - pre[1];
+    const double sc = q.size.width / W;
+    const double cropY = 0.5 * (H - q.size.height / sc);  // rows cut off at the top
+    sfm::Intrinsics K;
+    K.fx = fx * sc;
+    K.fy = fy * sc;
+    K.cx = (cx - pre[0] + 0.5) * sc - 0.5;
+    K.cy = (cy - pre[1] - cropY + 0.5) * sc - 0.5;
+    return K;
+  };
+  // frame_meta.csv: focus distance, lens state and (newer recordings) the per-frame calibration.
+  std::vector<double> focusAll;
+  std::vector<std::vector<double>> perFrame[2];  // [0] lens moving, [1] at rest: fx fy cx cy k1 k2 k3 p1 p2
+  {
     std::ifstream fm(dir + "/frame_meta.csv");
     std::string line;
-    int col = -1;
-    std::vector<double> d;
+    std::map<std::string, int> col;
     if (fm && std::getline(fm, line)) {
       std::stringstream hs(line);
       std::string h;
-      for (int c = 0; std::getline(hs, h, ','); c++)
-        if (trim(h) == "focus_distance_diopters") col = c;
+      for (int c = 0; std::getline(hs, h, ','); c++) {
+        h = trim(h);
+        if (!h.empty() && h[0] == '#') h = h.substr(1);
+        col[h] = c;
+      }
     }
-    while (col >= 0 && std::getline(fm, line)) {
+    const char* names[9] = {"lens_intrinsic_fx", "lens_intrinsic_fy", "lens_intrinsic_cx", "lens_intrinsic_cy",
+                            "lens_distortion_k1", "lens_distortion_k2", "lens_distortion_k3", "lens_distortion_p1",
+                            "lens_distortion_p2"};
+    const bool haveCal = col.count(names[0]) && col.count(names[8]);
+    while (fm && std::getline(fm, line)) {
+      std::vector<std::string> v;
       std::stringstream ls(line);
-      std::string v;
-      for (int c = 0; std::getline(ls, v, ','); c++)
-        if (c == col && !v.empty()) d.push_back(std::atof(v.c_str()));
-    }
-    if (!d.empty()) {
-      std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
-      q.focusDiopters = d[d.size() / 2];
+      for (std::string x; std::getline(ls, x, ',');) v.push_back(trim(x));
+      auto num = [&](const char* name, double* out) {
+        const auto it = col.find(name);
+        if (it == col.end() || it->second >= (int)v.size() || v[it->second].empty()) return false;
+        *out = std::atof(v[it->second].c_str());
+        return true;
+      };
+      double x;
+      if (num("focus_distance_diopters", &x)) focusAll.push_back(x);
+      if (!haveCal) continue;
+      std::vector<double> r(9);
+      bool ok = true;
+      for (int i = 0; i < 9 && ok; i++) ok = num(names[i], &r[i]);
+      if (!ok || r[0] <= 0) continue;
+      double state = 1;
+      num("lens_state", &state);
+      perFrame[state == 0 ? 1 : 0].push_back(r);
     }
   }
+  auto median = [](std::vector<double> v) {
+    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+    return v[v.size() / 2];
+  };
+  bool distortionSet = false;
+  const std::string dirName = [&] {
+    std::string b = dir;
+    while (!b.empty() && b.back() == '/') b.pop_back();
+    return b.substr(b.find_last_of('/') + 1);
+  }();
+  // Extrapolated per-frame fx for the phone2 recordings (full-resolution pixels): the static
+  // 2812.74 times 1.046 / 1.057 / 1.060 / 1.056, from the per-frame fx the Pixel reports against
+  // focus (2949.5-3321.1 px over 1.58-10.83 dpt, +40.5 px/dpt) at each recording's locked focus,
+  // with the per-frame principal point (it barely moves with focus). The visual-only
+  // self-calibration (SFM_CALBA) measured 1.048 / - / 1.062 / 1.060 on these recordings.
+  static const std::map<std::string, double> extrapolatedFx = {
+      {"174437", 2812.7427 * 1.046}, {"173050", 2812.7427 * 1.057}, {"173213", 2812.7427 * 1.060},
+      {"173318", 2812.7427 * 1.056}};
+  const sfm::Intrinsics Kcalib = q.K;
+  if (std::getenv("SFM_NOMINAL_INTRINSICS")) {
+    q.intrinsicsSource = "calib.txt (SFM_NOMINAL_INTRINSICS)";
+  } else if (intrinsicsSourceKey == "per_frame_calibration") {
+    q.intrinsicsSource = "calib.txt (per-frame calibration)";
+  } else if (pre.size() == 4 && (!perFrame[1].empty() || !perFrame[0].empty())) {
+    const auto& rows = perFrame[1].empty() ? perFrame[0] : perFrame[1];
+    std::vector<double> m(9);
+    for (int i = 0; i < 9; i++) {
+      std::vector<double> c;
+      for (const auto& r : rows) c.push_back(r[i]);
+      m[i] = median(c);
+    }
+    q.K = toStream(m[0], m[1], m[2], m[3]);
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "frame_meta per-frame calibration (median of %zu frames%s)", rows.size(),
+                  perFrame[1].empty() ? ", lens never at rest" : " with the lens at rest");
+    q.intrinsicsSource = buf;
+    if (q.frameGeometry == "raw") {
+      // Android's order is k1 k2 k3 p1 p2; OpenCV's k1 k2 p1 p2 k3.
+      const double d[5] = {m[4], m[5], m[7], m[8], m[6]};
+      for (int i = 0; i < 5; i++) q.distortion[i] = d[i];
+      distortionSet = true;
+    }
+  } else if (pre.size() == 4 && extrapolatedFx.count(dirName) && q.frameGeometry != "raw") {
+    const double fx = extrapolatedFx.at(dirName);
+    q.K = toStream(fx, fx, 2022.1, 1531.0);
+    q.intrinsicsSource = "EXTRAPOLATED from the phone's per-frame focus slope (phone2, no per-frame columns)";
+  } else if (lic.size() >= 4 && pre.size() == 4 && q.frameGeometry != "raw") {
+    q.K = toStream(lic[0], lic[1], lic[2], lic[3]);
+    q.intrinsicsSource = "camera_info static calibration";
+  } else {
+    q.intrinsicsSource = "calib.txt";
+  }
+  std::printf("intrinsics: fx %.2f fy %.2f cx %.2f cy %.2f from %s (calib.txt had %.2f %.2f %.2f %.2f)\n", q.K.fx,
+              q.K.fy, q.K.cx, q.K.cy, q.intrinsicsSource.c_str(), Kcalib.fx, Kcalib.fy, Kcalib.cx, Kcalib.cy);
+  // Focus: calib.txt's focus_distance_diopters and focal_length_mm (newer recordings), else the
+  // median of frame_meta.csv's per-frame focus_distance_diopters.
+  if (!cal["focal_length_mm"].empty()) q.focalLengthMm = cal["focal_length_mm"][0];
+  if (!cal["focus_distance_diopters"].empty()) q.focusDiopters = cal["focus_distance_diopters"][0];
+  else if (!focusAll.empty()) q.focusDiopters = median(focusAll);
   if (q.focusDiopters > 0 && q.focalLengthMm > 0)
-    std::printf("lens focus %.2f dpt, focal length %.2f mm: thin-lens magnification %+.2f%% over infinity focus\n",
-                q.focusDiopters, q.focalLengthMm, 100 * (1 / (1 - 1e-3 * q.focalLengthMm * q.focusDiopters) - 1));
+    std::printf("lens focus %.2f dpt, focal length %.2f mm\n", q.focusDiopters, q.focalLengthMm);
+  if (q.frameGeometry == "raw") {
+    if (!distortionSet && cal["distortion_opencv"].size() == 5) {
+      for (int i = 0; i < 5; i++) q.distortion[i] = cal["distortion_opencv"][i];
+      distortionSet = true;
+      if (intrinsicsSourceKey != "per_frame_calibration")
+        std::printf("WARNING: raw frames undistorted with calib.txt's static distortion_opencv (no per-frame "
+                    "calibration in this recording)\n");
+    }
+    if (distortionSet)
+      std::printf("raw frames: undistorted at input, k1 %.5f k2 %.5f p1 %.5f p2 %.5f k3 %.5f (OpenCV order)\n",
+                  q.distortion[0], q.distortion[1], q.distortion[2], q.distortion[3], q.distortion[4]);
+    else
+      std::printf("raw frames without a distortion model: used as they are\n");
+  }
   if (cal["R_cam_imu"].size() == 9) q.R_cam_imu = cv::Matx33d(cal["R_cam_imu"].data());
   else std::printf("calib.txt: no R_cam_imu, using identity\n");
   if (cal["p_cam_imu"].size() == 3) q.p_cam_imu = cv::Vec3d(cal["p_cam_imu"].data());

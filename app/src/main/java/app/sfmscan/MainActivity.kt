@@ -104,7 +104,6 @@ class MainActivity : ComponentActivity() {
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
     private val statusValues = IntArray(Native.STATUS_SIZE)
-    private val inertialValues = DoubleArray(Native.INERTIAL_VALUES_SIZE)
 
     // Shared with the camera thread.
     @Volatile private var scanning = false
@@ -430,29 +429,34 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * The IMU's latest verdict on the scale, for the end of the status line: in Metric the
-     * correction its last refinement found (×1.000 = the IMU agrees with the map) and its sigma,
-     * and how many times Metric was withdrawn (the IMU contradicting the scale), when any.
+     * The scanner's own inertial status, shortened to one line for the screen: the state and
+     * what it waits for or why the last refinement was not used (cut short), then once Metric the
+     * IMU's latest verdict on the scale ("IMU check x1.007 +- 2.3%, 0 withdrawn"), and after a
+     * withdrawal what the IMU said. These are the first segments of sfm::describe, the logcat
+     * line, so screen and log agree.
      */
     private fun imuCheckText(inertial: Int): String {
-        if (inertial == Native.INERTIAL_OFF || !Native.inertialValues(inertialValues)) return ""
-        val attempted = inertialValues[1] > 0.5
-        val scale = inertialValues[2]
-        val sigma = inertialValues[3]
-        val withdrawals = inertialValues[4].toInt()
+        if (inertial == Native.INERTIAL_OFF) return ""
+        val segments = Native.inertialSummary()?.split(" | ") ?: return ""
+        // "inertial Metric: <waiting>" / "inertial Aligning: waiting for <waiting>"; in Metric the
+        // state is already on the line above ("Real size known"), so only the reason is kept.
+        val head = segments.first().removePrefix("inertial ")
+        val waiting = head.substringAfter(": ", "")
         val parts = ArrayList<String>()
         if (inertial == Native.INERTIAL_METRIC) {
-            parts += if (attempted && scale > 0) {
-                String.format(Locale.US, "IMU scale ×%.3f", scale) + if (sigma > 0) String.format(Locale.US, " ±%.1f%%", 100 * sigma) else ""
-            } else {
-                "IMU check pending"
+            segments.drop(1).firstOrNull { it.startsWith("IMU check") }?.let { parts += it.replace(" +- ", " ±") }
+            if (waiting.isNotEmpty()) parts += waiting
+        } else {
+            parts += head
+            // After a withdrawal (back in Aligning): what the IMU said, shortened.
+            segments.firstOrNull { it.startsWith("Metric withdrawn") }?.let {
+                val m = Regex("""withdrawn (\d+) time.*said x([0-9.]+)""").find(it)
+                parts += if (m != null) "withdrawn ${m.groupValues[1]}× (IMU said x${m.groupValues[2]})" else it
             }
         }
-        if (withdrawals > 0 || inertial == Native.INERTIAL_METRIC) {
-            parts += if (withdrawals == 0) "0 withdrawn"
-            else String.format(Locale.US, "withdrawn %d× (IMU said ×%.2f)", withdrawals, inertialValues[5])
-        }
-        return if (parts.isEmpty()) "" else " · " + parts.joinToString(" · ")
+        var line = parts.joinToString(" · ")
+        if (line.length > STATUS_IMU_CHARS) line = line.take(STATUS_IMU_CHARS - 1) + "…"
+        return "\n" + line
     }
 
     /** Refreshes the status line, and redraws the model while it can still change. */
@@ -963,7 +967,15 @@ class MainActivity : ComponentActivity() {
             ),
         )
         val focus = scanFocus(l, frameMeta)
-        Native.start(w, h, k[0], k[1], k[2], k[3], if (useImu) r + p + doubleArrayOf(td) else null, focus.nativeDiopters(), focus.nativeFocalMm())
+        // Raw frames (distortion correction off) with a calibration: the scanner undistorts them
+        // with the distortion that goes with K (the one calib.txt's distortion_opencv records).
+        // Pinhole frames: null, i.e. all zero.
+        val distortion = intr.distortion?.takeIf { intr.geometry == Geometry.RAW }?.map { it.toString().toDouble() }?.toDoubleArray()
+        if (distortion != null) Log.i(TAG, "scan: the scanner undistorts the raw frames with ${distortion.joinToString(" ")} (OpenCV k1 k2 p1 p2 k3)")
+        Native.start(
+            w, h, k[0], k[1], k[2], k[3], if (useImu) r + p + doubleArrayOf(td) else null,
+            focus.nativeDiopters(), focus.nativeFocalMm(), distortion,
+        )
         rec?.setCalibration(
             buildString {
                 append("width $w\nheight $h\n")
@@ -1314,7 +1326,8 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * calib.txt lines for a focus correction of the intrinsics (see DatasetRecorder): the focus
+     * calib.txt lines about the focus (see DatasetRecorder; informational, the K comes from the
+     * capture results at this focus): the focus
      * distance the scan is held at (a MANUAL lock's distance, else the focus distance the scan's
      * first capture result reports), how far that number can be trusted
      * (LENS_INFO_FOCUS_DISTANCE_CALIBRATION), and the lens focal length.
@@ -1492,7 +1505,7 @@ class MainActivity : ComponentActivity() {
                 val bmp = BitmapFactory.decodeFile(f.path) ?: continue
                 if (!started) {
                     val focal = if (focalPx > 0f) focalPx else 0.69f * bmp.width
-                    Native.start(bmp.width, bmp.height, focal, focal, (bmp.width - 1) / 2f, (bmp.height - 1) / 2f, null, 0.0, 0.0)
+                    Native.start(bmp.width, bmp.height, focal, focal, (bmp.width - 1) / 2f, (bmp.height - 1) / 2f, null, 0.0, 0.0, null)
                     started = true
                 }
                 cost.time { Native.processBitmap(bmp, 0f, 0f, 0f, -1.0) }
@@ -1621,7 +1634,10 @@ class MainActivity : ComponentActivity() {
                     "${grav.size} gravity samples; imu ${if (useImu) "on" else "off"}",
             )
             val (focusD, focalMm) = replayFocus(folder, calib)
-            Native.start(w, h, k[0], k[1], k[2], k[3], if (useImu) r + p + doubleArrayOf(td) else null, focusD, focalMm)
+            // Raw recordings: the frames' distortion about K, as the live scan would have passed it.
+            val distortion = nums("distortion_opencv")?.takeIf { it.size == 5 }?.toDoubleArray()
+            if (distortion != null) Log.i(TAG, "replay: raw frames, the scanner undistorts with ${distortion.joinToString(" ")}")
+            Native.start(w, h, k[0], k[1], k[2], k[3], if (useImu) r + p + doubleArrayOf(td) else null, focusD, focalMm, distortion)
             var gi = 0
             var ai = 0
             var ri = -1
@@ -1717,6 +1733,7 @@ class MainActivity : ComponentActivity() {
         const val PREROLL_NS = 1_000_000_000L  // IMU data given to a scan from before its first frame
         const val FRAME_LATE_MS = 33.0  // a replayed frame later than this would have cost live frames
         const val PIN_WATCHDOG_MS = 5000L  // a pinned physical stream must deliver results by then
+        const val STATUS_IMU_CHARS = 64  // the inertial status line: one line, cut with an ellipsis
         const val LOCK_RESULTS = 5  // capture results under the focus lock that the intrinsics are taken from
         const val LOCK_WAIT_NS = 1_000_000_000L  // how long a scan start waits for them
         val IDENTITY = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)

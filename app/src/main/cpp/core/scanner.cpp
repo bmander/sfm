@@ -318,15 +318,10 @@ struct Scanner::Impl {
   std::mutex trackMu;
 
   Impl(const Intrinsics& K_, cv::Size size_, const Config& cfg_) : K(K_), size(size_), cfg(cfg_) {
-    if (const char* e = std::getenv("SFM_BA_WINDOW")) cfg.baWindow = std::max(3, std::atoi(e));  // experiment
-    if (cfg.focusCorrection && cfg.focusDiopters > 0 && cfg.focalLengthMm > 0) {
-      const double m = 1 / (1 - 1e-3 * cfg.focalLengthMm * cfg.focusDiopters);
-      if (m > 1 && m < 1.2) {
-        K.fx *= m;
-        K.fy *= m;
-      }
-    }
     s = size.width / 640.0;
+    if (cfg.distortion[0] != 0 || cfg.distortion[1] != 0 || cfg.distortion[2] != 0 || cfg.distortion[3] != 0 ||
+        cfg.distortion[4] != 0)
+      makeUndistortMaps();
     Kmat = K.K();
     int w = std::max(9, (int)std::lround(cfg.kltWindow * s)) | 1;
     kltWin = cv::Size(w, w);
@@ -356,9 +351,35 @@ struct Scanner::Impl {
 
   // ------------------------------------------------------------------ front end
 
+  // Frames with lens distortion (Config::distortion): maps onto the pinhole image with the same
+  // intrinsics, for the full frame and the half-size colour, and the mask of the pinhole image's
+  // pixels that a sensor pixel reaches (shrunk by the detection border).
+  cv::Mat undistMap[2], undistMapHalf[2], undistValid;
+  void makeUndistortMaps() {
+    const cv::Mat D(1, 5, CV_64F, const_cast<double*>(cfg.distortion));
+    const cv::Matx33d Kf(K.fx, 0, K.cx, 0, K.fy, K.cy, 0, 0, 1);
+    cv::initUndistortRectifyMap(Kf, D, cv::noArray(), Kf, size, CV_16SC2, undistMap[0], undistMap[1]);
+    // Half size: pixel centres at (u + 0.5) / 2 - 0.5.
+    const cv::Matx33d Kh(K.fx / 2, 0, (K.cx + 0.5) / 2 - 0.5, 0, K.fy / 2, (K.cy + 0.5) / 2 - 0.5, 0, 0, 1);
+    cv::initUndistortRectifyMap(Kh, D, cv::noArray(), Kh, cv::Size(size.width / 2, size.height / 2), CV_16SC2,
+                                undistMapHalf[0], undistMapHalf[1]);
+    cv::Mat ones(size, CV_8U, cv::Scalar(255));
+    cv::remap(ones, undistValid, undistMap[0], undistMap[1], cv::INTER_NEAREST, cv::BORDER_CONSTANT, 0);
+    const int bd = (int)std::lround(12 * s);
+    cv::erode(undistValid, undistValid, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2 * bd + 1, 2 * bd + 1)));
+  }
+  cv::Mat undistort(const cv::Mat& img, bool half) const {
+    cv::Mat out;
+    const cv::Mat* m = half ? undistMapHalf : undistMap;
+    cv::remap(img, out, m[0], m[1], cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar::all(0));
+    return out;
+  }
+
   cv::Mat makeColor(const FrameInput& in, const cv::Mat& gray) {
     cv::Mat c;
     if (in.colorHalf) c = in.colorHalf();
+    if (!undistMap[0].empty() && c.type() == CV_8UC3 && c.cols == size.width / 2 && c.rows == size.height / 2)
+      c = undistort(c, true);
     if (c.empty() || c.type() != CV_8UC3 || c.cols != size.width / 2 || c.rows != size.height / 2) {
       cv::Mat g;
       cv::resize(gray, g, cv::Size(size.width / 2, size.height / 2), 0, 0, cv::INTER_AREA);
@@ -375,6 +396,7 @@ struct Scanner::Impl {
     const int bd = (int)std::lround(12 * s);
     cv::Mat mask(size, CV_8U, cv::Scalar(0));
     mask(cv::Rect(bd, bd, size.width - 2 * bd, size.height - 2 * bd)).setTo(255);
+    if (!undistValid.empty()) mask &= undistValid;
     const double minDist = cfg.minFeatureDistance * s;
     for (const Track& t : tracks) cv::circle(mask, t.px, (int)std::lround(minDist), 0, -1);
     std::vector<cv::Point2f> corners;
@@ -389,7 +411,17 @@ struct Scanner::Impl {
 
   bool inside(const cv::Point2f& p) const {
     const float bd = (float)(6 * s);
-    return p.x >= bd && p.y >= bd && p.x < size.width - bd && p.y < size.height - bd;
+    if (!(p.x >= bd && p.y >= bd && p.x < size.width - bd && p.y < size.height - bd)) return false;
+    // Undistorted frames: not in (or next to) the part no sensor pixel reaches. The valid mask is
+    // shrunk by 12 px; this test allows 6 px of that back.
+    if (!undistValid.empty()) {
+      const int x = (int)p.x, y = (int)p.y, h = (int)std::lround(6 * s);
+      return undistValid.at<uchar>(std::max(0, y - h), std::max(0, x - h)) ||
+             undistValid.at<uchar>(std::min(size.height - 1, y + h), std::min(size.width - 1, x + h)) ||
+             undistValid.at<uchar>(std::max(0, y - h), std::min(size.width - 1, x + h)) ||
+             undistValid.at<uchar>(std::min(size.height - 1, y + h), std::max(0, x - h));
+    }
+    return true;
   }
 
   // Follows every track from the previous frame into this one; drops the ones that fail the
@@ -919,15 +951,10 @@ struct Scanner::Impl {
   bool buildViBA() {
     Vio& V = *vio;
     const int n = be.n = (int)kfs.size();
-    // Experiment: SFM_VIBA_SPAN=S widens the window to cover S seconds (at most SFM_VIBA_MAXKF
-    // keyframes, default 20). On phone2 173050, where the map's scale drifts to x0.85 against the
-    // IMU late in the run, 3.5 s did not reduce that drift (local-scale misfit 3.9 sigma against
-    // 3.7 with 8 keyframes), nor did 16 keyframes (3.6), so the window length is not the cause.
-    static const double spanS = std::getenv("SFM_VIBA_SPAN") ? std::atof(std::getenv("SFM_VIBA_SPAN")) : 0.0;
-    static const int maxKfs = std::getenv("SFM_VIBA_MAXKF") ? std::atoi(std::getenv("SFM_VIBA_MAXKF")) : 20;
-    int w = std::max(0, n - cfg.baWindow);
-    while (w > 0 && n - w < maxKfs && V.kf[n - 1].t - V.kf[w].t < spanS && V.kf[w - 1].t >= 0) w--;
-    const int w0 = be.w0 = w;
+    // The window is cfg.baWindow keyframes. On phone2 173050, where the map's scale drifts to
+    // x0.85 against the IMU late in the run, widening it to 3.5 s did not reduce that drift
+    // (local-scale misfit 3.9 sigma against 3.7 with 8 keyframes), nor did 16 keyframes (3.6).
+    const int w0 = be.w0 = std::max(0, n - cfg.baWindow);
     const int oldest = be.oldest = w0 - 2 * cfg.baWindow;
     be.ids = windowPoints(w0);
     if (be.ids.empty()) return false;
@@ -944,8 +971,8 @@ struct Scanner::Impl {
     p.imu = V.config();
     p.gravity = V.gravity();
     p.huber = cfg.baHuberPx * s;
-    p.pixelSigma = (std::getenv("SFM_VIO_PIXSIG") ? std::atof(std::getenv("SFM_VIO_PIXSIG")) : kViPixelSigma) * s;
-    p.refineGravity = std::getenv("SFM_VIO_NOREFG") == nullptr;
+    p.pixelSigma = kViPixelSigma * s;
+    p.refineGravity = true;
     std::vector<int>& camOf = be.camOf;
     camOf.assign(n, -1);
     be.kfOf.clear();
@@ -1717,7 +1744,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
   m.frameIdx++;
   m.prevFrameT = m.frameT;
   m.frameT = in.timestamp >= 0 ? in.timestamp : -1;
-  cv::Mat gray = in.gray.clone();
+  cv::Mat gray = m.undistMap[0].empty() ? in.gray.clone() : m.undistort(in.gray, false);
   std::vector<cv::Mat> pyr;
   cv::buildOpticalFlowPyramid(gray, pyr, m.kltWin, m.cfg.kltLevels, true);
   // An exposure jump between frames (auto-exposure; EuRoC V1_01 at 88 s, mean grey 108 to 85
@@ -1888,6 +1915,15 @@ std::string describe(const InertialStatus& s) {
   const bool metric = s.state == InertialState::Metric;
   add("inertial %s", metric ? (s.keyframeRelRotDeg >= Vio::kMaxTightRotDeg ? "Metric (loose: visual BA, images do not turn with the gyro)" : "Metric") : "Aligning");
   if (!s.waiting.empty()) add("%s%s", metric ? ": " : ": waiting for ", s.waiting.c_str());
+  // Always, once Metric: what the latest refinement says of the map's scale (checkScale,
+  // checkSigma), and the withdrawals so far.
+  if (metric) {
+    if (s.checkSigma >= 0)
+      add(" | IMU check x%.3f +- %.1f%%", s.checkScale, 100 * s.checkSigma);
+    else
+      add("%s", " | IMU check: none yet");
+    add(", %d withdrawn", s.withdrawals);
+  }
   if (s.attempted) {
     add(" | %d kf %.1f s, accel %.2f m/s2", s.keyframes, s.span, s.accelRms);
     if (s.scaleSigma >= 0) {
@@ -1907,7 +1943,7 @@ std::string describe(const InertialStatus& s) {
   else add("%s", " (not estimated yet)");
   add(" bg %.4f %.4f %.4f", s.gyroBias[0], s.gyroBias[1], s.gyroBias[2]);
   if (s.withdrawals)
-    add(" | Metric withdrawn %d time%s (the IMU said x%.3f)", s.withdrawals, s.withdrawals > 1 ? "s" : "",
+    add(" | Metric withdrawn %d time%s (last: the IMU said x%.3f)", s.withdrawals, s.withdrawals > 1 ? "s" : "",
         s.withdrawnScale);
   if (s.leverArmFitted)
     add(" | lever arm fitted (%.1f %.1f %.1f) cm, sigma (%.1f %.1f %.1f)", 100 * s.leverArm[0], 100 * s.leverArm[1],

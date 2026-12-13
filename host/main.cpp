@@ -16,6 +16,8 @@
 //   --duration S | --frames N    length (10 s at 30 fps)
 //   --scale-error S    once Metric with 20 keyframes, the map is scaled by S (tests the withdrawal
 //                      of a wrong Metric claim)
+//   --distort k1 k2 p1 p2 k3   the frames carry this lens distortion (OpenCV order) and the
+//                      scanner undistorts them at input
 //   --hold A F         freeze the motion from A s for F s (eased over 1 s each way); the
 //                      duration includes the pause
 //   --sweep DEG        how far round the object (profile default)
@@ -108,6 +110,8 @@ int main(int argc, char** argv) {
       s.imuGapB = std::atof(next());
     } else if (a == "--imu-delay") s.imuDelay = std::atof(next());
     else if (a == "--scale-error") s.scaleError = std::atof(next());
+    else if (a == "--distort")
+      for (int i = 0; i < 5; i++) s.distortion[i] = std::atof(next());
     else if (a == "--perturb") {
       s.perturbDeg = std::atof(next());
       s.perturbMm = std::atof(next());

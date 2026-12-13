@@ -99,6 +99,11 @@ Result selfCalibrate(const sfm::Intrinsics& K0, const std::vector<sfm::Pose>& ke
     camOf[k] = (int)p.cams.size();
     p.cams.push_back(keyframes[k]);
   }
+  // On the synthetic scenes the fit comes out 0.5-0.9% low although the tracked observations
+  // show no radial or displacement bias against the truth (scenario.cpp prints that check), and
+  // started from the true poses it goes to the same value. Keeping only each point's first 3 or
+  // 5 observations did not remove it (gentle 0.983 and 0.987), so long tracks' drift is not
+  // the cause.
   for (const auto& m : map) {
     std::vector<Ob> o;
     for (const auto& ob : m.obs)
@@ -309,7 +314,13 @@ Result selfCalibrate(const sfm::Intrinsics& K0, const std::vector<sfm::Pose>& ke
         lambda *= 5;
       }
     }
-    if (!accepted || (gain < 1e-10 && lastDs < 1e-6)) break;
+    static const bool trace = std::getenv("SFM_CALBA_TRACE") != nullptr;
+    if (trace && (it % 20 == 0 || !accepted))
+      std::printf("    it %d: cost %.6g s %.5f k1 %+.5f lambda %.1e gain %.1e%s\n", it, cur, in.s, in.k1, lambda, gain,
+                  accepted ? "" : " (no step accepted)");
+    // Converged when the cost has stopped falling (relative 1e-7) and s has stopped moving: s
+    // settles within about 20 iterations on the phone maps, while far points keep creeping.
+    if (!accepted || (gain < 1e-7 && lastDs < 1e-5)) break;
   }
   res.iterations = it + 1;
   // Covariance of the intrinsics: the reduced system at the solution without damping, inverted,

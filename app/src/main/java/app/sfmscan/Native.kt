@@ -28,12 +28,14 @@ object Native {
      * `imu` is null for a visual-only scan, or R_cam_imu (9, row-major), p_cam_imu (3, metres)
      * and the initial time offset td (seconds, t_imu = t_camera + td): see sfm::ImuConfig.
      * `focusDiopters` (1/m) and `focalLengthMm`: the locked focus distance and the lens focal
-     * length, 0 when unknown (sfm::Config, for a focus correction of the intrinsics that core
-     * applies only when its focusCorrection flag is on).
+     * length, 0 when unknown (sfm::Config; informational, the K passed is already the one for
+     * the locked focus). `distortion`: null for pinhole frames
+     * (distortion correction on), else the frames' distortion about this K in OpenCV order
+     * (k1 k2 p1 p2 k3), which the scanner then removes from every frame (sfm::Config::distortion).
      */
     external fun start(
         width: Int, height: Int, fx: Float, fy: Float, cx: Float, cy: Float, imu: DoubleArray?,
-        focusDiopters: Double, focalLengthMm: Double,
+        focusDiopters: Double, focalLengthMm: Double, distortion: DoubleArray?,
     )
 
     /**
@@ -71,16 +73,12 @@ object Native {
      */
     external fun status(out: IntArray): Boolean
 
-    const val INERTIAL_VALUES_SIZE = 6
-
     /**
-     * Fills out[0..5] from sfm::InertialStatus: inertial state (INERTIAL_*), attempted (1 if the
-     * last alignment / refinement ran), scale (Aligning: metres per map unit found; Metric: the
-     * correction the last refinement found, 1 = agrees), scaleSigma (relative, < 0 unknown),
-     * withdrawals (Metric claims withdrawn so far), withdrawnScale (the correction asked for the
-     * last time).
+     * The scanner's inertial status line (sfm::describe, as logged), " | "-separated segments:
+     * "inertial Metric: <waiting>", then once Metric "IMU check x1.007 +- 2.3%, 0 withdrawn", ...
+     * Null when no scan is running.
      */
-    external fun inertialValues(out: DoubleArray): Boolean
+    external fun inertialSummary(): String?
 
     /**
      * Pins the latest model for drawing and fills meta[0..10]: point count, line vertex count,

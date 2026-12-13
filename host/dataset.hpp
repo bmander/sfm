@@ -17,7 +17,13 @@ struct Sequence {
   cv::Size size;
   std::vector<double> frameT;  // seconds, camera clock
   std::vector<std::string> files;
-  std::function<cv::Mat(int)> load;  // BGR, undistorted, sensor orientation
+  std::function<cv::Mat(int)> load;  // BGR, sensor orientation; distorted by `distortion` if set
+  // Lens distortion of the frames about K (OpenCV k1 k2 p1 p2 k3), all zero for pinhole frames.
+  // Phone recordings with frame_geometry raw carry it as distortion_opencv; the scanner then
+  // undistorts each frame at input (Config::distortion).
+  double distortion[5] = {0, 0, 0, 0, 0};
+  std::string frameGeometry;  // calib.txt frame_geometry: corrected, raw, unknown, or empty
+  std::string intrinsicsSource;  // where K came from (printed; see loadPhone)
   synth::ImuStream imu;              // stamps in seconds, IMU clock
   std::vector<synth::ImuSample> gravity;  // optional reference (TYPE_GRAVITY, device axes)
   cv::Matx33d R_cam_imu = cv::Matx33d::eye();

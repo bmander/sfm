@@ -417,15 +417,13 @@ namespace {
 // is larger, as on noisier real footage).
 ViInitOptions initOptions(double depthMetres) {
   ViInitOptions o;
-  o.visualPosSigma = envOr("SFM_VIO_POSSIG", 3e-4) * std::max(depthMetres, 0.1);
-  o.visualRotSigma = envOr("SFM_VIO_ROTSIG", 5e-4);
+  o.visualPosSigma = 3e-4 * std::max(depthMetres, 0.1);
+  o.visualRotSigma = 5e-4;
   o.minKeyframes = 6;
   o.minDuration = 1.5;
-  o.maxScaleSigma = envOr("SFM_VIO_SCALESIG", 0.02);
+  o.maxScaleSigma = 0.02;
   o.maxGravitySigmaDeg = 1.0;
-  o.rotationsFromGyro = std::getenv("SFM_VIO_VISROT") == nullptr;  // A/B switch for diagnosis
-  o.scaleDriftSigma = envOr("SFM_VIO_DRIFT", o.scaleDriftSigma);    // 0: no scale drift term
-  o.leverArmSigma = envOr("SFM_VIO_LEVER", o.leverArmSigma);         // 0: lever arm as configured
+  o.rotationsFromGyro = std::getenv("SFM_VIO_VISROT") == nullptr;  // diagnosis, see README
   return o;
 }
 
@@ -458,7 +456,7 @@ SplitCheck splitCheck(const std::vector<TimedPose>& kp, const std::vector<ImuPre
   // the time to Metric a lottery (12 s or 22 s on the same recording, from sub-millimetre
   // differences in the keyframe poses, as halves 0.4-1.3 deg apart were refused one keyframe
   // after another). The floor keeps it a test for the multi-degree disagreements it exists for.
-  const double gFloor = envOr("SFM_VIO_SPLITG", 0.2);
+  const double gFloor = 0.2;
   c.gravitySigmaDeg = std::hypot(std::max(h1.gravitySigmaDeg, gFloor), std::max(h2.gravitySigmaDeg, gFloor));
   return c;
 }
@@ -469,8 +467,8 @@ ViInitOptions Vio::options(double depthMetres) const {
   ViInitOptions o = initOptions(depthMetres);
   // Fitted freely (5 cm prior) until adopted at the initialisation, then refined about it.
   if (leverUnknown_) {
-    o.leverArmSigma = envOr("SFM_VIO_LEVER", 0.05) * (leverAdopted_ ? 0.4 : 1.0);
-    o.leverArmSigmaAxial = envOr("SFM_VIO_LEVERZ", 0.005);
+    o.leverArmSigma = 0.05 * (leverAdopted_ ? 0.4 : 1.0);
+    o.leverArmSigmaAxial = 0.005;
   }
   return o;
 }
@@ -627,7 +625,7 @@ bool Vio::acceptInit(Transform* T) {
     prevScale_ = r.scale;
     prevSigma_ = r.scaleSigma;
   }
-  if (!agree || std::getenv("SFM_VIO_NOACCEPT")) return false;
+  if (!agree) return false;
 
   // Adopted only where the data, not the prior, determined it: each image-plane component's
   // sigma under 0.4 of the prior's. A lever arm shows only through rotation (a fake camera
@@ -666,6 +664,8 @@ bool Vio::acceptInit(Transform* T) {
   metric_ = true;
   contradictions_ = 0;
   claimB_ = b;
+  st_.checkScale = 1;
+  st_.checkSigma = -1;
   scaleSigma_ = r.scaleSigma;
   lastRefineKf_ = b;
   return true;
@@ -744,22 +744,29 @@ bool Vio::useRefinement(Transform* T) {
     else if (dg >= 3.0) whyG = "gravity: a jump, not a correction";
     else if (dg <= 3 * sG) whyG = "gravity within its uncertainty";
   }
-  // Gravity does not need the scale: a window can be level-informative while its scale is
-  // uncertain. The scale does need the gravity, since scale and tilt trade off through the
-  // accelerometer: a scale from a window whose gravity failed its tests is not adopted. (Freeing
-  // the scale too moved EuRoC V1_01 from -2.3% to -4.1%.) SFM_VIO_JOINTGATE=1 (experiment): the
-  // former gate, either part failing blocks both.
+  // A scale from a window whose gravity failed its tests is not adopted (scale and tilt trade
+  // off through the accelerometer), and by default neither is a gravity from a window whose
+  // scale failed its own. SFM_VIO_GRAVFREE=1 (experiment) adopts gravity on its own tests alone.
+  // It did not improve the level: on EuRoC V1_01 at back-end delays 3/4/5 the gravity error was
+  // 2.06/2.07/2.14 deg against 2.13/2.29/2.06 with the joint gate, the per-quarter live up error
+  // the same to 0.1 deg, while the scale error went -1.8/-4.1/-4.4% against -2.5/-2.3/-2.2%
+  // (ATE 86/111/108 against 98/96/81 mm); on phone2 it helped 173050's last quarter (1.06 against
+  // 1.73 deg against the gravity sensor) and hurt 173213's (1.11 against 0.83).
   const bool hardS = !whyS.empty() && whyS != "scale within its uncertainty",
              hardG = !whyG.empty() && whyG != "gravity within its uncertainty";
-  static const bool jointGate = std::getenv("SFM_VIO_JOINTGATE") != nullptr;
+  static const bool gravFree = std::getenv("SFM_VIO_GRAVFREE") != nullptr;
   if (hardG && whyS.empty()) whyS = "gravity failed its tests";
-  if (jointGate && hardS && whyG.empty()) whyG = "scale failed its tests";
+  if (!gravFree && hardS && whyG.empty()) whyG = "scale failed its tests";
   const bool fixScale = whyS.empty(), fixGravity = whyG.empty();
   std::string why = whyS == whyG ? whyS : whyS + ", " + whyG;
   if (fixScale) why = whyG;
   if (fixGravity) why = whyS;
   if (why == "scale within its uncertainty, gravity within its uncertainty") why = "within its uncertainty";
   noteResult(r, a, b, sc);
+  if (r.solved) {
+    st_.checkScale = r.scale;
+    st_.checkSigma = sS;  // as the decision used it
+  }
   st_.waiting = fixScale && fixGravity ? ""
                 : fixScale             ? "scale used; " + why
                 : fixGravity           ? "gravity used; " + why
