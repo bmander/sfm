@@ -44,6 +44,7 @@ import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.CameraControl
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -407,6 +408,10 @@ class MainActivity : ComponentActivity() {
         Native.reset()
         endRecording()
         cloud.resetView()
+        // The exposure cap goes to the step the light allows now; it goes out in the same
+        // options as the focus lock, so the frames the scan waits for under the lock (see
+        // analyze) are already taken at it.
+        if (!replayMode) exposure?.scanStart()?.log?.let { Log.i(TAG, "exposure: $it") }
         lockFocus()
         monitor.beginScan(focusLockMode)
         if (capture) recorder = newRecorder()
@@ -431,6 +436,7 @@ class MainActivity : ComponentActivity() {
         Log.i(TAG, String.format(Locale.US, "scan finish: UI thread blocked %.1f ms", (System.nanoTime() - finishStart) / 1e6))
         endRecording()
         if (!replayMode) {
+            exposure?.scanStop()
             unlockFocus()
             monitor.endScan(scanLens?.focalPx)?.let { Log.i(TAG, it) }
             Log.i(TAG, monitor.lensCalibrationSummary())
@@ -762,9 +768,11 @@ class MainActivity : ComponentActivity() {
                 (focusLockDiopters?.let { d -> ", ${m.focusDiopters ?: "?"} dpt for $d" } ?: "") + ")"
             else -> "FOCUS LOCK LOST (AF mode ${VioCamera.AF_NAMES[m.afMode] ?: m.afMode}, asked ${VioCamera.AF_NAMES[lockMode]})"
         }
+        val (sends, maxRatio) = ex.takeSendStats()
         Log.i(
             TAG,
-            "exposure status: ${ex.describe()}; last frame exposure ${m.exposureNs?.let { ExposureControl.ms(it) } ?: "?"} ms, " +
+            "exposure status: ${ex.describe()}; gain-loop sends since the last status $sends (largest ISO change " +
+                "${"%.2f".format(Locale.US, maxRatio)}x); last frame exposure ${m.exposureNs?.let { ExposureControl.ms(it) } ?: "?"} ms, " +
                 "ISO ${m.iso ?: "?"}, frame ${m.frameDurationNs?.let { ExposureControl.ms(it) } ?: "?"} ms, AE mode ${m.aeMode ?: "?"}, " +
                 "scene flicker ${m.sceneFlicker ?: "not reported"}; $lock",
         )
@@ -884,14 +892,22 @@ class MainActivity : ComponentActivity() {
         val options = CaptureRequestOptions.Builder()
         @Suppress("UNCHECKED_CAST")
         for ((k, v) in all) options.setCaptureRequestOption(k as CaptureRequest.Key<Any>, v)
-        val text = if (why == null) null else "camera options ($why): " + all.joinToString(", ") { (k, v) -> "${k.name}=$v" }
+        if (why != null) Log.i(TAG, "camera options ($why): " + all.joinToString(", ") { (k, v) -> "${k.name}=$v" })
         val future = control.setCaptureRequestOptions(options.build())
         future.addListener({
             try {
                 future.get()
-                text?.let { Log.i(TAG, "$it: submitted" + (ex?.let { e -> "; exposure ${e.describe()}" } ?: "")) }
             } catch (e: Exception) {
-                Log.w(TAG, "camera options${if (why != null) " ($why)" else ""}: request failed", e)
+                // The future completes when a capture result shows these options. A newer set sent
+                // before that (the gain loop re-sends every few frames) cancels it; the options in
+                // force are then the newer set, which always carries the focus lock and the
+                // exposure state as they are now (see above), so nothing is lost.
+                val superseded = generateSequence<Throwable>(e) { it.cause }.any { it is CameraControl.OperationCanceledException }
+                if (superseded) {
+                    if (why != null) Log.i(TAG, "camera options ($why): superseded by a newer options set before taking effect (it carries these too)")
+                } else {
+                    Log.w(TAG, "camera options${if (why != null) " ($why)" else ""}: request failed", e)
+                }
             }
         }, ContextCompat.getMainExecutor(this))
     }
