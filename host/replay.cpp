@@ -369,7 +369,8 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
       const sfm::FramePose fp = scanner.framePose();
       cv::Vec3d upTrue(0, 0, 0);
       if (!q.hasTruth.empty()) {
-        if (q.hasTruth[k]) upTrue = q.truth[k].R * cv::Vec3d(0, 0, 1);
+        if (!q.refUpCam.empty()) upTrue = q.refUpCam[k];  // the gravity reference, where there is one
+        else if (q.hasTruth[k]) upTrue = q.truth[k].R * cv::Vec3d(0, 0, 1);
       } else {
         gravityUp(q.frameT[k], upTrue);
       }
@@ -481,7 +482,9 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   });
   if (levelN[0] + levelN[1] + levelN[2] + levelN[3] > 0) {
     std::printf("live level by quarter of the frames, mean deg (up error of the map's level | of the window's gravity | "
-                "between them), true up from %s:", q.hasTruth.empty() ? "the gravity sensor" : "ground truth");
+                "between them), true up from %s:", q.hasTruth.empty()          ? "the gravity sensor"
+                : !q.refUpCam.empty() ? "the gravity reference"
+                                      : "ground truth");
     for (int qq = 0; qq < 4; qq++)
       if (levelN[qq])
         std::printf(" [%.2f | %.2f | %.2f]", levelErr[qq][0] / levelN[qq], levelErr[qq][1] / levelN[qq],
@@ -861,16 +864,20 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
 
   // Against ground truth, when there is some.
   if (!q.hasTruth.empty()) {
-    std::vector<cv::Vec3d> est, gt, upCam;
+    std::vector<cv::Vec3d> est, gt, upCam, upCamOrig;
     std::vector<sfm::Pose> estPoses;
+    bool refUp = !q.refUpCam.empty();
     for (const auto& kf : kfs) {
       const int k = frameOf[kf.first];
       if (!q.hasTruth[k]) continue;
       est.push_back(kf.second.center());
       gt.push_back(q.truth[k].center());
       estPoses.push_back(kf.second);
-      upCam.push_back(q.truth[k].R * cv::Vec3d(0, 0, 1));
+      upCamOrig.push_back(q.truth[k].R * cv::Vec3d(0, 0, 1));
+      refUp = refUp && cv::norm(q.refUpCam[k]) > 0;
+      upCam.push_back(refUp ? q.refUpCam[k] : upCamOrig.back());
     }
+    if (!refUp) upCam = upCamOrig;  // the reference does not cover every keyframe: EuRoC's own
     std::printf("-- against ground truth (%zu keyframes with truth)\n", est.size());
     if (est.size() >= 3) {
       const eval::Similarity S = eval::align(est, gt, true);
@@ -885,6 +892,34 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
         const eval::MetricEval me = eval::evalMetric(est, gt, estPoses, upModel, upCam);
         std::printf("metric: scale error %+.2f%%, gravity error %.2f deg, rigid-only trajectory RMSE %.1f mm, max %.1f\n",
                     me.scaleErrPct, me.gravDeg, me.ateRmseMm, me.ateMaxMm);
+        if (refUp)
+          std::printf("  gravity error is against %s (EuRoC's own orientation gives %.2f deg); scale and ATE against "
+                      "EuRoC's positions\n",
+                      q.refName.c_str(), eval::evalMetric(est, gt, estPoses, upModel, upCamOrig).gravDeg);
+        if (q.hasRefBa || q.hasTruthBa) {
+          const std::vector<sfm::Scanner::KeyframeState> st = scanner.keyframeStates();
+          int last = -1, n = 0;
+          cv::Vec3d mean(0, 0, 0);
+          for (int i = 0; i < (int)st.size(); i++)
+            if (st[i].hasState) {
+              last = i;
+              mean += st[i].ba;
+              n++;
+            }
+          if (last >= 0) {
+            const cv::Vec3d ba = st[last].ba, ref = q.hasRefBa ? q.refBa : q.truthBa;
+            mean *= 1.0 / n;
+            std::printf("accelerometer bias (body axes), reference %s (%.3f %.3f %.3f) m/s^2: mean over %d keyframes "
+                        "(%.3f %.3f %.3f), error (%+.3f %+.3f %+.3f); last keyframe (%.3f %.3f %.3f), error (%+.3f %+.3f "
+                        "%+.3f)",
+                        q.hasRefBa ? "(recomputed)" : "(EuRoC)", ref[0], ref[1], ref[2], n, mean[0], mean[1], mean[2],
+                        mean[0] - ref[0], mean[1] - ref[1], mean[2] - ref[2], ba[0], ba[1], ba[2], ba[0] - ref[0],
+                        ba[1] - ref[1], ba[2] - ref[2]);
+            if (q.hasRefBa && q.hasTruthBa)
+              std::printf("; EuRoC's own b_a (%.3f %.3f %.3f)", q.truthBa[0], q.truthBa[1], q.truthBa[2]);
+            std::printf("\n");
+          }
+        }
         // The same per quarter of the keyframes: an error that grows along the path is drift of
         // the map, one that is there from the start came from the alignment.
         std::printf("  by quarter of the keyframes (scale error from each quarter's own similarity fit, gravity error):");
@@ -1414,6 +1449,69 @@ bool loadEuroc(std::string dir, bool rawAxes, Sequence& q) {
   int nt = 0;
   for (char h : q.hasTruth) nt += h;
   std::printf("ground truth for %d of %zu frames\n", nt, q.frameT.size());
+  {
+    cv::Vec3d m(0, 0, 0);
+    int n = 0;
+    for (const auto& r : rows)
+      if (r.size() >= 17) {
+        m += cv::Vec3d(std::atof(r[14].c_str()), std::atof(r[15].c_str()), std::atof(r[16].c_str()));
+        n++;
+      }
+    if (n > 0) {
+      q.truthBa = R_pe * (m * (1.0 / n));
+      q.hasTruthBa = true;
+    }
+  }
+  // The gravity / accelerometer-bias reference: DATASETS/openvins_gt/SEQUENCE.csv beside the
+  // sequence's folder, same columns as state_groundtruth_estimate0 (20 Hz).
+  {
+    std::string seq = dir;
+    while (!seq.empty() && seq.back() == '/') seq.pop_back();
+    const size_t sl = seq.find_last_of('/');
+    const std::string parent = sl == std::string::npos ? "." : seq.substr(0, sl);
+    const std::string path = parent + "/openvins_gt/" + seq.substr(sl + 1) + ".csv";
+    std::vector<std::vector<std::string>> ref;
+    if (readCsv(path, ref)) {
+      std::vector<G> rg;
+      cv::Vec3d m(0, 0, 0);
+      int n = 0;
+      for (const auto& r : ref) {
+        if (r.size() < 17) continue;
+        const double qw = std::atof(r[4].c_str()), qx = std::atof(r[5].c_str()), qy = std::atof(r[6].c_str()),
+                     qz = std::atof(r[7].c_str());
+        const double nn = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+        if (!(nn > 0)) continue;
+        const double w = qw / nn, x = qx / nn, y = qy / nn, z = qz / nn;
+        const cv::Matx33d R(1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), 2 * (x * y + w * z),
+                            1 - 2 * (x * x + z * z), 2 * (y * z - w * x), 2 * (x * z - w * y), 2 * (y * z + w * x),
+                            1 - 2 * (x * x + y * y));
+        rg.push_back({(std::atoll(r[0].c_str()) - base) * 1e-9, cv::Vec3d(0, 0, 0), R});
+        m += cv::Vec3d(std::atof(r[14].c_str()), std::atof(r[15].c_str()), std::atof(r[16].c_str()));
+        n++;
+      }
+      q.refUpCam.assign(q.frameT.size(), cv::Vec3d(0, 0, 0));
+      int nr = 0;
+      for (size_t k = 0; k < q.frameT.size() && rg.size() > 1; k++) {
+        const double t = q.frameT[k];
+        auto it = std::upper_bound(rg.begin(), rg.end(), t, [](double a, const G& b) { return a < b.t; });
+        if (it == rg.begin() || it == rg.end()) continue;
+        const G& a = *(it - 1);
+        const G& b = *it;
+        if (b.t - a.t > 0.2) continue;
+        const double u = (t - a.t) / (b.t - a.t);
+        const cv::Matx33d R_WC = a.R * synth::expSO3(u * synth::logSO3(a.R.t() * b.R)) * R_BC;
+        q.refUpCam[k] = R_WC.t() * cv::Vec3d(0, 0, 1);
+        nr++;
+      }
+      if (n > 0) {
+        q.refBa = R_pe * (m * (1.0 / n));
+        q.hasRefBa = true;
+      }
+      q.refName = path;
+      std::printf("gravity and accelerometer-bias reference: %s, orientation for %d of %zu frames\n", path.c_str(), nr,
+                  q.frameT.size());
+    }
+  }
   return true;
 }
 

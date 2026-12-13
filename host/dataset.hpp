@@ -35,6 +35,14 @@ struct Sequence {
   // Ground truth (EuRoC): world-to-camera pose per frame, world z up.
   std::vector<sfm::Pose> truth;
   std::vector<char> hasTruth;
+  // Gravity and accelerometer-bias reference (EuRoC): the up direction in camera axes per frame
+  // (zero where there is none) and the mean accelerometer bias in body (phone) axes, from a
+  // recomputed ground truth (.deps/datasets/openvins_gt/SEQUENCE.csv, OpenVINS's vicon2gt; it
+  // replaces EuRoC's own orientation and b_a for these two scores, positions stay EuRoC's).
+  std::string refName;
+  std::vector<cv::Vec3d> refUpCam;
+  cv::Vec3d refBa = cv::Vec3d(0, 0, 0), truthBa = cv::Vec3d(0, 0, 0);  // reference / EuRoC's own
+  bool hasRefBa = false, hasTruthBa = false;
 };
 
 // Both print what they find (and why they fail). `q` must outlive q.load.

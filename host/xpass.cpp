@@ -307,6 +307,16 @@ int runXPass(int argc, char** argv) {
     }
   }
   const mapdump::Dump in = d;
+  // Largest angle between two of a point's viewing rays (live poses): its depth's conditioning.
+  auto parallax = [&](const mapdump::Point& p) {
+    double best = 0;
+    for (size_t a = 0; a < p.kf.size(); a++)
+      for (size_t b = a + 1; b < p.kf.size(); b++) {
+        const cv::Vec3d u = p.X - in.kfs[p.kf[a]].pose.center(), v = p.X - in.kfs[p.kf[b]].pose.center();
+        best = std::max(best, std::acos(std::max(-1.0, std::min(1.0, u.dot(v) / (cv::norm(u) * cv::norm(v))))));
+      }
+    return best * 180 / CV_PI;
+  };
   std::vector<bool> removed(N, false), grown(N, false);
   std::vector<std::vector<int>> given(N);
   std::vector<double> sep, tsep;
@@ -328,7 +338,8 @@ int runXPass(int argc, char** argv) {
   };
   FILE* fp = std::fopen((out + ".pairs").c_str(), "w");
   if (fp)
-    std::fprintf(fp, "# p1 p2 votes sep_mm true_sep_mm X1(3) X2(3) true_px (input point ids; true_sep, true_px -1 "
+    std::fprintf(fp, "# p1 p2 votes sep_mm true_sep_mm X1(3) X2(3) true_px nobs1 nobs2 parallax1_deg parallax2_deg (input "
+                    "point ids; true_sep, true_px -1 "
                     "without truth; true_px: median distance of p2's observations from p1's true point's true "
                     "projections)\n");
   for (const auto& c : chosen) {
@@ -359,8 +370,10 @@ int runXPass(int argc, char** argv) {
       if (se >= 0) selfErr.push_back(se);
     }
     if (fp)
-      std::fprintf(fp, "%d %d %d %.2f %.2f %.5f %.5f %.5f %.5f %.5f %.5f %.2f\n", i, q, c[2], 1e3 * s, ts >= 0 ? 1e3 * ts : -1,
-                   in.pts[i].X[0], in.pts[i].X[1], in.pts[i].X[2], p2.X[0], p2.X[1], p2.X[2], pe);
+      std::fprintf(fp, "%d %d %d %.2f %.2f %.5f %.5f %.5f %.5f %.5f %.5f %.2f %zu %zu %.1f %.1f\n", i, q, c[2], 1e3 * s,
+                   ts >= 0 ? 1e3 * ts : -1,
+                   in.pts[i].X[0], in.pts[i].X[1], in.pts[i].X[2], p2.X[0], p2.X[1], p2.X[2], pe, in.pts[i].kf.size(),
+                   p2.kf.size(), parallax(in.pts[i]), parallax(p2));
     removed[q] = true;
     grown[i] = true;
     merged++;
