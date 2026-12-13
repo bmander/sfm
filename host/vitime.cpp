@@ -4,7 +4,7 @@
 //   sfm_vitime DUMP [--solver dense|sparse|both] [--iters N | --converge] [--prefix N]
 //                   [--window W] [--links valid|all] [--link-td final|built] [--no-gravity]
 //                   [--check] [--restart-check] [--write-tum PREFIX] [--rs SKEW_MS] [--lever X,Y,Z]
-//                   [--lever-free] [--td-add MS] [--accel-scale S] [--focal-scale S]
+//                   [--lever-free] [--td-add MS] [--accel-scale S] [--focal-scale S] [--ba-prior X,Y,Z]
 // Perturbations for sensitivity tests: --td-add shifts the IMU links' time offset, --accel-scale
 // multiplies the raw accelerometer samples, --focal-scale reinterprets the observations through
 // fx, fy times S.
@@ -65,6 +65,8 @@ struct Options {
   bool rs = false;
   bool lever = false, leverFree = false;
   double tdAddMs = 0, accelScale = 1, focalScale = 1;  // --td-add, --accel-scale, --focal-scale
+  bool baPrior = false;
+  cv::Vec3d baValue = cv::Vec3d(0, 0, 0);  // --ba-prior X,Y,Z: every keyframe's ba held there (sigma 1e-4)
   cv::Vec3d leverArm = cv::Vec3d(0, 0, 0);  // --lever X,Y,Z: p_cam_imu (m) in place of the dump's
   double rsSkewMs = 0;  // --rs MS: rolling-shutter readout over the image rows (sparse solver)  // --write-tum: keyframe poses before/after, as replay's trajectory.txt
 };
@@ -295,6 +297,12 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
   }
   if (o.window > 0)
     p.priors.push_back(sfm::ViPrior::biases(first, p.kfs[first].bg, p.kfs[first].ba, 1e-3, 0.02));
+  if (o.baPrior)
+    for (int k = 0; k < (int)p.kfs.size(); k++) {
+      if (p.kfs[k].speedBiasFixed || !p.kfs[k].inertial) continue;
+      p.kfs[k].ba = o.baValue;
+      p.priors.push_back(sfm::ViPrior::biases(k, p.kfs[k].bg, o.baValue, 1.0, 1e-4));
+    }
   for (size_t i = 0; i < d.pts.size(); i++) {
     if (!usePt[i]) continue;
     const mapdump::Point& m = d.pts[i];
@@ -460,6 +468,7 @@ void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& afte
   std::printf("oracle: keyframe centres after / before, similarity scale %.5f (%+.3f%%); gravity tilt from the map's -z "
               "%.3f deg; largest keyframe move %.3f, rotation %.3f deg\n",
               simScale(a, b), 100 * (simScale(a, b) - 1), tilt, mv, rot);
+  std::printf("gravity after (%.6f %.6f %.6f) m/s^2 in the map\n", g[0], g[1], g[2]);
   // Against the truth, when the dump has it: before (the scanner's map, with the up its snapshot
   // reported, and with the problem's starting gravity, the map's -z) and after (up = -gravity).
   std::vector<sfm::Pose> pb, pa;
@@ -553,6 +562,8 @@ int main(int argc, char** argv) {
     else if (a == "--write-tum") o.tumPrefix = next();
     else if (a == "--lever") {
       o.lever = std::sscanf(next().c_str(), "%lf,%lf,%lf", &o.leverArm[0], &o.leverArm[1], &o.leverArm[2]) == 3;
+    } else if (a == "--ba-prior") {
+      o.baPrior = std::sscanf(next().c_str(), "%lf,%lf,%lf", &o.baValue[0], &o.baValue[1], &o.baValue[2]) == 3;
     } else if (a == "--td-add") {
       o.tdAddMs = std::atof(next().c_str());
     } else if (a == "--accel-scale") {
