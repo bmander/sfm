@@ -250,7 +250,9 @@ class Vio;
 //    a factory-trimmed MEMS gyro; the phone's own is not measured). s_bg is measured when the
 //    loss begins, two ways: the angle between the tracked rotation and the gyro's over
 //    [t0 - kBiasSpanS, t0] ("A") and over [t0 - kBiasSpanS - 1, t0 - 1] ("B", leaving out the
-//    last second, when tracking may already be failing), per second (floor kBiasFloor). The gate
+//    last second, when tracking may already be failing), per second (floor kBiasFloor); with
+//    under kBiasMinSpanS of tracked history, or before the bias is first estimated, the VI
+//    initialisation's prior on the bias (ViInitOptions::gyroBiasPriorSigma, 0.05 rad/s). The gate
 //    uses one (SFM_RELOC_SBG=B selects B; A by default) and reports both. While 3 sigma is under
 //    kRotMaxDeg the candidate's rotation must be within max(kRotMinDeg, kRotSigmas sigma). A gyro
 //    gap (no rotation for kGapS) ends the carried attitude for the episode; the rotation check is
@@ -260,7 +262,7 @@ class LossGuard {
   static constexpr double kPosWindowS = 3, kPosSigmas = 3;
   static constexpr double kRot0Deg = 0.2, kRotMaxDeg = 60, kRotMinDeg = 5, kRotSigmas = 3, kScaleFactor = 0.005;
   static constexpr double kEarlyRefS = 1;
-  static constexpr double kBiasSpanS = 10, kBiasMinSpanS = 2, kBiasFloor = 0.0005, kBiasDefault = 0.003, kGapS = 0.5;
+  static constexpr double kBiasSpanS = 10, kBiasMinSpanS = 2, kBiasFloor = 0.0005, kGapS = 0.5;
 
   LossGuard(Vio* vio, double gyroNoise, double gyroBiasWalk) : vio_(vio), gn_(gyroNoise), gw_(gyroBiasWalk) {}
 

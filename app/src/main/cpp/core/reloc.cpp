@@ -1038,8 +1038,15 @@ void LossGuard::beginLoss(double t) {
   double spanA = 0, spanB = 0;
   sbgA_ = measureBias(t0_ - kBiasSpanS, t0_, &spanA);
   sbgB_ = measureBias(t0_ - kBiasSpanS - 1, t0_ - 1, &spanB);
-  if (spanA <= 0) sbgA_ = kBiasDefault;
-  if (spanB <= 0) sbgB_ = kBiasDefault;
+  // Not measurable (under kBiasMinSpanS of tracked history), or the bias not yet estimated (the
+  // gyro still at zero bias, before the first image-vs-gyro fit): the honest figure is the prior
+  // on the bias itself, the one the VI initialisation uses (ViInitOptions::gyroBiasPriorSigma).
+  const double prior = ViInitOptions().gyroBiasPriorSigma;
+  const bool unestimated = vio_->gyroBias() == cv::Vec3d(0, 0, 0);
+  const char* srcA = spanA <= 0 ? "prior, span" : unestimated ? "prior (bias unestimated), span" : "over";
+  const char* srcB = spanB <= 0 ? "prior, span" : unestimated ? "prior (bias unestimated), span" : "over";
+  if (spanA <= 0 || unestimated) sbgA_ = std::max(sbgA_, prior);
+  if (spanB <= 0 || unestimated) sbgB_ = std::max(sbgB_, prior);
   // Horizons with no turning (the rotation term only shortens them).
   auto horizon = [&](double sbg) {
     double h = 0;
@@ -1049,7 +1056,7 @@ void LossGuard::beginLoss(double t) {
   std::fprintf(stderr,
                "loss guard: loss from t %.3f (first untracked frame t %.3f): s_bg A %.5f rad/s (%s %.1f s), B %.5f rad/s "
                "(%s %.1f s); rotation check horizon A %.0f s, B %.0f s, using %s\n",
-               t0_, t, sbgA_, spanA > 0 ? "over" : "default, span", spanA, sbgB_, spanB > 0 ? "over" : "default, span", spanB,
+               t0_, t, sbgA_, srcA, spanA, sbgB_, srcB, spanB,
                horizon(sbgA_), horizon(sbgB_), useB_ ? "B" : "A");
   static const bool dbg = std::getenv("SFM_RELOC_DEBUG") != nullptr;
   if (dbg) {
