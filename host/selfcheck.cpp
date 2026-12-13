@@ -398,169 +398,6 @@ int selfCheck(int argc, char** argv) {
     check(!threw && !ok, "whole range past the canvas edge: no exception, pair skipped");
   }
 
-  std::printf("\nS4a revisit detector (core/revisit.hpp) on a hand-built map\n");
-  {
-    // 60 keyframes along x looking at a wall of points 2 m ahead: 0-29 go out, 30-59 come back
-    // over the same places. Each keyframe sees the wall points within 1.5 m of its x (its view). The return
-    // leg either re-observes the outbound points (associated) or has its own copies (not).
-    auto build = [](bool shareIds, sfm::RevisitInput* in) {
-      in->K.fx = in->K.fy = 400;
-      in->K.cx = 319.5;
-      in->K.cy = 239.5;
-      in->size = cv::Size(640, 480);
-      const int nw = 120;
-      for (int copy = 0; copy < 2; copy++)
-        for (int q = 0; q < nw; q++) in->X.push_back(cv::Vec3d(-0.5 + 3.5 * q / (nw - 1), 0.3 * ((q * 7) % 5 - 2), 2.0));
-      for (int k = 0; k < 60; k++) {
-        const double x = k < 30 ? 0.1 * k : 0.1 * (59 - k);
-        sfm::Pose P;
-        P.t = cv::Vec3d(-x, 0, 0);  // R = I: camera at (x, 0, 0) looking along +z
-        in->poses.push_back(P);
-        std::vector<int> ids;
-        for (int q = 0; q < nw; q++)
-          if (std::abs(in->X[q][0] - x) < 1.5) ids.push_back(k < 30 || shareIds ? q : q + nw);
-        in->points.push_back(ids);
-      }
-    };
-    sfm::RevisitInput un, as;
-    build(false, &un);
-    build(true, &as);
-    const sfm::RevisitReport ru = sfm::detectRevisits(un), ra = sfm::detectRevisits(as);
-    char what[200];
-    std::snprintf(what, sizeof what, "return leg on its own points: %d unassociated, %d associated pairs, refused",
-                  ru.unassociated, ru.associated);
-    check(ru.unassociated >= 3 && ru.associated == 0 && ru.refuse, what);
-    std::snprintf(what, sizeof what, "return leg on the outbound points: %d associated, %d unassociated, eligible", ra.associated,
-                  ra.unassociated);
-    check(ra.associated == ru.unassociated && ra.unassociated == 0 && !ra.refuse, what);
-    bool near24 = true;
-    for (const auto& p : ru.pairs) near24 = near24 && p.j - p.i > 24 && p.distance < 1.0;
-    check(near24, "every pair is more than 24 keyframes apart and within half the 2 m depth");
-    sfm::RevisitInput turned = un;
-    for (int k = 30; k < 60; k++) {
-      const double a = 50 * CV_PI / 180;  // the return leg looks 50 deg away: no pair
-      const cv::Vec3d C = turned.poses[k].center();
-      turned.poses[k].R = cv::Matx33d(std::cos(a), 0, -std::sin(a), 0, 1, 0, std::sin(a), 0, std::cos(a));
-      turned.poses[k].t = -(turned.poses[k].R * C);
-    }
-    check(sfm::detectRevisits(turned).pairs.empty(), "return leg looking 50 deg away: no pair (axis limit 40 deg)");
-  }
-
-  std::printf("\nS4a mapper delta apply (core/mapper.hpp, applyMapperResult)\n");
-  {
-    // A job of 8 keyframes (ks 7); the map has 3 keyframes after ks and points
-    // the job never saw, and since the copy the local adjustment moved keyframes 6 and 7 (pose
-    // and velocity), their points and one of the extra points.
-    sfm::MapperJob job;
-    job.ks = 7;
-    auto rot = [](const cv::Vec3d& w) {
-      cv::Matx33d R;
-      cv::Rodrigues(w, R);
-      return R;
-    };
-    sfm::MapperMap map0;
-    for (int k = 0; k < 11; k++) {
-      sfm::Pose P;
-      P.R = rot(cv::Vec3d(0.05 * k, 0.3 - 0.02 * k, 0.01 * k * k));
-      P.t = -(P.R * cv::Vec3d(0.2 * k, 0.05 * std::sin(k), 0.01 * k));
-      const cv::Vec3d v(0.4, 0.1 * std::cos(k), -0.03 * k), bg(1e-3 * k, -2e-3, 3e-4), ba(0.02, -0.01 * k, 0.005);
-      map0.poses.push_back(P);
-      map0.v.push_back(v);
-      map0.bg.push_back(bg);
-      map0.ba.push_back(ba);
-      if (k <= job.ks) job.kfs.push_back({0.1 * k, P, v, bg, ba, true});
-    }
-    for (int p = 0; p < 72; p++) {
-      const int k0 = p % 11;  // in front of keyframe k0, 2-3 m away
-      const sfm::Pose& P = map0.poses[k0];
-      const cv::Vec3d Xc(0.4 * std::sin(1.7 * p), 0.3 * std::cos(2.3 * p), 2 + 0.5 * std::sin(0.9 * p));
-      map0.X.push_back(P.R.t() * (Xc - P.t));
-      map0.refKf.push_back(k0 <= job.ks ? k0 : -1);
-      if (p < 60 && k0 <= job.ks) {
-        job.pointId.push_back(p);
-        job.X.push_back(map0.X[p]);
-        std::vector<std::pair<int, cv::Point2f>> o;
-        for (int k = std::max(0, k0 - 1); k <= std::min(job.ks, k0 + 1); k++) o.push_back({k, cv::Point2f(0, 0)});
-        job.obs.push_back(o);
-      }
-    }
-    for (int k : {6, 7}) {
-      map0.poses[k].t += cv::Vec3d(1e-3, -2e-3, 5e-4);
-      map0.poses[k].R = rot(cv::Vec3d(2e-3, 0, -1e-3)) * map0.poses[k].R;
-      map0.v[k] += cv::Vec3d(0.01, 0, 0);
-    }
-    for (size_t j = 0; j < job.pointId.size(); j++)
-      if (job.obs[j].back().first >= 6) map0.X[job.pointId[j]] += cv::Vec3d(-1e-3, 1e-3, 2e-3);
-    map0.X[70] += cv::Vec3d(3e-3, 0, 0);
-    auto copyResult = [&] {
-      sfm::MapperResult r;
-      r.solved = true;
-      for (const auto& f : job.kfs) {
-        r.poses.push_back(f.pose);
-        r.v.push_back(f.v);
-        r.bg.push_back(f.bg);
-        r.ba.push_back(f.ba);
-      }
-      r.X = job.X;
-      return r;
-    };
-    auto same = [](const cv::Vec3d& a, const cv::Vec3d& b) { return std::memcmp(&a, &b, sizeof a) == 0; };
-    auto samePose = [](const sfm::Pose& a, const sfm::Pose& b) {
-      return std::memcmp(&a.R, &b.R, sizeof a.R) == 0 && std::memcmp(&a.t, &b.t, sizeof a.t) == 0;
-    };
-    {
-      sfm::MapperMap m = map0;
-      const sfm::MapperApplied a = sfm::applyMapperResult(job, copyResult(), &m);
-      bool ok = true;
-      for (size_t k = 0; k < m.poses.size(); k++)
-        ok = ok && samePose(m.poses[k], map0.poses[k]) && same(m.v[k], map0.v[k]) && same(m.bg[k], map0.bg[k]) &&
-             same(m.ba[k], map0.ba[k]);
-      for (size_t p = 0; p < m.X.size(); p++) ok = ok && same(m.X[p], map0.X[p]);
-      for (double f : a.denseScale) ok = ok && f == 1.0;
-      char what[200];
-      std::snprintf(what, sizeof what, "mapper result == copy: map bitwise unchanged (%d keyframes kept, %d points kept, %d moved)",
-                    a.kfKept, a.ptKept, a.ptMoved + a.ptDelta + a.ptMapper);
-      check(ok && a.kfKept == 8 && a.ptMoved + a.ptDelta + a.ptMapper == 0, what);
-    }
-    {
-      // The mapper returns the copy moved by a known similarity S: everything, including what
-      // the local adjustment moved since the copy and what the job never saw, moves by S.
-      sfm::Sim3 S;
-      S.identity = false;
-      S.s = 1.37;
-      S.R = rot(cv::Vec3d(0.2, -0.25, 0.1));
-      S.t = cv::Vec3d(0.5, -0.2, 1.1);
-      sfm::MapperResult r = copyResult();
-      for (size_t k = 0; k < r.poses.size(); k++) {
-        r.poses[k] = S.apply(r.poses[k]);
-        r.v[k] = S.turn(r.v[k]);
-      }
-      for (auto& X : r.X) X = S.apply(X);
-      sfm::MapperMap m = map0;
-      const sfm::MapperApplied a = sfm::applyMapperResult(job, r, &m);
-      double worstR = 0, worstT = 0, worstV = 0, worstX = 0, worstF = 0;
-      auto rel = [](const cv::Vec3d& a, const cv::Vec3d& b) { return cv::norm(a - b) / std::max(cv::norm(b), 1e-300); };
-      for (size_t k = 0; k < m.poses.size(); k++) {
-        const sfm::Pose e = S.apply(map0.poses[k]);
-        worstR = std::max(worstR, cv::norm(cv::Mat(m.poses[k].R - e.R), cv::NORM_INF));
-        worstT = std::max(worstT, rel(m.poses[k].t, e.t));
-        worstV = std::max(worstV, rel(m.v[k], S.turn(map0.v[k])));
-        worstF = std::max(worstF, std::abs(a.denseScale[k] / S.s - 1));
-      }
-      for (size_t p = 0; p < m.X.size(); p++) worstX = std::max(worstX, rel(m.X[p], S.apply(map0.X[p])));
-      bool biases = true;
-      for (size_t k = 0; k < m.poses.size(); k++) biases = biases && same(m.bg[k], map0.bg[k]) && same(m.ba[k], map0.ba[k]);
-      char what[300];
-      std::snprintf(what, sizeof what,
-                    "known similarity (x1.37, 20 deg, 1.2 m): keyframes %d mapper / %d delta / %d after, points %d/%d/%d; "
-                    "worst relative error R %.1e t %.1e v %.1e X %.1e dense %.1e (<= 1e-12)",
-                    a.kfMapper, a.kfDelta, a.kfAfter, a.ptMapper, a.ptDelta, a.ptMoved, worstR, worstT, worstV, worstX, worstF);
-      check(a.kfMapper == 6 && a.kfDelta == 2 && a.kfAfter == 3 && a.ptDelta > 0 && a.ptMoved == 72 - (int)job.pointId.size() &&
-                std::max({worstR, worstT, worstV, worstX, worstF}) <= 1e-12 && biases,
-            what);
-    }
-  }
-
   // Dense chunks (S1): what a viewer builds from a snapshot's chunks and float matrices is the
   // cloud savePly writes, and a transform of the map moves the matrices only. A short gentle run
   // reaches Metric (so the map has been transformed already); then the map is transformed once
@@ -741,6 +578,169 @@ int selfCheck(int argc, char** argv) {
       plyCheck(*s2, "after the apply");
     };
     scenario::run(spec, o);
+  }
+
+  std::printf("\nS4a revisit detector (core/revisit.hpp) on a hand-built map\n");
+  {
+    // 60 keyframes along x looking at a wall of points 2 m ahead: 0-29 go out, 30-59 come back
+    // over the same places. Each keyframe sees the wall points within 1.5 m of its x (its view). The return
+    // leg either re-observes the outbound points (associated) or has its own copies (not).
+    auto build = [](bool shareIds, sfm::RevisitInput* in) {
+      in->K.fx = in->K.fy = 400;
+      in->K.cx = 319.5;
+      in->K.cy = 239.5;
+      in->size = cv::Size(640, 480);
+      const int nw = 120;
+      for (int copy = 0; copy < 2; copy++)
+        for (int q = 0; q < nw; q++) in->X.push_back(cv::Vec3d(-0.5 + 3.5 * q / (nw - 1), 0.3 * ((q * 7) % 5 - 2), 2.0));
+      for (int k = 0; k < 60; k++) {
+        const double x = k < 30 ? 0.1 * k : 0.1 * (59 - k);
+        sfm::Pose P;
+        P.t = cv::Vec3d(-x, 0, 0);  // R = I: camera at (x, 0, 0) looking along +z
+        in->poses.push_back(P);
+        std::vector<int> ids;
+        for (int q = 0; q < nw; q++)
+          if (std::abs(in->X[q][0] - x) < 1.5) ids.push_back(k < 30 || shareIds ? q : q + nw);
+        in->points.push_back(ids);
+      }
+    };
+    sfm::RevisitInput un, as;
+    build(false, &un);
+    build(true, &as);
+    const sfm::RevisitReport ru = sfm::detectRevisits(un), ra = sfm::detectRevisits(as);
+    char what[200];
+    std::snprintf(what, sizeof what, "return leg on its own points: %d unassociated, %d associated pairs, refused",
+                  ru.unassociated, ru.associated);
+    check(ru.unassociated >= 3 && ru.associated == 0 && ru.refuse, what);
+    std::snprintf(what, sizeof what, "return leg on the outbound points: %d associated, %d unassociated, eligible", ra.associated,
+                  ra.unassociated);
+    check(ra.associated == ru.unassociated && ra.unassociated == 0 && !ra.refuse, what);
+    bool near24 = true;
+    for (const auto& p : ru.pairs) near24 = near24 && p.j - p.i > 24 && p.distance < 1.0;
+    check(near24, "every pair is more than 24 keyframes apart and within half the 2 m depth");
+    sfm::RevisitInput turned = un;
+    for (int k = 30; k < 60; k++) {
+      const double a = 50 * CV_PI / 180;  // the return leg looks 50 deg away: no pair
+      const cv::Vec3d C = turned.poses[k].center();
+      turned.poses[k].R = cv::Matx33d(std::cos(a), 0, -std::sin(a), 0, 1, 0, std::sin(a), 0, std::cos(a));
+      turned.poses[k].t = -(turned.poses[k].R * C);
+    }
+    check(sfm::detectRevisits(turned).pairs.empty(), "return leg looking 50 deg away: no pair (axis limit 40 deg)");
+  }
+
+  std::printf("\nS4a mapper delta apply (core/mapper.hpp, applyMapperResult)\n");
+  {
+    // A job of 8 keyframes (ks 7); the map has 3 keyframes after ks and points
+    // the job never saw, and since the copy the local adjustment moved keyframes 6 and 7 (pose
+    // and velocity), their points and one of the extra points.
+    sfm::MapperJob job;
+    job.ks = 7;
+    auto rot = [](const cv::Vec3d& w) {
+      cv::Matx33d R;
+      cv::Rodrigues(w, R);
+      return R;
+    };
+    sfm::MapperMap map0;
+    for (int k = 0; k < 11; k++) {
+      sfm::Pose P;
+      P.R = rot(cv::Vec3d(0.05 * k, 0.3 - 0.02 * k, 0.01 * k * k));
+      P.t = -(P.R * cv::Vec3d(0.2 * k, 0.05 * std::sin(k), 0.01 * k));
+      const cv::Vec3d v(0.4, 0.1 * std::cos(k), -0.03 * k), bg(1e-3 * k, -2e-3, 3e-4), ba(0.02, -0.01 * k, 0.005);
+      map0.poses.push_back(P);
+      map0.v.push_back(v);
+      map0.bg.push_back(bg);
+      map0.ba.push_back(ba);
+      if (k <= job.ks) job.kfs.push_back({0.1 * k, P, v, bg, ba, true});
+    }
+    for (int p = 0; p < 72; p++) {
+      const int k0 = p % 11;  // in front of keyframe k0, 2-3 m away
+      const sfm::Pose& P = map0.poses[k0];
+      const cv::Vec3d Xc(0.4 * std::sin(1.7 * p), 0.3 * std::cos(2.3 * p), 2 + 0.5 * std::sin(0.9 * p));
+      map0.X.push_back(P.R.t() * (Xc - P.t));
+      map0.refKf.push_back(k0 <= job.ks ? k0 : -1);
+      if (p < 60 && k0 <= job.ks) {
+        job.pointId.push_back(p);
+        job.X.push_back(map0.X[p]);
+        std::vector<std::pair<int, cv::Point2f>> o;
+        for (int k = std::max(0, k0 - 1); k <= std::min(job.ks, k0 + 1); k++) o.push_back({k, cv::Point2f(0, 0)});
+        job.obs.push_back(o);
+      }
+    }
+    for (int k : {6, 7}) {
+      map0.poses[k].t += cv::Vec3d(1e-3, -2e-3, 5e-4);
+      map0.poses[k].R = rot(cv::Vec3d(2e-3, 0, -1e-3)) * map0.poses[k].R;
+      map0.v[k] += cv::Vec3d(0.01, 0, 0);
+    }
+    for (size_t j = 0; j < job.pointId.size(); j++)
+      if (job.obs[j].back().first >= 6) map0.X[job.pointId[j]] += cv::Vec3d(-1e-3, 1e-3, 2e-3);
+    map0.X[70] += cv::Vec3d(3e-3, 0, 0);
+    auto copyResult = [&] {
+      sfm::MapperResult r;
+      r.solved = true;
+      for (const auto& f : job.kfs) {
+        r.poses.push_back(f.pose);
+        r.v.push_back(f.v);
+        r.bg.push_back(f.bg);
+        r.ba.push_back(f.ba);
+      }
+      r.X = job.X;
+      return r;
+    };
+    auto same = [](const cv::Vec3d& a, const cv::Vec3d& b) { return std::memcmp(&a, &b, sizeof a) == 0; };
+    auto samePose = [](const sfm::Pose& a, const sfm::Pose& b) {
+      return std::memcmp(&a.R, &b.R, sizeof a.R) == 0 && std::memcmp(&a.t, &b.t, sizeof a.t) == 0;
+    };
+    {
+      sfm::MapperMap m = map0;
+      const sfm::MapperApplied a = sfm::applyMapperResult(job, copyResult(), &m);
+      bool ok = true;
+      for (size_t k = 0; k < m.poses.size(); k++)
+        ok = ok && samePose(m.poses[k], map0.poses[k]) && same(m.v[k], map0.v[k]) && same(m.bg[k], map0.bg[k]) &&
+             same(m.ba[k], map0.ba[k]);
+      for (size_t p = 0; p < m.X.size(); p++) ok = ok && same(m.X[p], map0.X[p]);
+      for (double f : a.denseScale) ok = ok && f == 1.0;
+      char what[200];
+      std::snprintf(what, sizeof what, "mapper result == copy: map bitwise unchanged (%d keyframes kept, %d points kept, %d moved)",
+                    a.kfKept, a.ptKept, a.ptMoved + a.ptDelta + a.ptMapper);
+      check(ok && a.kfKept == 8 && a.ptMoved + a.ptDelta + a.ptMapper == 0, what);
+    }
+    {
+      // The mapper returns the copy moved by a known similarity S: everything, including what
+      // the local adjustment moved since the copy and what the job never saw, moves by S.
+      sfm::Sim3 S;
+      S.identity = false;
+      S.s = 1.37;
+      S.R = rot(cv::Vec3d(0.2, -0.25, 0.1));
+      S.t = cv::Vec3d(0.5, -0.2, 1.1);
+      sfm::MapperResult r = copyResult();
+      for (size_t k = 0; k < r.poses.size(); k++) {
+        r.poses[k] = S.apply(r.poses[k]);
+        r.v[k] = S.turn(r.v[k]);
+      }
+      for (auto& X : r.X) X = S.apply(X);
+      sfm::MapperMap m = map0;
+      const sfm::MapperApplied a = sfm::applyMapperResult(job, r, &m);
+      double worstR = 0, worstT = 0, worstV = 0, worstX = 0, worstF = 0;
+      auto rel = [](const cv::Vec3d& a, const cv::Vec3d& b) { return cv::norm(a - b) / std::max(cv::norm(b), 1e-300); };
+      for (size_t k = 0; k < m.poses.size(); k++) {
+        const sfm::Pose e = S.apply(map0.poses[k]);
+        worstR = std::max(worstR, cv::norm(cv::Mat(m.poses[k].R - e.R), cv::NORM_INF));
+        worstT = std::max(worstT, rel(m.poses[k].t, e.t));
+        worstV = std::max(worstV, rel(m.v[k], S.turn(map0.v[k])));
+        worstF = std::max(worstF, std::abs(a.denseScale[k] / S.s - 1));
+      }
+      for (size_t p = 0; p < m.X.size(); p++) worstX = std::max(worstX, rel(m.X[p], S.apply(map0.X[p])));
+      bool biases = true;
+      for (size_t k = 0; k < m.poses.size(); k++) biases = biases && same(m.bg[k], map0.bg[k]) && same(m.ba[k], map0.ba[k]);
+      char what[300];
+      std::snprintf(what, sizeof what,
+                    "known similarity (x1.37, 20 deg, 1.2 m): keyframes %d mapper / %d delta / %d after, points %d/%d/%d; "
+                    "worst relative error R %.1e t %.1e v %.1e X %.1e dense %.1e (<= 1e-12)",
+                    a.kfMapper, a.kfDelta, a.kfAfter, a.ptMapper, a.ptDelta, a.ptMoved, worstR, worstT, worstV, worstX, worstF);
+      check(a.kfMapper == 6 && a.kfDelta == 2 && a.kfAfter == 3 && a.ptDelta > 0 && a.ptMoved == 72 - (int)job.pointId.size() &&
+                std::max({worstR, worstT, worstV, worstX, worstF}) <= 1e-12 && biases,
+            what);
+    }
   }
 
   std::printf("\n%s\n", failures ? "SELF-CHECK FAILED" : "self-check passed");
