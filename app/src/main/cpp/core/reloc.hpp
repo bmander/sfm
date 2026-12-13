@@ -22,6 +22,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -96,6 +97,9 @@ class GlobalReloc {
   // Takes the posted query's result, waiting for it.
   RelocResult take();
 
+  // Frees what queries build (the descriptor index, the upright thumbnails): after a Lost episode.
+  void releaseIndex();
+
   // Bytes held by the database (waits for the worker to be idle). Diagnostics.
   size_t bytes();
   int keyframes();
@@ -117,6 +121,7 @@ class GlobalReloc {
     std::vector<int> ids;
   };
   void runQuery(const RelocQuery& q, RelocResult* r);
+  void buildIndex(int nkf);
   void postJob(std::function<void()> job);
   void loop();
   void waitIdle();
@@ -133,6 +138,12 @@ class GlobalReloc {
   const RelocMap* thumbFor_ = nullptr;
   std::shared_ptr<const RelocMap> thumbMapHold_;
   std::vector<std::vector<float>> thumbs_;
+  // Descriptor vote index over db_[0, idxKfs_): per table, entries (global descriptor rows) sorted by
+  // a 16-bit chunk, with bucket starts.
+  int idxKfs_ = -1;
+  std::vector<uint32_t> idxBase_;  // first global row of each keyframe
+  std::vector<int> idxKf_;         // keyframe (db index) of each global row
+  std::vector<std::vector<uint32_t>> idxStart_, idxEntries_;
 
   mutable std::mutex mu_;
   std::condition_variable cv_;

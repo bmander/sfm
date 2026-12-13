@@ -22,10 +22,13 @@ constexpr int kThumbW = 80, kThumbH = 60;
 // Thumbnail correlation on a blurred 40x30 copy inside a centred disc (corners are empty after
 // the upright rotation).
 constexpr int kNccW = 40, kNccH = 30;
-constexpr int kTopKfs = 8;
+constexpr int kTopKfs = 8;       // by descriptor votes
+constexpr int kTopThumbKfs = 2;  // by thumbnail correlation
+constexpr int kVoteTables = 8;   // 16-bit chunks of the 256-bit descriptor used for voting
 constexpr int kMaxHamming = 50;          // ORB-SLAM's TH_LOW
 constexpr double kRatio = 0.75;          // best / second best, distinct map points
 constexpr double kGuidedRatio = 0.8;
+constexpr double kSamePointM = 0.03;     // map points closer than this count as one for the ratio test
 constexpr double kRansacPx = 8;          // at 640 wide: realdata saw 4-9 px map error at revisits
 constexpr double kHuberPx = 2;
 constexpr double kGuidedRadiusPx = 10;
@@ -292,6 +295,46 @@ int GlobalReloc::keyframes() {
   return (int)db_.size();
 }
 
+void GlobalReloc::buildIndex(int nkf) {
+  if (idxKfs_ == nkf) return;
+  idxKfs_ = nkf;
+  idxBase_.assign(nkf + 1, 0);
+  for (int i = 0; i < nkf; i++) idxBase_[i + 1] = idxBase_[i] + (uint32_t)db_[i].desc.rows;
+  const uint32_t n = idxBase_[nkf];
+  idxKf_.resize(n);
+  for (int i = 0; i < nkf; i++)
+    for (uint32_t e = idxBase_[i]; e < idxBase_[i + 1]; e++) idxKf_[e] = i;
+  idxStart_.resize(kVoteTables);
+  idxEntries_.resize(kVoteTables);
+  for (int tb = 0; tb < kVoteTables; tb++) {
+    std::vector<uint32_t>& start = idxStart_[tb];
+    start.assign(65537, 0);
+    auto key = [&](uint32_t e) {
+      const uchar* d = db_[idxKf_[e]].desc.ptr<uchar>((int)(e - idxBase_[idxKf_[e]]));
+      return d[2 * tb] | (d[2 * tb + 1] << 8);
+    };
+    for (uint32_t e = 0; e < n; e++) start[key(e) + 1]++;
+    for (int k = 0; k < 65536; k++) start[k + 1] += start[k];
+    std::vector<uint32_t> fill(start.begin(), start.end() - 1);
+    idxEntries_[tb].resize(n);
+    for (uint32_t e = 0; e < n; e++) idxEntries_[tb][fill[key(e)]++] = e;
+  }
+}
+
+void GlobalReloc::releaseIndex() {
+  postJob([this] {
+    idxKfs_ = -1;
+    std::vector<uint32_t>().swap(idxBase_);
+    std::vector<int>().swap(idxKf_);
+    std::vector<std::vector<uint32_t>>().swap(idxStart_);
+    std::vector<std::vector<uint32_t>>().swap(idxEntries_);
+    thumbs_.clear();
+    thumbs_.shrink_to_fit();
+    thumbFor_ = nullptr;
+    thumbMapHold_.reset();
+  });
+}
+
 void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   r->frame = q.frame;
   r->t = q.t;
@@ -358,18 +401,82 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   r->why = "no keyframes";
   if (score.empty()) return;
   std::stable_sort(score.begin(), score.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-  std::vector<int> cand;  // db indices: the top kTopKfs and their neighbours
+  // Descriptor votes: every keyframe holding a descriptor within kMaxHamming of a query
+  // descriptor that shares one of its 16-bit chunks (multi-index hashing; a true match at the
+  // usual 20-40 bits shares one of kVoteTables chunks about half the time, a random descriptor
+  // almost never) gets one vote per query descriptor. On the room recording the thumbnails
+  // ranked the right keyframes 50th to 400th; the votes do not depend on the view's framing.
+  buildIndex(nkf);
+  std::vector<int> votes(nkf, 0), stampKf(nkf, -1);
+  for (int a = 0; a < qdesc.rows; a++) {
+    const uchar* qd = qdesc.ptr<uchar>(a);
+    for (int tb = 0; tb < kVoteTables; tb++) {
+      const int key = qd[2 * tb] | (qd[2 * tb + 1] << 8);
+      const uint32_t* e0 = idxEntries_[tb].data() + idxStart_[tb][key];
+      const uint32_t* e1 = idxEntries_[tb].data() + idxStart_[tb][key + 1];
+      for (const uint32_t* e = e0; e < e1; e++) {
+        const int i = idxKf_[*e];
+        if (stampKf[i] == a) continue;
+        if (hamming(qd, db_[i].desc.ptr<uchar>((int)(*e - idxBase_[i]))) > kMaxHamming) continue;
+        stampKf[i] = a;
+        votes[i]++;
+      }
+    }
+  }
+  std::vector<std::pair<int, int>> byVote;  // (votes, db index)
+  for (int i = 0; i < nkf; i++)
+    if (db_[i].t <= q.excludeAfter && !db_[i].desc.empty() && votes[i] > 0) byVote.push_back({votes[i], i});
+  std::stable_sort(byVote.begin(), byVote.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::vector<int> cand;  // db indices: the top keyframes by votes and by thumbnail, and their neighbours
   std::vector<char> inCand(nkf, 0);
-  for (int k = 0; k < (int)score.size() && k < kTopKfs; k++) {
-    const int i = score[k].second;
-    r->topKfs.push_back(db_[i].id);
+  auto addCand = [&](int i) {
     for (int j : {i, i - 1, i + 1})
       if (j >= 0 && j < nkf && !inCand[j] && db_[j].t <= q.excludeAfter && !db_[j].desc.empty()) {
         inCand[j] = 1;
         cand.push_back(j);
       }
+  };
+  for (int k = 0; k < (int)byVote.size() && k < kTopKfs; k++) {
+    r->topKfs.push_back(db_[byVote[k].second].id);
+    addCand(byVote[k].second);
   }
+  for (int k = 0; k < (int)score.size() && k < kTopThumbKfs; k++) addCand(score[k].second);
   r->candidates = (int)cand.size();
+  static const bool oracle = std::getenv("SFM_RELOC_ORACLE") != nullptr;
+  if (oracle) {
+    // Diagnosis: ratio-test matches against each keyframe alone, and that keyframe's thumbnail
+    // rank, for the best few.
+    std::vector<int> rankOf(nkf, -1);
+    for (int k = 0; k < (int)score.size(); k++) rankOf[score[k].second] = k;
+    std::vector<std::pair<int, int>> per;  // (matches, db index)
+    for (int i = 0; i < nkf; i++) {
+      const Kf& k = db_[i];
+      if (k.desc.empty() || k.t > q.excludeAfter) continue;
+      int c = 0;
+      for (int a = 0; a < qdesc.rows; a++) {
+        int b1 = 256, b2 = 256;
+        for (int j = 0; j < k.desc.rows; j++) {
+          const int d = hamming(qdesc.ptr<uchar>(a), k.desc.ptr<uchar>(j));
+          if (d < b1) {
+            b2 = b1;
+            b1 = d;
+          } else if (d < b2) {
+            b2 = d;
+          }
+        }
+        c += b1 <= kMaxHamming && b1 < kRatio * b2;
+      }
+      per.push_back({c, i});
+    }
+    std::stable_sort(per.begin(), per.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::printf("greloc oracle frame %d:", q.frame);
+    for (size_t k = 0; k < per.size() && k < 6; k++)
+      std::printf(" kf %d (t %.1f) %d matches, ncc rank %d, votes %d;", db_[per[k].second].id, db_[per[k].second].t,
+                  per[k].first, rankOf[per[k].second], votes[per[k].second]);
+    std::printf(" | by votes:");
+    for (size_t k = 0; k < byVote.size() && k < 6; k++) std::printf(" %d:%d", db_[byVote[k].second].id, byVote[k].first);
+    std::printf("\n");
+  }
 
   // ---- descriptor matching: best and second best over distinct map points.
   struct Ref {
@@ -388,21 +495,45 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   struct Match {
     int q, id, d;
   };
+  // The map holds duplicates of one surface point (a corner re-detected after its track was lost
+  // becomes a new point), with near-identical descriptors: the second best must be a point more
+  // than kSamePointM from the best, or the ratio test rejects every twice-mapped corner.
   std::vector<Match> raw;
+  constexpr int kTop = 6;
   for (int a = 0; a < qdesc.rows; a++) {
     const uchar* qd = qdesc.ptr<uchar>(a);
-    int b1 = 256, id1 = -1, b2 = 256;
+    int td[kTop], ti[kTop], nt = 0;  // the closest distinct points, ascending
     for (const Ref& f : refs) {
       const int d = hamming(qd, f.d);
-      if (d < b1) {
-        if (f.id != id1) b2 = b1;
-        b1 = d;
-        id1 = f.id;
-      } else if (f.id != id1 && d < b2) {
-        b2 = d;
+      if (nt == kTop && d >= td[nt - 1]) continue;
+      int k = 0;
+      while (k < nt && ti[k] != f.id) k++;
+      if (k < nt) {
+        if (d >= td[k]) continue;
+        for (; k > 0 && td[k - 1] > d; k--) {
+          td[k] = td[k - 1];
+          ti[k] = ti[k - 1];
+        }
+        td[k] = d;
+        ti[k] = f.id;
+        continue;
       }
+      k = nt < kTop ? nt++ : kTop - 1;
+      for (; k > 0 && td[k - 1] > d; k--) {
+        td[k] = td[k - 1];
+        ti[k] = ti[k - 1];
+      }
+      td[k] = d;
+      ti[k] = f.id;
     }
-    if (id1 >= 0 && b1 <= kMaxHamming && b1 < kRatio * b2) raw.push_back({a, id1, b1});
+    if (nt == 0 || td[0] > kMaxHamming) continue;
+    int second = 256;
+    for (int k = 1; k < nt; k++)
+      if (cv::norm(map.X[ti[k]] - map.X[ti[0]]) > kSamePointM) {
+        second = td[k];
+        break;
+      }
+    if (td[0] < kRatio * second) raw.push_back({a, ti[0], td[0]});
   }
   // One query corner per map point: the closest.
   std::stable_sort(raw.begin(), raw.end(), [](const Match& a, const Match& b) { return a.d < b.d; });
@@ -729,7 +860,10 @@ bool RelocDriver::agrees(const std::vector<Attempt>& c, std::string* why, double
 bool RelocDriver::step(const Frame& f, const cv::Mat& gray, const std::vector<cv::Mat>& pyr,
                        const std::function<std::shared_ptr<RelocMap>()>& makeMap, Accept* out) {
   const bool lost = f.state == State::Lost && f.metric;
-  if (!lost) episodeMap_.reset();
+  if (!lost && episodeMap_) {
+    episodeMap_.reset();
+    if (!shadow_) q_.releaseIndex();
+  }
   bool accepted = false;
   if (q_.busy() && f.idx >= collectAt_ && (wait_ || q_.ready())) {
     const RelocResult r = q_.take();

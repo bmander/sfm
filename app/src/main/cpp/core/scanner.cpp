@@ -220,6 +220,10 @@ struct Scanner::Impl {
   // After vio: destroyed first.
   std::unique_ptr<RelocDriver> greloc;
   int pnpN = 0, pnpInliers = 0;  // the last estimatePose's mapped tracks and RANSAC inliers
+  // Set by the first whole-map relocalisation: from then on the window's bundle adjustment also
+  // takes every older observation of its points, from keyframes held fixed, so a window that
+  // re-observes an old part of the map is held by it (otherwise nothing fixes its gauge).
+  bool relocAnchors = false;
   double frameT = -1, prevFrameT = -1;  // timestamps of this frame and the previous one
   double refT = -1;                     // and of the bootstrap reference frame
   double coastFrom = -1;                // when the pose being coasted on was last seen
@@ -932,7 +936,7 @@ struct Scanner::Impl {
       const MapPoint& mp = pts[be.ids[j]];
       p.pts.push_back(mp.X);
       for (const Obs& o : mp.obs)
-        if (o.kf >= be.oldest) p.obs.push_back({cam(o.kf), (int)j, cv::Point2d(o.px)});
+        if (o.kf >= be.oldest || relocAnchors) p.obs.push_back({cam(o.kf), (int)j, cv::Point2d(o.px)});  // S2.5
     }
     return true;
   }
@@ -972,7 +976,7 @@ struct Scanner::Impl {
     std::vector<char> seen(n, 0);
     for (int id : ids)
       for (const Obs& o : pts[id].obs)
-        if (o.kf >= oldest) seen[o.kf] = 1;
+        if (o.kf >= oldest || relocAnchors) seen[o.kf] = 1;  // S2.5
 
     ViBAProblem& p = be.vp;
     p = ViBAProblem();
@@ -985,7 +989,7 @@ struct Scanner::Impl {
     std::vector<int>& camOf = be.camOf;
     camOf.assign(n, -1);
     be.kfOf.clear();
-    for (int k = std::max(0, oldest); k < a0; k++) {
+    for (int k = relocAnchors ? 0 : std::max(0, oldest); k < a0; k++) {  // S2.5
       if (!seen[k]) continue;
       ViKeyframe f;
       f.t = V.kf[k].t;
@@ -1026,7 +1030,7 @@ struct Scanner::Impl {
       const MapPoint& mp = pts[ids[j]];
       p.pts.push_back(mp.X);
       for (const Obs& o : mp.obs)
-        if (o.kf >= oldest && camOf[o.kf] >= 0) p.obs.push_back({camOf[o.kf], (int)j, cv::Point2d(o.px)});
+        if ((o.kf >= oldest || relocAnchors) && camOf[o.kf] >= 0) p.obs.push_back({camOf[o.kf], (int)j, cv::Point2d(o.px)});
     }
     return true;
   }
@@ -1484,6 +1488,7 @@ struct Scanner::Impl {
     framesSinceKf = 0;
     vio->dropAnchor();  // stale; re-anchored when probation passes
     setLive();
+    relocAnchors = true;
     greloc->startProbation(frameIdx, frameT, curPose, tracks.size());
   }
 

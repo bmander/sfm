@@ -303,7 +303,7 @@ bool Vio::reanchor(double t0, const Pose& P0, double t1, const Pose& P1) {
   x0.ba = kf.back().ba;
   ImuPreintegration pi;
   const double tb = t1 + td_;
-  if (!pi.integrate(samples(x0.t, tb, 0.02), x0.t, tb, cfg_, x0.bg, x0.ba, 0.005, 0.1)) return false;
+  if (!pi.integrate(samples(x0.t, tb, 0.02), x0.t, tb, cfg_, x0.bg, x0.ba, kPredictHoldS, 0.1)) return false;
   const double T = pi.dt();
   ImuState x1 = x0;
   x1.t = tb;
