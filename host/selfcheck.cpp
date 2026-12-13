@@ -576,6 +576,83 @@ int selfCheck(int argc, char** argv) {
                     1000 * dT2);
       check(haveRelA && haveRelB && dRot2 < 5e-3 && dT2 < 1e-4 * (1 + cv::norm(relA.t)), what);
       plyCheck(*s2, "after the apply");
+
+      // S4a: a pass that ran while the map was transformed (a refinement during the pass) is
+      // moved with the map before it is applied (7552d01). The expected map is computed here from
+      // the map before the job copy: the transforms alone for an identity pass (bitwise), and
+      // the transforms after the pass's similarity for a known one (to 1e-9 of |X| + 1 m).
+      // Dense chunks: one epoch per transform plus one for the apply; no bytes change.
+      auto inFlightCase = [&](const char* name, double sP, const cv::Matx33d& RP, const cv::Vec3d& tP,
+                              const std::vector<std::pair<double, cv::Matx33d>>& T, bool identity) {
+        const auto sa = sc.snapshot();
+        const auto kfA = sc.keyframePoses();
+        const auto ptA = sc.mapObservations();
+        std::vector<std::pair<const void*, uint64_t>> denseA;
+        for (const sfm::DenseChunk& c : sa->dense) denseA.emplace_back(c.v.get(), hash(*c.v));
+        sfm::Sim3 S;
+        S.identity = false;
+        S.s = sP;
+        S.R = RP;
+        S.t = tP;
+        std::vector<sfm::Pose> kfE;
+        std::vector<cv::Vec3d> ptE;
+        for (const auto& k : kfA) {
+          sfm::Pose P = identity ? k.second : S.apply(k.second);
+          for (const auto& t : T) {
+            P.R = P.R * t.second.t();
+            P.t *= t.first;
+          }
+          kfE.push_back(P);
+        }
+        for (const auto& m : ptA) {
+          cv::Vec3d X = identity ? m.X : S.apply(m.X);
+          for (const auto& t : T) X = t.first * (t.second * X);
+          ptE.push_back(X);
+        }
+        const bool applied = sc.testMapperApply(sP, RP, tP, T);
+        const auto sb = sc.snapshot();
+        const auto kfB = sc.keyframePoses();
+        const auto ptB = sc.mapObservations();
+        bool countsOk = applied && kfB.size() == kfA.size() && ptB.size() == ptA.size();
+        size_t kfExact = 0, ptExact = 0;
+        double kfWorst = 0, ptWorst = 0;
+        for (size_t k = 0; countsOk && k < kfB.size(); k++) {
+          const sfm::Pose &b = kfB[k].second, &e = kfE[k];
+          kfExact += b.R == e.R && b.t == e.t;
+          const double dc = cv::norm(b.center() - e.center()) / (cv::norm(e.center()) + 1);
+          kfWorst = std::max({kfWorst, dc, synth::angleDeg(b.R * e.R.t()) * CV_PI / 180});
+        }
+        for (size_t i = 0; countsOk && i < ptB.size(); i++) {
+          ptExact += ptB[i].X == ptE[i];
+          ptWorst = std::max(ptWorst, cv::norm(ptB[i].X - ptE[i]) / (cv::norm(ptE[i]) + 1));
+        }
+        if (identity) {
+          std::snprintf(what, sizeof what, "%s: %zu/%zu keyframe poses and %zu/%zu points bitwise equal to the transform(s) alone",
+                        name, kfExact, kfB.size(), ptExact, ptB.size());
+          check(countsOk && kfExact == kfB.size() && ptExact == ptB.size(), what);
+        } else {
+          std::snprintf(what, sizeof what, "%s: keyframes and points are the transform(s) after the pass's similarity: worst %.2g "
+                        "(keyframes) and %.2g (points) of |X| + 1 m, rad; limit 1e-9", name, kfWorst, ptWorst);
+          check(countsOk && kfWorst <= 1e-9 && ptWorst <= 1e-9, what);
+        }
+        bool dense = sb->dense.size() == sa->dense.size();
+        size_t changed = 0;
+        for (size_t i = 0; dense && i < sb->dense.size(); i++) {
+          const sfm::DenseChunk &a = sa->dense[i], &b = sb->dense[i];
+          if (a.keyframe != b.keyframe || b.v.get() != denseA[i].first || hash(*b.v) != denseA[i].second) dense = false;
+          if (a.version != b.version) changed += b.v->size() * sizeof(sfm::Vertex);
+        }
+        std::snprintf(what, sizeof what, "%s: map epoch %llu -> %llu (%zu transform(s) + the apply); %zu dense chunks keep vectors "
+                      "and bytes, %zu dense bytes to upload", name, (unsigned long long)sa->mapEpoch,
+                      (unsigned long long)sb->mapEpoch, T.size(), sb->dense.size(), changed);
+        check(sb->mapEpoch == sa->mapEpoch + T.size() + 1 && dense && changed == 0 && epochsAgree(*sb), what);
+        plyCheck(*sb, name);
+      };
+      const std::pair<double, cv::Matx33d> T1(sT, RT), T2(0.98, synth::expSO3(cv::Vec3d(-0.03, 0.06, -0.02)));
+      inFlightCase("(a) identity pass, one transform in flight", 1.0, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0), {T1}, true);
+      inFlightCase("(b) known pass, one transform in flight", sM, RM, tM, {T1}, false);
+      inFlightCase("(c) known pass, two transforms in flight", sM, RM, tM, {T1, T2}, false);
+      inFlightCase("(d) identity pass, two transforms in flight", 1.0, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0), {T1, T2}, true);
     };
     scenario::run(spec, o);
   }

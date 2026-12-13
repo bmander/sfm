@@ -392,7 +392,7 @@ struct Scanner::Impl {
     int lastHold = 0;          // unassociated revisit pairs that held the last pass (0: not held)
     int claim = 0;             // Vio's withdrawals when the running pass was posted (its claim)
     std::vector<Vio::Transform> since;  // map transforms (transformMap) while the pass ran
-    int discarded = 0;         // passes that ran across a withdrawal: not judged
+    int discarded = 0;         // passes not judged: ran across a withdrawal, or a gross contradiction open
     std::vector<std::string> reasons;  // of rejected passes
     double maxLiveT = 0, maxLiveR = 0;  // invariant (2): largest live-pose move against the newest keyframe
     // Fuzz (host, SFM_MAPPER_FUZZ=seed; brief s4a3): collection after a random 1-10 keyframe
@@ -1234,9 +1234,7 @@ struct Scanner::Impl {
       if (wasMetric && !V.metric() && mapr.enabled) mapperClaimWithdrawn();
       // A contradiction beyond the mapper's scale bound is one it can never legally correct: a
       // refusal at once (reviewer (d)); Vio withdraws and re-aligns as with the mapper off.
-      if (mapr.enabled && mapr.ownerMapper && V.metric() && V.contradictions() > 0 &&
-          std::abs(V.contradictionLog()) > mapperScaleBound())
-        setOwner(false, "gross contradiction");
+      if (mapr.enabled && mapr.ownerMapper && grossContradiction()) setOwner(false, "gross contradiction");
       if (claimed) {
         transformMap(T);
         if (V.debug())
@@ -1460,6 +1458,12 @@ struct Scanner::Impl {
     return std::max(0.03, 3 * std::sqrt(sm * sm + 0.02 * 0.02));
   }
 
+  // An open contradiction beyond the mapper's scale bound (reviewer (d)): ownership is Vio's, and
+  // a pass that completes meanwhile is discarded.
+  bool grossContradiction() const {
+    return vio->metric() && vio->contradictions() > 0 && std::abs(vio->contradictionLog()) > mapperScaleBound();
+  }
+
   // Vio withdrew its Metric claim (reviewer R8, 5): a pending first-of-pair is discarded and so is
   // a pass running now (collectMapper); passes resume once Vio claims Metric again and are judged
   // against that claim.
@@ -1567,6 +1571,11 @@ struct Scanner::Impl {
     if (vio->status().withdrawals != mapr.claim || !vio->metric()) {
       mapr.discarded++;
       if (say) std::printf(" -> DISCARDED: posted under a Metric claim since withdrawn [%.0f ms]\n", r.ms);
+      return;
+    }
+    if (grossContradiction()) {
+      mapr.discarded++;
+      if (say) std::printf(" -> discarded: gross contradiction open [%.0f ms]\n", r.ms);
       return;
     }
     if (r.refused) {
@@ -2463,7 +2472,7 @@ void Scanner::finish() {
         std::printf("mapper: %d passes, %d applied, %d rejected, %d refused; live pose against the newest keyframe moved "
                     "at most %.2g / %.2g rad by an apply; %d un-merged points; fuzz: %d skipped, %d collected at random frames; "
                     "rolling-shutter readout %.2f ms; scale changes over 3%%: %d held, %d confirmed, %d disagreements; "
-                    "%d owner switches; %d discarded by a withdrawal\n",
+                    "%d owner switches; %d discarded (withdrawal or gross contradiction)\n",
                     d->mapr.passes, d->mapr.applied, d->mapr.rejected, d->mapr.refused, d->mapr.maxLiveT, d->mapr.maxLiveR,
                     d->mapr.unmerged, d->mapr.skipped, d->mapr.fuzzCollects, 1e3 * d->cfg.readoutS,
                     d->mapr.awaiting, d->mapr.confirmations, d->mapr.disagreements, d->mapr.switches, d->mapr.discarded);
@@ -2642,7 +2651,8 @@ void Scanner::testTransform(double s, const cv::Matx33d& R) {
   waitIdle();
 }
 
-bool Scanner::testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t) {
+bool Scanner::testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t,
+                              const std::vector<std::pair<double, cv::Matx33d>>& inFlight) {
   if (!d->vio || d->kfs.size() < 3) return false;
   {
     std::lock_guard<std::mutex> lk(d->trackMu);
@@ -2665,6 +2675,17 @@ bool Scanner::testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t
     }
     for (const cv::Vec3d& X : m.mapr.job.X) r.X.push_back(S.apply(X));
     r.gravity = R * m.vio->gravity();
+    // The pass "runs" while the map is transformed (transformMap records them, as it does for a
+    // pass on the worker).
+    m.mapr.since.clear();
+    m.mapr.running = true;
+    for (const auto& T : inFlight) {
+      Vio::Transform VT;
+      VT.s = T.first;
+      VT.R = T.second;
+      m.transformMap(VT);
+    }
+    m.mapr.running = false;
     m.applyMapper(false);
   }
   waitIdle();

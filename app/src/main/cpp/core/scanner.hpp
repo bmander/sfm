@@ -328,9 +328,12 @@ class Scanner {
   void testTransform(double s, const cv::Matx33d& R);
   // TEST ONLY (host selfcheck): applies a global mapper result that is the map up to the
   // keyframe before the newest moved by X' = s R X + t, through the mapper's own apply (as
-  // applyMapperResult and the scanner do it, without a solve or the result gate). Needs an IMU;
-  // call after finish() and waitIdle().
-  bool testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t);
+  // applyMapperResult and the scanner do it, without a solve or the result gate). `inFlight`:
+  // map transforms X' = s R X (as testTransform) made after the job is copied and before the
+  // apply, as a refinement made while a pass runs. Needs an IMU; call after finish() and
+  // waitIdle().
+  bool testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t,
+                       const std::vector<std::pair<double, cv::Matx33d>>& inFlight = {});
   // One line on what the map snapshots cost a viewer so far (bytes to upload, map lock hold,
   // vertices copied under it); memoryReport() has it too.
   std::string viewerFeedSummary() const;
