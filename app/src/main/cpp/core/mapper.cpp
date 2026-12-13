@@ -88,8 +88,75 @@ double inlierFraction(const std::vector<cv::Vec2d>& r, double huber) {
 
 }  // namespace
 
-MapperResult runMapperPass(const MapperJob& job, const ImuLog& log, const MapperOptions& o) {
+namespace {
+
+// Host-only test hook (reviewer R7 controls): SFM_MAPPER_TEST="focal=1.01,td=0.02,corrupt=N,px=4"
+// gives every pass a wrong model (focal scale, extra time offset, a rolling-shutter readout the
+// frames do not have: readout=S) or corrupts the observations
+// of pass N's ten newest keyframes by +-px pixels (deterministic). Never set in the app.
+struct TestHook {
+  double focal = 1, td = 0, px = 4, readout = -1;
+  int corrupt = 0;
+  bool any = false;
+};
+
+const TestHook& testHook() {
+  static const TestHook h = [] {
+    TestHook t;
+    const char* e = std::getenv("SFM_MAPPER_TEST");
+    if (!e) return t;
+    t.any = true;
+    std::string s(e);
+    size_t i = 0;
+    while (i < s.size()) {
+      const size_t j = std::min(s.find(',', i), s.size());
+      const std::string kv = s.substr(i, j - i);
+      const size_t eq = kv.find('=');
+      if (eq != std::string::npos) {
+        const std::string k = kv.substr(0, eq);
+        const double v = std::atof(kv.c_str() + eq + 1);
+        if (k == "focal") t.focal = v;
+        else if (k == "td") t.td = v;
+        else if (k == "corrupt") t.corrupt = (int)v;
+        else if (k == "px") t.px = v;
+        else if (k == "readout") t.readout = v;
+      }
+      i = j + 1;
+    }
+    return t;
+  }();
+  return h;
+}
+
+}  // namespace
+
+MapperResult runMapperPass(const MapperJob& jobIn, const ImuLog& log, const MapperOptions& oIn) {
   const auto t0 = std::chrono::steady_clock::now();
+  static int passCount = 0;
+  passCount++;
+  const TestHook& th = testHook();
+  MapperJob jobT;
+  if (th.any) {
+    jobT = jobIn;
+    jobT.K.fx *= th.focal;
+    jobT.K.fy *= th.focal;
+    jobT.td += th.td;
+    if (th.corrupt == passCount) {
+      unsigned h = 12345;
+      for (auto& ob : jobT.obs)
+        for (auto& o2 : ob)
+          if (o2.first > jobT.ks - 10) {
+            h = h * 1103515245u + 12345u;
+            o2.second.x += (float)(((h >> 16) & 1) ? th.px : -th.px);
+            h = h * 1103515245u + 12345u;
+            o2.second.y += (float)(((h >> 16) & 1) ? th.px : -th.px);
+          }
+    }
+  }
+  const MapperJob& job = th.any ? jobT : jobIn;
+  MapperOptions oT = oIn;
+  if (th.readout >= 0) oT.readoutS = th.readout;
+  const MapperOptions& o = oT;
   MapperResult out;
   const int nK = (int)job.kfs.size();
   if (nK < 2) return out;
