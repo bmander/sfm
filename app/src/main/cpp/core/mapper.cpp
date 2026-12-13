@@ -222,8 +222,13 @@ MapperResult runMapperPass(const MapperJob& jobIn, const ImuLog& log, const Mapp
   // A state keyframe with no link on either side has nothing to hold its velocity.
   for (int k = 1; k < nK; k++)
     if (p.kfs[k].inertial && !linked[k]) p.kfs[k].speedBiasFixed = true;
-  if (!o.fixFirstState && nK > 0 && job.kfs[0].hasState && o.firstBiasSigmaG > 0 && o.firstBiasSigmaA > 0)
-    p.priors.push_back(ViPrior::biases(0, job.kfs[0].bg, job.kfs[0].ba, o.firstBiasSigmaG, o.firstBiasSigmaA));
+  // The first state keyframe's biases: the window's prior (MapperOptions::fixFirstState off).
+  if (!o.fixFirstState && o.firstBiasSigmaG > 0 && o.firstBiasSigmaA > 0)
+    for (int k = 0; k < nK; k++)
+      if (p.kfs[k].inertial && !p.kfs[k].speedBiasFixed) {
+        p.priors.push_back(ViPrior::biases(k, job.kfs[k].bg, job.kfs[k].ba, o.firstBiasSigmaG, o.firstBiasSigmaA));
+        break;
+      }
   p.pts = job.X;
   // Cross-visit flags: observations after the point's first visit.
   std::vector<char> flag;
@@ -373,9 +378,15 @@ Pose Sim3::apply(const Pose& P) const {
   return Q;
 }
 
-MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wide, double scaleBound) {
+MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wide, double scaleBound,
+                            const MapperGatePrev* prev) {
   MapperGate g;
   g.wide = wide;
+  for (const auto& o : job.obs) g.obs += o.size();
+  if (prev)
+    g.outlierLimit = prev->valid ? (double)prev->outliers + (double)(g.obs > prev->obs ? g.obs - prev->obs : 0) *
+                                                               (1 - prev->inlierAfter)
+                                 : (double)g.obs * (1 - r.inlierBefore);
   g.costBefore = r.initialCost;
   g.costAfter = r.finalCost;
   g.inlierBefore = r.inlierBefore;
@@ -429,6 +440,9 @@ MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wi
     g.reason = "cost did not fall";
   } else if (r.inlierAfter < r.inlierBefore - 0.02) {
     std::snprintf(buf, sizeof buf, "inliers fell %.2f -> %.2f%%", 100 * r.inlierBefore, 100 * r.inlierAfter);
+    g.reason = buf;
+  } else if (g.outlierLimit >= 0 && (double)r.outliers.size() > g.outlierLimit) {
+    std::snprintf(buf, sizeof buf, "%zu outlier observations to remove (limit %.0f)", r.outliers.size(), g.outlierLimit);
     g.reason = buf;
   } else if (std::abs(s - 1) > maxScale) {
     std::snprintf(buf, sizeof buf, "scale changed %+.2f%% (limit %.1f%%)", 100 * (s - 1), 100 * maxScale);

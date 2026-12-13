@@ -393,6 +393,7 @@ struct Scanner::Impl {
     int claim = 0;             // Vio's withdrawals when the running pass was posted (its claim)
     std::vector<Vio::Transform> since;  // map transforms (transformMap) while the pass ran
     int discarded = 0;         // passes not judged: ran across a withdrawal, or a gross contradiction open
+    MapperGatePrev lastApplied;  // the outlier guard's reference (gate condition 5)
     std::vector<std::string> reasons;  // of rejected passes
     double maxLiveT = 0, maxLiveR = 0;  // invariant (2): largest live-pose move against the newest keyframe
     // Fuzz (host, SFM_MAPPER_FUZZ=seed; brief s4a3): collection after a random 1-10 keyframe
@@ -1482,6 +1483,9 @@ struct Scanner::Impl {
     mapr.opt.huberPx = cfg.baHuberPx;
     mapr.opt.pixelSigma = kViPixelSigma;
     mapr.opt.readoutS = cfg.readoutS;
+    mapr.opt.firstBiasSigmaG = kGyroBiasPrior;
+    mapr.opt.firstBiasSigmaA = kAccelBiasPrior;
+    mapr.opt.fixFirstState = std::getenv("SFM_MAPPER_GAUGE_A") != nullptr;  // the pre-ruling gauge, for comparison
     mapr.claim = vio->status().withdrawals;
     mapr.since.clear();
     mapr.lastKs = ks;
@@ -1589,7 +1593,7 @@ struct Scanner::Impl {
     mapr.lastHold = 0;
     // Under an open contradiction the bound is the ordinary one (reviewer (d)): a gross change
     // is rejected, which returns ownership to Vio.
-    MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply, mapperScaleBound());
+    MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply, mapperScaleBound(), &mapr.lastApplied);
     // A change over 3% needs the next pass (more keyframes, same map) to agree within 1%.
     std::string confirm;
     bool disagree = false;
@@ -1619,10 +1623,10 @@ struct Scanner::Impl {
                   g.tiltAxis[1] * 180 / CV_PI);
     if (say)
       std::printf("; links %d (%d dropped); cost %.1f -> %.1f in %d it; inliers %.2f%% -> %.2f%%; centres: scale %+.3f%%, "
-                  "tilt %.3f deg, worst neighbour move %.1f mm (limit %.1f) / %.3f deg; %zu outlier obs [%.0f ms] -> %s%s\n",
+                  "tilt %.3f deg, worst neighbour move %.1f mm (limit %.1f) / %.3f deg; %zu outlier obs (limit %.0f) [%.0f ms] -> %s%s\n",
                   r.links, r.linksDropped, r.initialCost, r.finalCost, r.iterations, 100 * r.inlierBefore,
                   100 * r.inlierAfter, 100 * (g.scale - 1), g.tiltDeg, 1e3 * g.worstMoveM, 1e3 * g.worstMoveLimitM,
-                  g.worstTurnDeg, r.outliers.size(), r.ms, g.pass ? "applied" : mapr.pending && g.needsConfirm ? "PENDING: " : "REJECTED: ",
+                  g.worstTurnDeg, r.outliers.size(), g.outlierLimit, r.ms, g.pass ? "applied" : mapr.pending && g.needsConfirm ? "PENDING: " : "REJECTED: ",
                   g.pass ? confirm.c_str() : g.reason.c_str());
     if (!g.pass) {
       if (!(g.needsConfirm && mapr.pending)) {
@@ -1636,6 +1640,10 @@ struct Scanner::Impl {
       return;
     }
     applyMapper(say);
+    mapr.lastApplied.valid = true;
+    mapr.lastApplied.outliers = r.outliers.size();
+    mapr.lastApplied.obs = g.obs;
+    mapr.lastApplied.inlierAfter = r.inlierAfter;
     setOwner(true, "pass applied");
   }
 

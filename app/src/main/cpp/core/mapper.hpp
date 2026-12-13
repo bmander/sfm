@@ -34,12 +34,14 @@
 namespace sfm {
 
 struct MapperOptions {
-  // Keyframe 0's velocity and biases held with its pose (the gauge needs only the pose: gravity
-  // is fixed, scale is left to the IMU). Held, its velocity anchors the map's scale at the start's.
-  bool fixFirstState = true;
-  // With fixFirstState off: a prior on keyframe 0's biases at the start's values, these sigmas
-  // (rad/s, m/s^2; 0: none).
-  double firstBiasSigmaG = 0, firstBiasSigmaA = 0;
+  // The gauge is keyframe 0's pose (with refined gravity, the 4-DoF VI gauge). The first state
+  // keyframe's velocity is estimated and its biases carry a prior at the job's values with these
+  // sigmas (rad/s, m/s^2; the window bundle adjustment's; 0: no prior), as in the window. The
+  // lead's ruling after the S4a gauge study: holding keyframe 0's velocity and biases as well
+  // (fixFirstState, "A", kept for comparison: SFM_MAPPER_GAUGE_A) anchors the map's scale at the
+  // start's (gentle, true projections: +1.6% against truth, -0.04% under the default).
+  bool fixFirstState = false;
+  double firstBiasSigmaG = 1e-3, firstBiasSigmaA = 0.02;
   int maxIterations = 8;
   double maxLinkS = 2.5;      // until amendment 2's measured L replaces it
   double maxImuGapS = 0.05;   // a link over a raw-IMU gap longer than this is dropped
@@ -126,7 +128,19 @@ RevisitInput revisitInput(const MapperJob& job);
 //     monitor does not widen it, reviewer (d)). A change over 3% passes only as `needsConfirm`: the caller applies it
 //     only when the next pass, from the same map, agrees on scale within 1%;
 //  4. with that similarity removed, no keyframe moves relative to its temporal neighbour by more
-//     than 2 cm + 2% of their baseline or 0.5 deg.
+//     than 2 cm + 2% of their baseline or 0.5 deg;
+//  5. (with `prev`; the lead's outlier guard) the observations the pass would remove as outliers
+//     number at most the previous applied pass's removals plus the observations added since, at
+//     the rate the previous applied pass left outside the Huber width:
+//       outliers <= prev.outliers + max(0, obs - prev.obs) * (1 - prev.inlierAfter);
+//     before any applied pass, outliers <= obs * (1 - inlierBefore) (the job's own rate).
+//     Removals come from the 3-px rule, a stricter test than the Huber width, so a sound pass stays
+//     well inside; a pass that would delete the map's observations wholesale is refused.
+struct MapperGatePrev {
+  bool valid = false;  // an applied pass exists
+  size_t outliers = 0, obs = 0;
+  double inlierAfter = 1;
+};
 struct MapperGate {
   bool pass = false;
   std::string reason;  // the first failed condition
@@ -138,8 +152,11 @@ struct MapperGate {
   int worstKf = -1;
   bool wide = false;
   bool needsConfirm = false;  // passed, but its scale change is over 3%
+  size_t obs = 0;             // the job's observations
+  double outlierLimit = -1;   // condition 5's bound (-1: not checked)
 };
-MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wide, double scaleBound = 0.03);
+MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wide, double scaleBound = 0.03,
+                            const MapperGatePrev* prev = nullptr);
 
 // ---- applying a pass (S4a step 5; the reviewer's delta form) ----
 // A similarity of world coordinates, X' = s R X + t.
