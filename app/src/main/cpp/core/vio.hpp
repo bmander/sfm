@@ -128,9 +128,15 @@ class Vio {
   // S4a's ImuLog against the links here: every valid link integrated again from `log` over its
   // own span at its own linearisation biases. `identical`: bitwise equal in every delta,
   // Jacobian and covariance entry; the max* are the largest absolute differences otherwise.
+  // Each valid link integrated again from the log over its own interval at its own
+  // linearisation biases. A link Vio completed before the samples after its end had arrived
+  // holds the newest sample at its end (kLinkHoldS) where the log interpolates: those differ in
+  // the samples within kLinkHoldS + one sample of the end only (`newestEnd`); `interior`:
+  // a sample further from the end differs (a fault). `endSpan`: the largest distance from the
+  // end of a first differing sample.
   struct LinkCheck {
-    int links = 0, identical = 0, failed = 0;
-    double maxRotRad = 0, maxVel = 0, maxPos = 0, maxJac = 0, maxCov = 0;
+    int links = 0, identical = 0, failed = 0, newestEnd = 0, interior = 0;
+    double maxRotRad = 0, maxVel = 0, maxPos = 0, maxJac = 0, maxCov = 0, endSpan = 0;
   };
   LinkCheck checkLinks(const ImuLog& log) const;
   // A new keyframe (id == kf.size()) at camera time t; links it to the previous one.

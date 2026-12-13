@@ -1925,11 +1925,12 @@ void Scanner::finish() {
     d->collectDense(true);
     if (d->imuLog && d->vio && std::getenv("SFM_IMULOG_CHECK")) {
       const Vio::LinkCheck c = d->vio->checkLinks(*d->imuLog);
-      std::printf("imulog check: %d valid links, %d bitwise identical, %d failed to integrate from the log; largest "
-                  "differences: rotation %.3g rad, dv %.3g m/s, dp %.3g m, Jacobian %.3g, covariance %.3g; log %zu samples, "
-                  "%.1f MB\n",
-                  c.links, c.identical, c.failed, c.maxRotRad, c.maxVel, c.maxPos, c.maxJac, c.maxCov,
-                  d->imuLog->sampleCount(), d->imuLog->memoryBytes() / 1e6);
+      std::printf("imulog check: %d valid links, %d bitwise identical, %d differing at the newest end only, %d in the "
+                  "interior, %d failed to integrate from the log; first difference at most %.1f ms before a link's end; "
+                  "largest differences: rotation %.3g rad, dv %.3g m/s, dp %.3g m, Jacobian %.3g, covariance %.3g; log %zu "
+                  "samples, %.1f MB\n",
+                  c.links, c.identical, c.newestEnd, c.interior, c.failed, 1e3 * c.endSpan, c.maxRotRad, c.maxVel,
+                  c.maxPos, c.maxJac, c.maxCov, d->imuLog->sampleCount(), d->imuLog->memoryBytes() / 1e6);
     }
   }
   d->aState = (int)State::Finished;

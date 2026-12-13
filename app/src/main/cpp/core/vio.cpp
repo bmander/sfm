@@ -347,7 +347,22 @@ Vio::LinkCheck Vio::checkLinks(const ImuLog& log) const {
                                  maxAbs(a.JPg(), b.JPg()), maxAbs(a.JPa(), b.JPa())});
     const double cov = maxAbs(a.cov(), b.cov());
     const bool same = a.dR() == b.dR() && a.dV() == b.dV() && a.dP() == b.dP() && jac == 0 && cov == 0;
-    if (same) c.identical++;
+    if (same) {
+      c.identical++;
+    } else {
+      // Where the samples first differ (both carry ends interpolated at t0 and t1).
+      const std::vector<ImuSample>&S = a.storedSamples(), &F = b.storedSamples();
+      size_t i = 0;
+      while (i < S.size() && i < F.size() && S[i].t == F[i].t && S[i].gyro == F[i].gyro && S[i].accel == F[i].accel) i++;
+      const double tDiff = i < S.size() ? S[i].t : (i < F.size() ? F[i].t : a.t1());
+      const double span = a.t1() - tDiff;
+      c.endSpan = std::max(c.endSpan, span);
+      if (span <= kLinkHoldS + 0.011) c.newestEnd++;
+      else c.interior++;
+      if (std::getenv("SFM_IMULOG_CHECK")[0] == '2')
+        std::printf("imulog link %d: [%.4f, %.4f] %zu/%zu samples, first difference at %.4f (%.1f ms before the end)\n",
+                    (int)(&k - kf.data()), a.t0(), a.t1(), S.size(), F.size(), tDiff, 1e3 * span);
+    }
     c.maxRotRad = std::max(c.maxRotRad, rot);
     c.maxVel = std::max(c.maxVel, vel);
     c.maxPos = std::max(c.maxPos, pos);
