@@ -106,9 +106,14 @@ bool imageUp(const cv::Vec3d& u, cv::Point2d* d) {
 // Thumbnail turned upright (the image's up direction to -y), blurred, at kNccW x kNccH, zero mean
 // and unit norm inside a centred disc.
 std::vector<float> nccVector(const cv::Mat& thumb, const cv::Vec3d& upCam) {
-  cv::Mat t = thumb;
+  // The rotated copy must not share the thumbnail's buffer: warpAffine into a header of the same
+  // size and type writes in place, which turned the database's thumbnails a little further at
+  // every query (S2.5 review M3: shadow queries then changed later Lost-mode results).
+  cv::Mat t;
   cv::Point2d d;
-  if (imageUp(upCam, &d)) {
+  if (!imageUp(upCam, &d)) {
+    t = thumb;
+  } else {
     const double ang = std::atan2(-d.x, -d.y);  // rotation taking d to (0, -1)
     const double c = std::cos(ang), s = std::sin(ang);
     const double cx = 0.5 * (thumb.cols - 1), cy = 0.5 * (thumb.rows - 1);
@@ -616,7 +621,8 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     addCand(byVote[k].second);
   }
   for (int k = 0; k < (int)score.size() && k < kTopThumbKfs; k++) addCand(score[k].second);
-  {
+  static const bool dbgSums = std::getenv("SFM_RELOC_DEBUG") != nullptr;
+  if (dbgSums) {
     char tb[320];
     double hk = 0, hx = 0, ht = 0;  // diagnosis: checksums of the map's keyframe poses and points, the thumbnails
     for (const Pose& P : map.kfPose) hk += P.t[0] + 2 * P.t[1] + 3 * P.t[2] + P.R(0, 1) + P.R(1, 2);
