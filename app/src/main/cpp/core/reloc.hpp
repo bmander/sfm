@@ -65,10 +65,13 @@ struct RelocQuery {
   double excludeAfter = 1e300;   // ignore keyframes newer than this (shadow mode)
 };
 
-// SFM_RELOC_NO_NEG (diagnosis): the negative-evidence check is skipped on both paths.
+// SFM_RELOC_NO_NEG (diagnosis): the negative-evidence check (global) and the inlier-coverage check
+// (local) are skipped.
 bool noNegativeEvidence();
 
-// Negative evidence (S2.5 review M1a), shared by both relocalisations. Per image quadrant, n points
+// Negative evidence (S2.5 review M1a). The whole-map relocalisation judges its guided search with
+// it; the scanner's own re-acquisition judges its inliers' coverage of the recent targets with it
+// (Scanner::localInlierCoverage, which finds almost nothing beyond the inliers). Per image quadrant, n points
 // the map predicts in view at the candidate pose and f of them found. A twin repeats only part of
 // the view: where it differs, far fewer are found than elsewhere. Each quadrant with at least
 // kNegMinPredicted predicted points is tested against the found rate of the other such quadrants

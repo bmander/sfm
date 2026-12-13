@@ -1027,6 +1027,34 @@ void LossGuard::beginLoss(double t) {
                "(%s %.1f s); rotation check horizon A %.0f s, B %.0f s, using %s\n",
                t0_, t, sbgA_, spanA > 0 ? "over" : "default, span", spanA, sbgB_, spanB > 0 ? "over" : "default, span", spanB,
                horizon(sbgA_), horizon(sbgB_), useB_ ? "B" : "A");
+  static const bool dbg = std::getenv("SFM_RELOC_DEBUG") != nullptr;
+  if (dbg) {
+    // Where the disagreement sits: tracked vs gyro rotation over 1 s windows back from the loss.
+    const cv::Vec3d bg = vio_->gyroBias();
+    std::string w;
+    for (int k = 0; k < 12; k++) {
+      const std::pair<double, cv::Matx33d>* a = nullptr;
+      const std::pair<double, cv::Matx33d>* b = nullptr;
+      for (const auto& h : hist_) {
+        if (!a && h.first >= t0_ - k - 1 - 1e-6) a = &h;
+        if (h.first <= t0_ - k + 1e-6) b = &h;
+      }
+      cv::Matx33d Rg;
+      char c[64];
+      if (!a || !b || b->first - a->first < 0.5 || !vio_->cameraRotation(a->first, b->first, &Rg)) {
+        std::snprintf(c, sizeof c, " -");
+      } else {
+        std::snprintf(c, sizeof c, " %.2f/%.2f/%.2f", rotAngleDeg(b->second * a->second.t()), rotAngleDeg(Rg),
+                      rotAngleDeg((b->second * a->second.t()) * Rg.t()));
+      }
+      w += c;
+    }
+    std::fprintf(stderr,
+                 "loss guard detail: vio %s, gyro bias (%.4f %.4f %.4f) rad/s, tracked history from t %.3f; per 1 s back "
+                 "from the loss, visual/gyro/residual deg:%s\n",
+                 vio_->metric() ? "Metric" : "Aligning", bg[0], bg[1], bg[2], hist_.empty() ? -1.0 : hist_.front().first,
+                 w.c_str());
+  }
 }
 
 bool LossGuard::attitudeAt(double t, Carried* c, const char** why) {

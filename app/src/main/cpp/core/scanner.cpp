@@ -1499,7 +1499,7 @@ struct Scanner::Impl {
     static const bool unchecked = std::getenv("SFM_LOCAL_RELOC_UNCHECKED") != nullptr;
     std::string why;
     const auto c0 = std::chrono::steady_clock::now();
-    const std::string neg = localNegativeEvidence(pyr, &why);
+    const std::string neg = localInlierCoverage(pyr, &T, &why);
     const double negMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
     std::string dr;
     if (why.empty() && guard) {
@@ -1520,18 +1520,28 @@ struct Scanner::Impl {
     return true;
   }
 
-  // S2.5 review M1a for the local path: the points of every recent target keyframe (RelocTarget,
-  // each point once, newest target first) that should be in view at the solved pose (in front,
-  // inside the searched part of the image, depth within that target's own range) are searched for
-  // by KLT from that target, started at their projections; one is found when it converges within
-  // 4 s px of that, both ways. The pose's own inliers count as found. Per image quadrant,
-  // negativeEvidence judges the counts. Sets *why to "negative evidence" when it refuses; returns
-  // the counts and verdicts, with and without the pose's inliers.
-  std::string localNegativeEvidence(const std::vector<cv::Mat>& pyr, std::string* why) {
+  // S2.5 review M1a for the local path: an inlier-coverage test, not independent negative
+  // evidence. The points of every recent target keyframe (RelocTarget, each point once, newest
+  // target first) that should be in view at the solved pose (in front, inside the searched part of
+  // the image, depth within that target's own range) are predicted; the pose's inliers count as
+  // found, and the rest are searched for by KLT from their target, started at their projections
+  // (found when it converges within 4 s px of that, both ways). That search finds almost none of
+  // them, on twins and on genuine re-acquisitions alike, so the counts are in effect the inliers'
+  // coverage of what the recent targets saw; a quadrant the inliers leave empty while the others
+  // are full is refused by negativeEvidence's test. The independent defences on this path are the
+  // LossGuard's rotation and position gates. Sets *why to "inlier coverage" when it refuses;
+  // returns the counts and verdicts, with and without the inliers. With SFM_RELOC_DEBUG it also
+  // searches the inliers themselves from the targets that hold them (a control for the search)
+  // and logs why the others were not found.
+  std::string localInlierCoverage(const std::vector<cv::Mat>& pyr, const RelocTarget* solvedFrom, std::string* why) {
+    static const bool dbg = std::getenv("SFM_RELOC_DEBUG") != nullptr;
     std::vector<char> inl(pts.size(), 0), seen(pts.size(), 0);
     for (const Track& t : tracks)
       if (t.mp >= 0) inl[t.mp] = 1;
     int nq[4] = {0, 0, 0, 0}, fq[4] = {0, 0, 0, 0}, nx[4] = {0, 0, 0, 0}, fx[4] = {0, 0, 0, 0};
+    // Diagnosis: [0] inliers (control), [1] others from the solved target, [2] others from other targets.
+    int dN[3] = {0, 0, 0}, dF[3] = {0, 0, 0}, dSt[3] = {0, 0, 0}, dFb[3] = {0, 0, 0}, dFar[3] = {0, 0, 0};
+    std::vector<double> farPx;
     const double bd = 12 * s, fb = cfg.fbThreshold * s;
     const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
     int searched = 0;
@@ -1547,7 +1557,7 @@ struct Scanner::Impl {
       std::sort(z.begin(), z.end());
       const double zlo = 0.8 * z[z.size() / 20], zhi = 1.25 * z[z.size() - 1 - z.size() / 20];
       std::vector<cv::Point2f> from, to;
-      std::vector<int> qd, mpOf;
+      std::vector<int> qd, kind;
       for (size_t i = 0; i < T.mps.size(); i++) {
         const int mp = T.mps[i];
         if (pts[mp].bad || seen[mp]) continue;
@@ -1563,31 +1573,52 @@ struct Scanner::Impl {
         nq[q]++;
         if (inl[mp]) {
           fq[q]++;
-          continue;
+          if (!dbg) continue;
         }
         from.push_back(T.pts[i]);
         to.push_back(cv::Point2f((float)uv.x, (float)uv.y));
         qd.push_back(q);
-        mpOf.push_back(mp);
+        kind.push_back(inl[mp] ? 0 : &T == solvedFrom ? 1 : 2);
       }
       if (from.empty()) continue;
-      searched += (int)from.size();
       std::vector<cv::Point2f> cur(to), back(from);
       std::vector<uchar> st, st2;
       std::vector<float> err;
       cv::calcOpticalFlowPyrLK(T.pyr, pyr, from, cur, st, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
       cv::calcOpticalFlowPyrLK(pyr, T.pyr, cur, back, st2, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
       for (size_t i = 0; i < from.size(); i++) {
-        const bool f = st[i] && st2[i] && cv::norm(back[i] - from[i]) <= fb && cv::norm(cur[i] - to[i]) <= 4 * s;
+        const bool ok = st[i] && st2[i], fbOk = ok && cv::norm(back[i] - from[i]) <= fb;
+        const double d = cv::norm(cur[i] - to[i]);
+        const bool f = fbOk && d <= 4 * s;
+        const int k = kind[i];
+        dN[k]++;
+        dF[k] += f;
+        dSt[k] += !ok;
+        dFb[k] += ok && !fbOk;
+        dFar[k] += fbOk && !f;
+        if (k == 2 && fbOk && !f) farPx.push_back(d);
+        if (k == 0) continue;
+        searched++;
         fq[qd[i]] += f;
         nx[qd[i]]++;
         fx[qd[i]] += f;
       }
     }
     const NegVerdict v = negativeEvidence(nq, fq), vx = negativeEvidence(nx, fx);
-    if (v.available && v.log10P < kNegMaxLog10P && !noNegativeEvidence()) *why = "negative evidence";
-    char b[320];
-    std::snprintf(b, sizeof b, "%zu targets, %d searched; found %d/%d %d/%d %d/%d %d/%d (%s), without inliers %d/%d %d/%d %d/%d %d/%d (%s)",
+    if (v.available && v.log10P < kNegMaxLog10P && !noNegativeEvidence()) *why = "inlier coverage";
+    if (dbg) {
+      std::sort(farPx.begin(), farPx.end());
+      std::fprintf(stderr,
+                   "local coverage detail frame %d: searched/found (KLT failed, fb failed, converged > 4 s px) for inliers "
+                   "%d/%d (%d %d %d), solved target's others %d/%d (%d %d %d), other targets' others %d/%d (%d %d %d, "
+                   "median miss %.1f px)\n",
+                   frameIdx, dN[0], dF[0], dSt[0], dFb[0], dFar[0], dN[1], dF[1], dSt[1], dFb[1], dFar[1], dN[2], dF[2],
+                   dSt[2], dFb[2], dFar[2], farPx.empty() ? -1.0 : farPx[farPx.size() / 2]);
+    }
+    char b[360];
+    std::snprintf(b, sizeof b,
+                  "inlier coverage over %zu targets, %d searched; found %d/%d %d/%d %d/%d %d/%d (%s), without inliers %d/%d "
+                  "%d/%d %d/%d %d/%d (%s)",
                   reloc.size(), searched, fq[0], nq[0], fq[1], nq[1], fq[2], nq[2], fq[3], nq[3], describe(v).c_str(), fx[0],
                   nx[0], fx[1], nx[1], fx[2], nx[2], fx[3], nx[3], describe(vx).c_str());
     return b;
