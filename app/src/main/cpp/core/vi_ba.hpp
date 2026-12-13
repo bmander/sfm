@@ -89,6 +89,12 @@ struct ViBAResult {
   double reprojCost = 0, imuCost = 0, biasCost = 0, priorCost = 0;  // final, by factor type
   int iterations = 0;
   int repropagated = 0;  // preintegrations re-integrated because the bias moved
+  // Convergence state (sparse solver; diagnostics): why it stopped (1: relative decrease under
+  // the stop gain, 2: no attempt decreased the cost, 3: the iteration cap), the last relative
+  // decrease, and at the last linearisation the largest gradient entry (states and points) and the
+  // largest entry of the last accepted step.
+  int stopReason = 0;
+  double lastGain = 0, gradInf = 0, stepInf = 0;
 };
 
 // Optimises p.kfs (where not fixed), p.pts and, with refineGravity, p.gravity in place.

@@ -4,7 +4,7 @@
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //                            [--drift RATE SEED] [--split-points FILE K]
-//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR] [--drift-calib FILE] [--drift-cap CAP] [--drift-along SIGN] [--drift-model] [--drift-profile P0,..,P4] [--drift-profile-edge P0,..,P4 --profile-edge-labels FILE] [--no-remainder]
+//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR] [--drift-calib FILE] [--drift-cap CAP] [--drift-along SIGN] [--drift-model] [--drift-profile P0,..,P4] [--drift-profile-edge P0,..,P4 --profile-edge-labels FILE] [--no-remainder] [--truth-tracks F SEED] [--perturb SEED]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -32,6 +32,8 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+
+#include <opencv2/calib3d.hpp>
 
 #include "imu_log.hpp"
 #include "eval.hpp"
@@ -111,7 +113,15 @@ int runMapperPassTool(int argc, char** argv) {
   // --no-remainder: the profile alone (no random part).
   std::vector<double> profOne, profEdge;
   std::string profEdgePath;
-  bool noRemainder = false;  // --drift-cap CAP: the drift stops growing at CAP px per axis RMS
+  bool noRemainder = false;
+  // --perturb SEED: the start perturbed inside the basin (repeatability control): keyframes 1+
+  // positions +-1 mm per axis, rotations by up to 0.05 deg about a random axis, velocities
+  // +-1 cm/s per axis; points' depths from their first observing keyframe +-0.5%; uniform.
+  unsigned perturbSeed = 0;
+  // --truth-tracks F SEED (with --truth-obs): only a random fraction F of the tracks (chosen per
+  // dump point with SEED) get true projections; the others keep their real observations.
+  double truthFrac = 1;
+  unsigned truthFracSeed = 1;  // --drift-cap CAP: the drift stops growing at CAP px per axis RMS
   int labelCol = 0;  // --label-col N: which label column of a label file (0: the last)
   // --gauge A|B|C|D: keyframe 0's velocity and biases. C (the default, MapperOptions'): velocity
   // free, biases under the window's prior; A: both held (the pre-ruling gauge); B: velocity free,
@@ -153,6 +163,11 @@ int runMapperPassTool(int argc, char** argv) {
       }
     } else if (a == "--profile-edge-labels" && i + 1 < argc) profEdgePath = argv[++i];
     else if (a == "--no-remainder") noRemainder = true;
+    else if (a == "--perturb" && i + 1 < argc) perturbSeed = (unsigned)std::atoi(argv[++i]);
+    else if (a == "--truth-tracks" && i + 2 < argc) {
+      truthFrac = std::atof(argv[++i]);
+      truthFracSeed = (unsigned)std::atoi(argv[++i]);
+    }
     else if (a == "--gauge" && i + 1 < argc) {
       gauge = argv[++i][0];
       if (gauge < 'A' || gauge > 'D') {
@@ -395,6 +410,29 @@ int runMapperPassTool(int argc, char** argv) {
               gauge == 'A' ? "velocity and biases held" : gauge == 'B' ? "velocity free, biases held"
               : gauge == 'C' ? "velocity free, biases under the window's prior" : "velocity and biases free");
   o.readoutS = readout;
+  if (perturbSeed) {
+    cv::RNG pr(perturbSeed * 104729u + 17u);
+    for (size_t k = 1; k < job0.kfs.size(); k++) {
+      auto& K = job0.kfs[k];
+      cv::Vec3d ax(pr.gaussian(1), pr.gaussian(1), pr.gaussian(1));
+      ax *= (pr.uniform(0.0, 0.05) * CV_PI / 180) / std::max(1e-12, cv::norm(ax));
+      cv::Matx33d dR;
+      cv::Rodrigues(ax, dR);
+      const cv::Vec3d c = K.pose.center() + cv::Vec3d(pr.uniform(-1e-3, 1e-3), pr.uniform(-1e-3, 1e-3), pr.uniform(-1e-3, 1e-3));
+      K.pose.R = dR * K.pose.R;
+      K.pose.t = -(K.pose.R * c);
+      K.v += cv::Vec3d(pr.uniform(-0.01, 0.01), pr.uniform(-0.01, 0.01), pr.uniform(-0.01, 0.01));
+    }
+    for (size_t j = 0; j < job0.X.size(); j++) {
+      int k0 = 1 << 30;
+      for (const auto& o : job0.obs[j]) k0 = std::min(k0, o.first);
+      if (k0 >= (int)job0.kfs.size()) continue;
+      const cv::Vec3d c = job0.kfs[k0].pose.center();
+      job0.X[j] = c + (job0.X[j] - c) * (1 + pr.uniform(-0.005, 0.005));
+    }
+    std::printf("start perturbed (seed %u): keyframes 1+ by +-1 mm, <= 0.05 deg, +-1 cm/s; point depths +-0.5%%\n",
+                perturbSeed);
+  }
   if (haveStartScale) {
     std::vector<cv::Vec3d> e, t;
     for (const auto& k : d.kfs) {
@@ -618,7 +656,15 @@ int runMapperPassTool(int argc, char** argv) {
         size_t replaced = 0, dropped = 0;
         double frames = 0;
         size_t tracks = 0;
+        size_t keptReal = 0;
         for (size_t j = 0; j < job0.X.size(); j++) {
+          if (truthFrac < 1) {
+            cv::RNG sel(truthFracSeed * 7919u + (unsigned)job0.pointId[j] * 2654435761u);
+            if (sel.uniform(0.0, 1.0) >= truthFrac) {
+              keptReal++;
+              continue;
+            }
+          }
           int f0 = 1 << 30, f1 = -1;
           for (const auto& o : job0.obs[j]) f0 = std::min(f0, d.kfs[o.first].frame), f1 = std::max(f1, d.kfs[o.first].frame);
           frames += f1 - f0 + 1;
@@ -692,6 +738,9 @@ int runMapperPassTool(int argc, char** argv) {
             replaced++;
           }
         }
+        if (truthFrac < 1)
+          std::printf("truth tracks: fraction %.2f (seed %u); %zu tracks keep their real observations\n", truthFrac,
+                      truthFracSeed, keptReal);
         std::printf("truth observations: %zu replaced by true projections + %.2f px noise + drift %.4f px/frame per axis "
                     "(seed %u) (%zu left as they were); mean frames per track %.1f\n",
                     replaced, truthObs, driftRate, driftSeed, dropped, tracks ? frames / tracks : 0.0);
@@ -781,6 +830,12 @@ int runMapperPassTool(int argc, char** argv) {
                 what, r.links, r.linksDropped, r.initialCost, r.finalCost, r.iterations,
                 r.iterations > 0 ? r.ms / r.iterations : 0.0, r.ms, 100 * r.inlierBefore, 100 * r.inlierAfter,
                 100 * (f.scale - 1), f.tiltDeg, tilt, g.pass ? "pass" : "REJECT: ", g.reason.c_str());
+    {
+      const char* why[] = {"-", "cost tolerance", "stalled (no attempt decreased the cost)", "iteration cap"};
+      std::printf("  convergence: stop %s; last relative decrease %.2e; at the last linearisation |gradient|max %.3e, "
+                  "last step |dx|max %.3e\n",
+                  why[std::max(0, std::min(3, r.solve.stopReason))], r.solve.lastGain, r.solve.gradInf, r.solve.stepInf);
+    }
     // Against the dump's truth poses, when every keyframe has one: the camera centres' median
     // error after a similarity alignment (the suite's "cam" column), for the dump and the pass.
     // (Keyframes without a truth pose are left out.)

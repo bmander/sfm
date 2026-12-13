@@ -543,6 +543,11 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
 
     bool accepted = false;
     double gain = 0;
+    {
+      double gi = b.size() ? b.cwiseAbs().maxCoeff() : 0.0;
+      for (const Vec3& v : bp) gi = std::max(gi, v.cwiseAbs().maxCoeff());
+      res.gradInf = gi;
+    }
     for (int attempt = 0; attempt < 8 && !accepted; attempt++) {
       VIBA_CLOCK(tA0);
       for (auto& B : slot) B.setZero();
@@ -721,6 +726,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
         if (calFree) f = fc;
         lambda = std::max(lambda / 5.0, 1e-9);
         accepted = true;
+        res.stepInf = dx.size() ? dx.cwiseAbs().maxCoeff() : 0.0;
       } else {
         lambda *= 5.0;
       }
@@ -735,6 +741,8 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
     // Stricter than ba.cpp's 1e-4: the inertial cost is orders of magnitude smaller than the
     // reprojection cost, so a relative test that loose can stop before the IMU terms settle.
     const bool stop = !accepted || gain < viBASparseStopGain() || it + 1 >= maxIterations;
+    res.lastGain = gain;
+    res.stopReason = !accepted ? 2 : gain < viBASparseStopGain() ? 1 : it + 1 >= maxIterations ? 3 : 0;
     if (stop && calFree && n > 0) {
       covPass = true;
       continue;
