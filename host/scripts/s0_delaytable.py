@@ -7,7 +7,7 @@ to the map's scale and level, from their SFM_VIO_DEBUG=1 logs.
 Per run: the alignment that made the Metric claim, every map transform (time, reason, its scale
 and rotation, the cumulative scaleTotal), and every refinement with its verdict, all timed from
 the Metric claim (times are those of the replay's once-a-second status line before each event,
-so good to about a second). Then a side-by-side summary: the scale at the claim, the product of
+so good to about a second; a map transform is placed by its frame). Then a side-by-side summary: the scale at the claim, the product of
 the accepted refinements, and the final scaleTotal, which separates "the runs differ already at
 alignment" from "they differ in the refinements they accepted".
 """
@@ -21,12 +21,18 @@ REFINE = re.compile(r"vio: refine kf (\d+)-(\d+) \(([0-9.]+) s\): scale ([0-9.]+
 TRANSFORM = re.compile(r"vio: map transform at kf (\d+) frame (\d+) \(t ([0-9.]+)\): (\w+), s ([0-9.]+), rotation ([0-9.]+) deg, "
                        r"scaleTotal ([0-9.]+)")
 WITHDRAW = re.compile(r"vio: Metric withdrawn")
+FRAME = re.compile(r"^frame\s+(\d+)\s+t\s+([0-9.]+)\s")
 
 
 def parse(path):
     t = 0.0
     ev = []
+    frames = []  # (frame, replay time) from the per-100-frame lines
     for line in open(path, errors="replace"):
+        m = FRAME.match(line)
+        if m:
+            frames.append((int(m.group(1)), float(m.group(2))))
+            continue
         m = TIME.match(line)
         if m:
             t = float(m.group(1))
@@ -44,12 +50,26 @@ def parse(path):
             continue
         m = TRANSFORM.search(line)
         if m:
-            ev.append(dict(kind="transform", t=float(m.group(3)), kf=int(m.group(1)), reason=m.group(4),
+            ev.append(dict(kind="transform", frame=int(m.group(2)), kf=int(m.group(1)), reason=m.group(4),
                            s=float(m.group(5)), rot=float(m.group(6)), total=float(m.group(7))))
             continue
         if WITHDRAW.search(line):
             ev.append(dict(kind="withdraw", t=t))
+    # A transform's own t is on the recording's clock; put it on the replay's by its frame.
+    for e in ev:
+        if e["kind"] == "transform":
+            e["t"] = frameTime(frames, e["frame"])
     return ev
+
+
+def frameTime(frames, f):
+    if len(frames) < 2:
+        return 0.0
+    for (f0, t0), (f1, t1) in zip(frames, frames[1:]):
+        if f <= f1:
+            return t0 + (t1 - t0) * (f - f0) / (f1 - f0)
+    (f0, t0), (f1, t1) = frames[-2], frames[-1]
+    return t1 + (t1 - t0) * (f - f1) / (f1 - f0)
 
 
 def main():

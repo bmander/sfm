@@ -11,12 +11,17 @@
 #     JOBS    runs at a time (default 1; the six runs are independent)
 #   host/scripts/s0_triplet.sh --summary OUTDIR    re-print the summary from existing logs
 #
-# Datasets: SFM_DATASETS (default: the main checkout's .deps/datasets), picks from the host's
+# Datasets: SFM_DATASETS (default: .deps/datasets of this checkout, or of the main checkout when
+# this is a worktree without one), picks from the host's
 # measurements directory next to this script.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 picks=$here/../measurements/phone2-174437.txt
 data=${SFM_DATASETS:-$here/../../.deps/datasets}
+if [ -z "${SFM_DATASETS:-}" ] && [ ! -d "$data" ]; then  # a worktree: the main checkout's
+  common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  [ -n "$common" ] && data=$(dirname "$common")/.deps/datasets
+fi
 
 summary() {
   python3 -I - "$1" <<'EOF'
@@ -80,6 +85,9 @@ fi
 bin=$1
 out=$2
 jobs=${3:-1}
+for d in "$data/V1_01_easy" "$data/phone2/174437"; do
+  [ -d "$d" ] || { echo "no dataset at $d (set SFM_DATASETS)" >&2; exit 2; }
+done
 mkdir -p "$out"
 cmds=()
 for d in 2 4 6; do
