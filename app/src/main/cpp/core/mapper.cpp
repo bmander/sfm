@@ -290,7 +290,7 @@ Pose Sim3::apply(const Pose& P) const {
   return Q;
 }
 
-MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wide) {
+MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wide, double scaleBound) {
   MapperGate g;
   g.wide = wide;
   g.costBefore = r.initialCost;
@@ -339,7 +339,7 @@ MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wi
     }
     g.worstTurnDeg = std::max(g.worstTurnDeg, turn);
   }
-  const double maxScale = wide ? 0.5 : 0.03, maxTilt = wide ? 5.0 : 1.0;
+  const double maxScale = wide ? 0.5 : scaleBound, maxTilt = wide ? 5.0 : 1.0;
   char buf[160];
   if (!(r.finalCost < r.initialCost)) {
     g.reason = "cost did not fall";
@@ -347,7 +347,7 @@ MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wi
     std::snprintf(buf, sizeof buf, "inliers fell %.2f -> %.2f%%", 100 * r.inlierBefore, 100 * r.inlierAfter);
     g.reason = buf;
   } else if (std::abs(s - 1) > maxScale) {
-    std::snprintf(buf, sizeof buf, "scale changed %+.2f%% (limit %.0f%%)", 100 * (s - 1), 100 * maxScale);
+    std::snprintf(buf, sizeof buf, "scale changed %+.2f%% (limit %.1f%%)", 100 * (s - 1), 100 * maxScale);
     g.reason = buf;
   } else if (g.tiltDeg > maxTilt) {
     std::snprintf(buf, sizeof buf, "tilted %.2f deg (limit %.0f)", g.tiltDeg, maxTilt);
@@ -361,6 +361,7 @@ MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wi
     g.reason = buf;
   } else {
     g.pass = true;
+    g.needsConfirm = std::abs(s - 1) > 0.03;
   }
   return g;
 }

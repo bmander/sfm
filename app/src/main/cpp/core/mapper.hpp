@@ -113,9 +113,12 @@ RevisitInput revisitInput(const MapperJob& job);
 // Every condition must hold or the pass is rejected (not applied; logged with the reason):
 //  1. final cost < initial cost on the pass's own problem;
 //  2. the fraction of observations within the Huber width falls by no more than 2 points;
-//  3. the similarity between the keyframe centres before and after changes scale by <= 3% and
-//     tilts the vertical by <= 1 deg (<= 50% and 5 deg with `wide`: a relocalisation or merge since
-//     the last applied pass, or an active contradiction in the inertial monitor);
+//  3. the similarity between the keyframe centres before and after changes scale by at most
+//     `scaleBound` (the caller's max(3%, 3 sigma_claim), sigma_claim = sqrt(sigma_model^2 + 2%^2);
+//     reviewer's amendment) and tilts the vertical by <= 1 deg (<= 50% and 5 deg with `wide`: a
+//     relocalisation or merge since the last applied pass, or an active contradiction in the
+//     inertial monitor). A change over 3% passes only as `needsConfirm`: the caller applies it
+//     only when the next pass, from the same map, agrees on scale within 1%;
 //  4. with that similarity removed, no keyframe moves relative to its temporal neighbour by more
 //     than 2 cm + 2% of their baseline or 0.5 deg.
 struct MapperGate {
@@ -127,8 +130,9 @@ struct MapperGate {
   double worstMoveM = 0, worstMoveLimitM = 0, worstTurnDeg = 0;
   int worstKf = -1;
   bool wide = false;
+  bool needsConfirm = false;  // passed, but its scale change is over 3%
 };
-MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wide);
+MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wide, double scaleBound = 0.03);
 
 // ---- applying a pass (S4a step 5; the reviewer's delta form) ----
 // A similarity of world coordinates, X' = s R X + t.

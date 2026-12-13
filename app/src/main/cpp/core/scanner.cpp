@@ -399,6 +399,13 @@ struct Scanner::Impl {
     std::mt19937 rng;
     int collectAfter = 5, skipped = 0, fuzzCollects = 0;
     bool relocSinceApply = false;  // a relocalisation since the last applied pass (wide gate)
+    // Condition 3's confirmation: a passed result with a scale change over 3%, waiting for the
+    // next pass to agree within 1%.
+    bool pending = false;
+    double pendingScale = 1;
+    int confirmations = 0, disagreements = 0, awaiting = 0;
+    bool ownerMapper = false;  // see setOwner
+    int switches = 0;
   } mapr;
   Worker mapWorker;  // after `mapr`, which its job writes: destroyed (joined) first
   static constexpr int kMapperMinNewKfs = 10, kMapperCollectAfter = 5;
@@ -1530,25 +1537,73 @@ struct Scanner::Impl {
     if (r.refused) {
       mapr.refused++;
       mapr.lastHold = r.revisit.unassociated;
-      vio->setMapperHeld(true);
+      mapr.pending = false;
       if (say) std::printf(" [%.0f ms]\n", r.ms);
+      setOwner(false, "pass refused by the revisit detector");
       return;
     }
     mapr.lastHold = 0;
-    vio->setMapperHeld(false);
-    const MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply || (vio && vio->contradictions() > 0));
+    // Condition 3's scale bound: max(3%, 3 sigma_claim), sigma_claim = sqrt(sigma_model^2 + 2%^2)
+    // (the 2% is S3.5's sigma_vis floor).
+    const double sm = vio->scaleSigma() > 0 && vio->scaleSigma() < 1 ? vio->scaleSigma() : 0.0;
+    const double bound = std::max(0.03, 3 * std::sqrt(sm * sm + 0.02 * 0.02));
+    MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply || (vio && vio->contradictions() > 0), bound);
+    // A change over 3% needs the next pass (more keyframes, same map) to agree within 1%.
+    std::string confirm;
+    if (g.pass && g.needsConfirm) {
+      char buf[160];
+      if (mapr.pending && std::abs(g.scale - mapr.pendingScale) <= 0.01) {
+        mapr.confirmations++;
+        mapr.pending = false;
+        std::snprintf(buf, sizeof buf, " (confirms the pending %+.2f%%)", 100 * (mapr.pendingScale - 1));
+        confirm = buf;
+      } else {
+        if (mapr.pending) mapr.disagreements++;
+        std::snprintf(buf, sizeof buf, "scale change %+.2f%% over 3%%: held for confirmation%s", 100 * (g.scale - 1),
+                      mapr.pending ? " (disagrees with the pending one; replaces it)" : "");
+        mapr.pending = true;
+        mapr.pendingScale = g.scale;
+        mapr.awaiting++;
+        g.pass = false;
+        g.reason = buf;
+      }
+    } else if (g.pass) {
+      mapr.pending = false;
+    }
     if (say)
       std::printf("; links %d (%d dropped); cost %.1f -> %.1f in %d it; inliers %.2f%% -> %.2f%%; centres: scale %+.3f%%, "
                   "tilt %.3f deg, worst neighbour move %.1f mm (limit %.1f) / %.3f deg; %zu outlier obs [%.0f ms] -> %s%s\n",
                   r.links, r.linksDropped, r.initialCost, r.finalCost, r.iterations, 100 * r.inlierBefore,
                   100 * r.inlierAfter, 100 * (g.scale - 1), g.tiltDeg, 1e3 * g.worstMoveM, 1e3 * g.worstMoveLimitM,
-                  g.worstTurnDeg, r.outliers.size(), r.ms, g.pass ? "applied" : "REJECTED: ", g.reason.c_str());
+                  g.worstTurnDeg, r.outliers.size(), r.ms, g.pass ? "applied" : mapr.pending && g.needsConfirm ? "PENDING: " : "REJECTED: ",
+                  g.pass ? confirm.c_str() : g.reason.c_str());
     if (!g.pass) {
-      mapr.rejected++;
-      mapr.reasons.push_back("kf " + std::to_string(j.ks) + ": " + g.reason);
+      if (!(g.needsConfirm && mapr.pending)) {
+        mapr.rejected++;
+        mapr.pending = false;
+        mapr.reasons.push_back("kf " + std::to_string(j.ks) + ": " + g.reason);
+      }
       return;
     }
     applyMapper(say);
+    setOwner(true, "pass applied");
+  }
+
+  // Who corrects the map's scale and gravity: Vio's refinements until a pass is applied, the
+  // mapper from then on, Vio again while the mapper is held (a pass refused). Every switch is
+  // logged with the scale and gravity of the moment (mapper on only).
+  void setOwner(bool mapper, const char* why) {
+    if (mapr.ownerMapper == mapper) return;
+    mapr.ownerMapper = mapper;
+    mapr.switches++;
+    vio->setMapperHeld(!mapper);
+    const cv::Vec3d g = vio->gravity();
+    const double tilt = std::acos(std::max(-1.0, std::min(1.0, -g[2] / cv::norm(g)))) * 180 / CV_PI;
+    const InertialStatus st = vio->status();
+    std::printf("mapper: owner -> %s at kf %zu (frame %d): %s; map scale total %.5f, last IMU check x%.4f (sigma %.2f%%), "
+                "claim sigma %.2f%%, gravity %.3f deg from -z\n",
+                mapper ? "mapper" : "Vio", kfs.size() - 1, frameIdx, why, scaleTotal, st.checkScale, 100 * st.checkSigma,
+                100 * vio->scaleSigma(), tilt);
   }
 
   // Applies a gated pass (mapper.hpp, applyMapperResult) to the map, the inertial states, the
@@ -2345,9 +2400,11 @@ void Scanner::finish() {
       if (d->vio && std::getenv("SFM_MAPPER_DEBUG"))
         std::printf("mapper: %d passes, %d applied, %d rejected, %d refused; live pose against the newest keyframe moved "
                     "at most %.2g / %.2g rad by an apply; %d un-merged points; fuzz: %d skipped, %d collected at random frames; "
-                    "rolling-shutter readout %.2f ms\n",
+                    "rolling-shutter readout %.2f ms; scale changes over 3%%: %d held, %d confirmed, %d disagreements; "
+                    "%d owner switches\n",
                     d->mapr.passes, d->mapr.applied, d->mapr.rejected, d->mapr.refused, d->mapr.maxLiveT, d->mapr.maxLiveR,
-                    d->mapr.unmerged, d->mapr.skipped, d->mapr.fuzzCollects, 1e3 * d->cfg.readoutS);
+                    d->mapr.unmerged, d->mapr.skipped, d->mapr.fuzzCollects, 1e3 * d->cfg.readoutS,
+                    d->mapr.awaiting, d->mapr.confirmations, d->mapr.disagreements, d->mapr.switches);
     }
     // From here the dense worker merges each result as it is ready (denseLoop); this takes those
     // already done.
