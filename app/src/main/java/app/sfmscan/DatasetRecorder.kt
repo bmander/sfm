@@ -87,7 +87,10 @@ import kotlin.math.min
  *                     ae_priority_mode (0 off, 1 sensitivity, 2 exposure time; Android 16+),
  *                     scene_flicker (0 none, 1 50 Hz, 2 60 Hz). exposure_ns and iso stay what
  *                     the frame actually used, and timestamp_ns the start of the first row's
- *                     exposure, in every mode
+ *                     exposure, in every mode;
+ *                     then noise_reduction_mode (0 OFF, 1 FAST, 2 HIGH_QUALITY, 3 MINIMAL, 4
+ *                     ZERO_SHUTTER_LAG) and edge_mode (0 OFF, 1 FAST, 2 HIGH_QUALITY, 3
+ *                     ZERO_SHUTTER_LAG) as the result reports them, asked for or not
  *                   The skew is over the whole active-array height, which the 4:3 stream covers.
  *                   A frame whose capture result never arrived has only its timestamp.
  *   ois.csv         "#frame_timestamp_ns,timestamp_ns,x_shift_px,y_shift_px": every OIS position
@@ -97,7 +100,8 @@ import kotlin.math.min
  *                   clock. Absent when the camera has no OIS data.
  *   camera_info.txt "key value..." lines: the static camera facts (camera ids, which physical
  *                   camera was streamed, the requested capture settings, focus lock, available OIS /
- *                   stabilization / distortion / AF modes and frame-rate ranges, pixel, active and
+ *                   stabilization / distortion / AF / noise reduction / edge modes and frame-rate
+ *                   ranges, pixel, active and
  *                   pre-correction arrays, reported intrinsic calibration [fx fy cx cy s] and
  *                   distortion [k1 k2 k3 p1 p2] (pre-correction active-array pixels), lens pose
  *                   reference / translation / rotation (quaternion x y z w), timestamp source,

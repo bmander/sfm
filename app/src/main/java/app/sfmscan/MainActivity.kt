@@ -103,6 +103,10 @@ class MainActivity : ComponentActivity() {
     private val undistort by lazy { intent.getBooleanExtra("undistort", true) }
     private val lockFocus by lazy { intent.getBooleanExtra("lockfocus", true) }
     private val lensChoice by lazy { intent.getStringExtra("lens") }
+    // `--es noise_reduction off|minimal|fast|hq|default`, `--es edge off|fast|hq|default` (see
+    // VioCamera.plan): default (or absent) sets neither key.
+    private val noiseReductionChoice by lazy { intent.getStringExtra("noise_reduction") }
+    private val edgeChoice by lazy { intent.getStringExtra("edge") }
     // Exposure (see Exposure.kt): `--es exposure auto|cap|manual` (default auto: the camera's own
     // AE), `--ei exposure_cap_us N` (first cap; default one flicker period), `--ei flicker_hz 50|60`
     // (mains frequency; default: what the camera reports, else 60), `--ef exposure_gain_step X`
@@ -574,7 +578,8 @@ class MainActivity : ComponentActivity() {
     private fun bindCamera(provider: ProcessCameraProvider, logicalId: String, pin: String?, main: String?) {
         val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val p = try {
-            VioCamera.plan(manager, logicalId, pin, if (lensChoice == "logical") null else main, keepOis, lockFocus, undistort)
+            VioCamera.plan(manager, logicalId, pin, if (lensChoice == "logical") null else main, keepOis, lockFocus, undistort,
+                noiseReductionChoice, edgeChoice)
         } catch (e: Exception) {
             Log.e(TAG, "camera settings: cannot read camera $logicalId", e)
             hint.text = "Could not open the camera."
@@ -777,7 +782,10 @@ class MainActivity : ComponentActivity() {
             TAG,
             "exposure status: ${ex.describe()}; since the last status: ${ex.takeStatus()}; last frame exposure ${m.exposureNs?.let { ExposureControl.ms(it) } ?: "?"} ms, " +
                 "ISO ${m.iso ?: "?"}, frame ${m.frameDurationNs?.let { ExposureControl.ms(it) } ?: "?"} ms, AE mode ${m.aeMode ?: "?"}, " +
-                "scene flicker ${m.sceneFlicker ?: "not reported"}; $lock",
+                "scene flicker ${m.sceneFlicker ?: "not reported"}; noise reduction " +
+                "${m.noiseReductionMode?.let { "${VioCamera.NOISE_REDUCTION_NAMES[it] ?: "?"}($it)" } ?: "not reported"}, " +
+                "edge ${m.edgeMode?.let { "${VioCamera.EDGE_NAMES[it] ?: "?"}($it)" } ?: "not reported"} (asked " +
+                "${noiseReductionChoice ?: "default"} / ${edgeChoice ?: "default"}); $lock",
         )
     }
 
