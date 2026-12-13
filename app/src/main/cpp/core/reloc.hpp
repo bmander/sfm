@@ -44,6 +44,13 @@ struct RelocMap {
   std::vector<cv::Vec3d> X;  // by map point id
   std::vector<char> bad;
   std::vector<Pose> kfPose;  // by keyframe id
+  // Keyframe observations of each point: obs[obsStart[id] .. obsStart[id + 1]).
+  struct Ob {
+    int kf;
+    float x, y;
+  };
+  std::vector<uint32_t> obsStart;
+  std::vector<Ob> obs;
   std::vector<double> kfTime;
   cv::Vec3d up = cv::Vec3d(0, 0, 1);  // world up (the map is gravity-aligned: Metric)
 };
@@ -73,8 +80,11 @@ struct RelocResult {
   double inlierRatio = 0, hullPct = 0, gravityDeg = -1, searchMoveCm = -1, searchMoveDeg = -1;
   int quadrants = 0;
   bool plausible = false;
-  std::vector<int> topKfs;       // candidate keyframes by thumbnail rank (best first)
+  std::vector<int> topKfs;       // candidate keyframes by descriptor votes (best first)
+  std::vector<int> topVotes;     // and their votes
   std::vector<int> voteKfs;      // keyframes holding the most inliers (best first, up to 3)
+  std::vector<int> voteKfDesc;   // ... their descriptor votes
+  std::vector<double> voteKfT;   // ... their times
   double ms = 0;
 };
 
@@ -122,6 +132,7 @@ class GlobalReloc {
   };
   void runQuery(const RelocQuery& q, RelocResult* r);
   void buildIndex(int nkf);
+  bool sameCorner(const RelocMap& map, int a, int b) const;
   void postJob(std::function<void()> job);
   void loop();
   void waitIdle();
@@ -216,6 +227,10 @@ class RelocDriver {
   void installFailed(int frame, size_t followed, size_t inliers);
   void startProbation(int frame, double t, const Pose& P, size_t tracks);
   bool inProbation() const { return probation_ > 0; }
+  // A window bundle adjustment after a whole-map relocalisation (SFM_RELOC_DEBUG).
+  void logWindow(int kf, int cams, int anchors, int obs) const {
+    if (debug_) std::printf("greloc window at kf %d: %d keyframes (%d old anchors), %d observations\n", kf, cams, anchors, obs);
+  }
   // One tracked (or failed) frame on probation: -1 failed (back to Lost), 0 continue, 1 passed.
   int probationFrame(int frame, bool tracked, int mapped, int pnpN, int pnpInliers, double t, const Pose& P);
 

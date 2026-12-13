@@ -28,7 +28,7 @@ constexpr int kVoteTables = 8;   // 16-bit chunks of the 256-bit descriptor used
 constexpr int kMaxHamming = 50;          // ORB-SLAM's TH_LOW
 constexpr double kRatio = 0.75;          // best / second best, distinct map points
 constexpr double kGuidedRatio = 0.8;
-constexpr double kSamePointM = 0.03;     // map points closer than this count as one for the ratio test
+constexpr double kSameCornerPx = 3;      // duplicates of one corner (ratio test), at 640 wide
 constexpr double kRansacPx = 8;          // at 640 wide: realdata saw 4-9 px map error at revisits
 constexpr double kHuberPx = 2;
 constexpr double kGuidedRadiusPx = 10;
@@ -295,6 +295,22 @@ int GlobalReloc::keyframes() {
   return (int)db_.size();
 }
 
+bool GlobalReloc::sameCorner(const RelocMap& map, int a, int b) const {
+  if (map.obsStart.size() < map.X.size() + 1) return false;
+  const double tol = kSameCornerPx * s_;
+  for (uint32_t i = map.obsStart[a]; i < map.obsStart[a + 1]; i++) {
+    const RelocMap::Ob& oa = map.obs[i];
+    if (oa.kf < 0 || oa.kf >= (int)map.kfPose.size()) continue;
+    cv::Point2d uv;
+    if (project(K_, map.kfPose[oa.kf], map.X[b], uv) && std::hypot(uv.x - oa.x, uv.y - oa.y) <= tol) return true;
+    for (uint32_t j = map.obsStart[b]; j < map.obsStart[b + 1]; j++) {
+      const RelocMap::Ob& ob = map.obs[j];
+      if (ob.kf == oa.kf && std::hypot(ob.x - oa.x, ob.y - oa.y) <= tol) return true;
+    }
+  }
+  return false;
+}
+
 void GlobalReloc::buildIndex(int nkf) {
   if (idxKfs_ == nkf) return;
   idxKfs_ = nkf;
@@ -438,6 +454,7 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   };
   for (int k = 0; k < (int)byVote.size() && k < kTopKfs; k++) {
     r->topKfs.push_back(db_[byVote[k].second].id);
+    r->topVotes.push_back(byVote[k].first);
     addCand(byVote[k].second);
   }
   for (int k = 0; k < (int)score.size() && k < kTopThumbKfs; k++) addCand(score[k].second);
@@ -496,8 +513,11 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     int q, id, d;
   };
   // The map holds duplicates of one surface point (a corner re-detected after its track was lost
-  // becomes a new point), with near-identical descriptors: the second best must be a point more
-  // than kSamePointM from the best, or the ratio test rejects every twice-mapped corner.
+  // becomes a new point), with near-identical descriptors, which would fail every twice-mapped
+  // corner in the ratio test. The second best counts as the best's own corner (and is skipped)
+  // when, in a keyframe that observes the best, it projects within kSameCornerPx of the best's
+  // observed pixel, or the two are observed there within that distance. Neighbouring blind slats
+  // (2.5 cm, ~11 px at 1 m) stay distinct.
   std::vector<Match> raw;
   constexpr int kTop = 6;
   for (int a = 0; a < qdesc.rows; a++) {
@@ -529,7 +549,7 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     if (nt == 0 || td[0] > kMaxHamming) continue;
     int second = 256;
     for (int k = 1; k < nt; k++)
-      if (cv::norm(map.X[ti[k]] - map.X[ti[0]]) > kSamePointM) {
+      if (!sameCorner(map, ti[0], ti[k])) {
         second = td[k];
         break;
       }
@@ -681,17 +701,21 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   }
   // Keyframes holding the most inliers.
   {
-    std::vector<std::pair<int, int>> votes;  // (count, -kf id)
+    std::vector<std::pair<int, int>> held;  // (inliers held, db index)
     for (int i : cand) {
       const Kf& k = db_[i];
       int c = 0;
       for (int kk : pre)
         if (std::find(k.ids.begin(), k.ids.end(), m[kk].id) != k.ids.end()) c++;
-      votes.push_back({c, -k.id});
+      held.push_back({c, i});
     }
-    std::stable_sort(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (size_t i = 0; i < votes.size() && i < 3; i++)
-      if (votes[i].first > 0) r->voteKfs.push_back(-votes[i].second);
+    std::stable_sort(held.begin(), held.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < held.size() && i < 3; i++)
+      if (held[i].first > 0) {
+        r->voteKfs.push_back(db_[held[i].second].id);
+        r->voteKfDesc.push_back(votes[held[i].second]);
+        r->voteKfT.push_back(db_[held[i].second].t);
+      }
   }
   if (r->inliers < kMinInliers) r->why = "inliers";
   else if (r->inlierRatio < kMinInlierRatio) r->why = "inlier ratio";
@@ -976,8 +1000,10 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
   }
   if (debug_ || (shadow && r.pass)) {
     std::string top, votes;
-    for (size_t i = 0; i < r.topKfs.size() && i < 4; i++) top += (i ? "," : "") + std::to_string(r.topKfs[i]);
-    for (size_t i = 0; i < r.voteKfs.size(); i++) votes += (i ? "," : "") + std::to_string(r.voteKfs[i]);
+    for (size_t i = 0; i < r.topKfs.size() && i < 4; i++)
+      top += (i ? "," : "") + std::to_string(r.topKfs[i]) + ":" + std::to_string(r.topVotes[i]);
+    for (size_t i = 0; i < r.voteKfs.size(); i++)
+      votes += (i ? "," : "") + std::to_string(r.voteKfs[i]) + ":" + std::to_string(r.voteKfDesc[i]);
     std::printf("greloc%s frame %d (posted %d): %d corners, %d kf [top %s], %d matches, ransac %d, inliers %d (%.2f), "
                 "quadrants %d, hull %.0f%%, gravity %.2f deg%s, %s, search %d (moved %.1f cm %.2f deg), votes [%s]; "
                 "run %zu, imu rot %.2f deg pos %.1f cm; %s%s%s [%.1f ms]",
@@ -992,7 +1018,8 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
   }
   if (!confirmed) return;
   chain_.clear();
-  if (shadow) return;
+  static const bool noAct = std::getenv("SFM_RELOC_NOACT") != nullptr;  // diagnosis: attempts only
+  if (shadow || noAct) return;
   nAccepted_++;
   out->frame = r.frame;
   out->t = r.t;
@@ -1001,13 +1028,18 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
   out->px = r.px;
   out->pyr = qPyr_;
   out->kfs = r.voteKfs;
-  std::string votes;
-  for (size_t i = 0; i < r.voteKfs.size(); i++) votes += (i ? "," : "") + std::to_string(r.voteKfs[i]);
+  std::string votes, top;
+  for (size_t i = 0; i < r.voteKfs.size(); i++)
+    votes += (i ? "," : "") + std::to_string(r.voteKfs[i]) + " (t " + std::to_string(r.voteKfT[i]).substr(0, 6) + ", " +
+             std::to_string(r.voteKfDesc[i]) + " votes)";
+  for (size_t i = 0; i < r.topKfs.size() && i < 3; i++)
+    top += (i ? "," : "") + std::to_string(r.topKfs[i]) + ":" + std::to_string(r.topVotes[i]);
   std::fprintf(stderr,
                "global reloc ACCEPTED at frame %d (query frame %d, t %.3f): %d inliers (%.2f), %d tracks after search, "
-               "quadrants %d, hull %.0f%%, gravity %.2f deg, imu rot %.2f deg pos %.1f cm, keyframes [%s], centre %.3f %.3f %.3f\n",
+               "quadrants %d, hull %.0f%%, gravity %.2f deg, imu rot %.2f deg pos %.1f cm; inliers held by keyframes %s; "
+               "most votes %s; centre %.3f %.3f %.3f\n",
                f.idx, r.frame, r.t, r.inliers, r.inlierRatio, r.guided, r.quadrants, r.hullPct, r.gravityDeg, rotDeg, posCm,
-               votes.c_str(), r.P.center()[0], r.P.center()[1], r.P.center()[2]);
+               votes.c_str(), top.c_str(), r.P.center()[0], r.P.center()[1], r.P.center()[2]);
   *accepted = true;
 }
 

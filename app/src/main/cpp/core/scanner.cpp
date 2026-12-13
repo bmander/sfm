@@ -909,6 +909,23 @@ struct Scanner::Impl {
   // SFM_BACKEND_FRAMES overrides the delay for diagnosis (0: collected at once, as before).
   static constexpr int kBackendFrames = 4;
 
+  // S2.5: once relocAnchors is set, the (at most 16) keyframes older than `oldest` that observe the
+  // most of the window's points; the window's bundle adjustment holds them fixed.
+  std::vector<char> relocAnchorKfs(const std::vector<int>& ids, int oldest) const {
+    std::vector<char> ok(kfs.size(), 0);
+    if (!relocAnchors) return ok;
+    std::vector<int> cnt(kfs.size(), 0);
+    for (int id : ids)
+      for (const Obs& o : pts[id].obs)
+        if (o.kf < oldest) cnt[o.kf]++;
+    std::vector<int> order;
+    for (int k = 0; k < oldest && k < (int)kfs.size(); k++)
+      if (cnt[k] > 0) order.push_back(k);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+    for (size_t i = 0; i < order.size() && i < 16; i++) ok[order[i]] = 1;
+    return ok;
+  }
+
   // Fills be.p with the bundle adjustment of the last cfg.baWindow keyframes and the points they
   // see; older keyframes that see those points hold the gauge. False if there is nothing to do.
   bool buildBA() {
@@ -932,12 +949,14 @@ struct Scanner::Impl {
       }
       return camOf[kf];
     };
+    const std::vector<char> anchor = relocAnchorKfs(be.ids, be.oldest);  // S2.5
     for (size_t j = 0; j < be.ids.size(); j++) {
       const MapPoint& mp = pts[be.ids[j]];
       p.pts.push_back(mp.X);
       for (const Obs& o : mp.obs)
-        if (o.kf >= be.oldest || relocAnchors) p.obs.push_back({cam(o.kf), (int)j, cv::Point2d(o.px)});  // S2.5
+        if (o.kf >= be.oldest || anchor[o.kf]) p.obs.push_back({cam(o.kf), (int)j, cv::Point2d(o.px)});
     }
+    if (relocAnchors && greloc) greloc->logWindow(be.kf, (int)p.cams.size(), (int)std::count(anchor.begin(), anchor.end(), 1), (int)p.obs.size());
     return true;
   }
 
@@ -974,9 +993,10 @@ struct Scanner::Impl {
     const std::vector<int>& ids = be.ids;
     const int a0 = be.a0 = w0 > 0 && V.linkValid(w0 - 1) && V.kf[w0 - 1].hasState ? w0 - 1 : w0;
     std::vector<char> seen(n, 0);
+    const std::vector<char> anchor = relocAnchorKfs(ids, oldest);  // S2.5
     for (int id : ids)
       for (const Obs& o : pts[id].obs)
-        if (o.kf >= oldest || relocAnchors) seen[o.kf] = 1;  // S2.5
+        if (o.kf >= oldest || anchor[o.kf]) seen[o.kf] = 1;
 
     ViBAProblem& p = be.vp;
     p = ViBAProblem();
@@ -1026,12 +1046,14 @@ struct Scanner::Impl {
       }
     be.td = V.td();
     p.priors.push_back(ViPrior::biases(first, V.kf[a0].bg, V.kf[a0].ba, kGyroBiasPrior, kAccelBiasPrior));
+    const int nAnchor = (int)std::count(anchor.begin(), anchor.end(), 1);  // S2.5
     for (size_t j = 0; j < ids.size(); j++) {
       const MapPoint& mp = pts[ids[j]];
       p.pts.push_back(mp.X);
       for (const Obs& o : mp.obs)
-        if ((o.kf >= oldest || relocAnchors) && camOf[o.kf] >= 0) p.obs.push_back({camOf[o.kf], (int)j, cv::Point2d(o.px)});
+        if (camOf[o.kf] >= 0 && (o.kf >= oldest || anchor[o.kf])) p.obs.push_back({camOf[o.kf], (int)j, cv::Point2d(o.px)});
     }
+    if (relocAnchors && greloc) greloc->logWindow(n - 1, (int)p.kfs.size(), nAnchor, (int)p.obs.size());  // S2.5
     return true;
   }
 
@@ -1438,6 +1460,11 @@ struct Scanner::Impl {
         m->X[i] = pts[i].X;
         m->bad[i] = pts[i].bad;
       }
+      m->obsStart.assign(pts.size() + 1, 0);
+      for (size_t i = 0; i < pts.size(); i++) m->obsStart[i + 1] = m->obsStart[i] + (uint32_t)pts[i].obs.size();
+      m->obs.reserve(m->obsStart.back());
+      for (const MapPoint& mp : pts)
+        for (const Obs& o : mp.obs) m->obs.push_back({o.kf, o.px.x, o.px.y});
       for (size_t k = 0; k < kfs.size(); k++) {
         m->kfPose.push_back(kfs[k].pose);
         m->kfTime.push_back(k < vio->kf.size() ? vio->kf[k].t : -1);
