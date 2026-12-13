@@ -2,6 +2,7 @@ package app.sfmscan
 
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -10,27 +11,75 @@ import kotlin.math.pow
 class ExposureUpdate(val resend: Boolean, val log: String?)
 
 /**
+ * Brightness of one analysis frame, luma 0..255 over the whole frame: [mean], 95th percentile
+ * [p95], and the mean of the samples below CLIPPED ([meanUnclipped]) and their share ([unclipped]).
+ */
+class Meter(val mean: Float, val p95: Float, val meanUnclipped: Float = mean, val unclipped: Float = 1f)
+
+/** Counters since the last status line (see ExposureLogic.takeStats). */
+class ExposureStats(
+    /** Gain sends (not logged one by one) and the largest single gain change among them. */
+    val sends: Int,
+    val maxRatio: Double,
+    /** Sends the per-send limit cut short. */
+    val limited: Int,
+    /** Luma / result pairs completed when the frame was metered (its result had come first) and when its result came. */
+    val pairedAtFrame: Int,
+    val pairedAtResult: Int,
+    /** Metered frames whose result never came (dropped from the pending list). */
+    val unpaired: Int,
+)
+
+/**
  * The exposure cap's decisions, free of Android types so that they can be run off the phone (see
  * Exposure.kt for the why and the two routes). [manual]: the MANUAL route (the app sets the gain);
  * else PRIORITY (the camera's AE sets it). Gain limits [isoMin]..[isoMax]; exposure limits
- * [shortestNs]..[longestNs] (longest: what a frame allows). Not thread-safe: ExposureControl
- * serialises the calls.
+ * [shortestNs]..[longestNs] (longest: what a frame allows). [maxGainStep]: the largest gain change
+ * one send may make (1.25: +-25%), or <= 1 for none. Not thread-safe: ExposureControl serialises
+ * the calls.
+ *
+ * Metering: each analysis frame's whole-frame luma mean and 95th percentile ([Meter]) are paired
+ * with the gain and exposure that frame was taken with, from its own capture result, by sensor
+ * timestamp. The result can come before or after the frame reaches the analyser (outside a scan
+ * the analyser is idle and usually gets the frame first), so whichever comes second completes the
+ * pair; a frame without its result yet never replaces the last complete pair.
+ *
+ * Gain law (gainRatio): the change of exposure x gain that brings
+ *  - the mean of the unclipped part of the frame (below CLIPPED) to LUMA_TARGET (a clipped
+ *    window or lamp has no texture to expose for, and would otherwise pull the room down by its
+ *    own clipped brightness), but no further than brings
+ *  - the 95th percentile to P95_TARGET, the start of the ISP tone curve's shoulder, where texture
+ *    is compressed towards white (a frame with a dark screen in the middle and a bright desk
+ *    around it otherwise ends up with the desk there); while the 95th percentile is clipped the
+ *    true ratio is unknown, so a fixed P95_CLIPPED_RATIO;
+ *  - and the highlight limit stops at an unclipped mean of LUMA_FLOOR (about one stop under the
+ *    target), so a window or lamp in view does not make the room dark: the room is what the
+ *    tracker can use.
+ * A frame less than MIN_UNCLIPPED unclipped (pointing into a lamp, or after the lights went up)
+ * gets P95_CLIPPED_RATIO.
+ * Luma is gamma-encoded; GAIN_EXPONENT 1.5 (below the 2.2 of the encoding) under-corrects, so the
+ * loop approaches from one side.
  *
  * Steps: the first cap (one flicker period, or [capFirstNs]), then every whole number of flicker
  * periods above it up to [longestNs].
  *  - Up, one step: only while a scan runs, after two one-second windows in which the image is
- *    dark (mean centre luma under LUMA_DARK) and the gain is out (at 90% of the range top, or for
- *    PRIORITY the camera's AE no longer raising it). Outside a scan the preview may simply be
- *    dark: a phone lying face down must not leave the next scan starting at 33 ms.
- *  - Down, as many steps as fit: after one window in which the lowest step's gain for the target
- *    brightness would be at most DOWN_MARGIN of the gain the last step up was taken at (or the
- *    range top). The gap between that and the step-up condition is the hysteresis.
- *  - At scan start: straight to the lowest step whose gain for the target brightness is within
- *    START_MARGIN of the range top, from the newest frame; no hand-over to the camera's AE.
+ *    dark (mean under LUMA_DARK) and the gain is out (at 90% of the range top, or for PRIORITY the
+ *    camera's AE no longer raising it). Outside a scan the preview may simply be dark: a phone
+ *    lying face down must not leave the next scan starting at 33 ms.
+ *  - Down, as many steps as fit: after one window in which the lowest step's gain for the gain
+ *    law would be at most DOWN_MARGIN of the gain the last step up was taken at (or the range
+ *    top). The gap between that and the step-up condition is the hysteresis.
+ *  - At scan start: straight to the lowest step whose gain for the gain law is within
+ *    START_MARGIN of the range top, from the newest complete pair; no hand-over to the camera's AE.
  * Gain (MANUAL): the camera's AE runs for the first START_RESULTS results, and its exposure x gain
- * sets the first gain; then every GAIN_EVERY results the gain moves towards the target brightness,
- * computed from the gain and exposure the measured frame was actually taken with (so request
- * latency cannot make it overshoot), exponent GAIN_EXPONENT for gamma-encoded luma, at most 4x.
+ * sets the first gain. Then every GAIN_EVERY results, unless the gain law's value is within
+ * DEAD_BAND, the gain moves APPROACH of the way (in log) towards it, by at most [maxGainStep]. The
+ * value comes from the gain and exposure the metered frame was actually taken with, so request
+ * latency cannot make it overshoot. The tracker assumes constant brightness between consecutive
+ * frames, so small frequent changes rather than large rare ones: in the simulation (panning
+ * between a dim and a bright part of a room) every 2 / 4% / half the way gives frame-to-frame
+ * brightness changes of p95 1.8%, against 4.5% for every 3 / 8% / all the way, and the Pixel's
+ * own AE 1.7% on a real recording; for about three times the sends (9 a second while panning).
  */
 class ExposureLogic(
     val manual: Boolean,
@@ -40,6 +89,12 @@ class ExposureLogic(
     private val longestNs: Long,
     private val capFirstNs: Long?,
     private val flickerHzForced: Int?,
+    val maxGainStep: Double = DEFAULT_GAIN_STEP,
+    // The gain loop's cadence (results between evaluations), dead band and the share of the
+    // (log) error one send removes; parameters so that the simulation can compare settings.
+    private val gainEvery: Int = GAIN_EVERY,
+    private val deadBand: Double = DEAD_BAND,
+    private val approach: Double = APPROACH,
 ) {
     var flickerHz = flickerHzForced ?: 60
         private set
@@ -59,54 +114,77 @@ class ExposureLogic(
         private set
     val capNs get() = steps[step]
 
+    /** One metered frame with the exposure and gain it was taken with; [result]: index of its capture result. */
+    private class Pair(val meter: Meter, val exposureNs: Long, val iso: Int, val result: Long)
+    private class Shot(val exposureNs: Long, val iso: Int, val result: Long)
+
+    private var results = 0L
+    private val pendingMeters = LinkedHashMap<Long, Meter>()
+    private val pendingShots = LinkedHashMap<Long, Shot>()
+    private var pair: Pair? = null
+
     private val startProducts = ArrayList<Double>()
-    private var luma = Float.NaN
-    private var lumaIso = 0
-    private var lumaExpNs = 0L
-    private var lastIso = 0
-    private var lastExpNs = 0L
     private var flicker50Run = 0
     private val winIso = IntArray(WINDOW)
     private val winExp = LongArray(WINDOW)
-    private val winLuma = FloatArray(WINDOW)
     private var winN = 0
+    private val winNeed = ArrayList<Double>()   // exposure x gain the gain law asks for, per new pair
+    private val winMean = ArrayList<Float>()
+    private val winP95 = ArrayList<Float>()
+    private var lastWindowPair = -1L
     private var prevWindowIso = -1
     private var darkWindows = 0
     private var stepUpIso = -1
     private var sinceGain = 0
-    // Unlogged gain sends since takeSendStats.
+    // Since takeStats.
     private var gainSends = 0
     private var gainMaxRatio = 1.0
+    private var gainLimited = 0
+    private var pairedAtFrame = 0
+    private var pairedAtResult = 0
+    private var unpaired = 0
 
     init {
         makeSteps()
     }
 
-    /** Mean centre luma (0..255) of an analysis frame, and the gain and exposure it was taken with (0: unknown). */
-    fun setLuma(v: Float, frameIso: Int, frameExposureNs: Long) {
-        luma = v
-        lumaIso = frameIso
-        lumaExpNs = frameExposureNs
+    /** An analysis frame's brightness; [tNs]: its sensor timestamp. */
+    fun setMeter(tNs: Long, m: Meter) {
+        val s = pendingShots.remove(tNs)
+        if (s != null) {
+            pair = Pair(m, s.exposureNs, s.iso, s.result)
+            pairedAtFrame++
+            return
+        }
+        pendingMeters[tNs] = m
+        while (pendingMeters.size > PENDING) {
+            pendingMeters.remove(pendingMeters.keys.first())
+            unpaired++
+        }
     }
 
-    /** A scan starts: the lowest step the light allows, from the newest frame. */
+    /** A scan starts: the lowest step the light allows, from the newest complete pair. */
     fun scanStart(): ExposureUpdate {
         scanning = true
         resetWindow()
         darkWindows = 0
         val from = steps[step]
-        val p = product()
-        if (starting || p == null) return ExposureUpdate(false, "scan start: cap stays ${ms(from)} ms (no measured frame yet)")
+        val p = pair
+        if (starting || p == null) {
+            return ExposureUpdate(false, "scan start: cap stays ${ms(from)} ms (" +
+                (if (starting) "the camera's AE still runs" else "no metered frame paired with its result yet") + ")")
+        }
+        val need = need(p)
         var k = 0
-        while (k < steps.size - 1 && p / steps[k] > START_MARGIN * isoMax) k++
+        while (k < steps.size - 1 && need / steps[k] > START_MARGIN * isoMax) k++
         step = k
         if (step == 0) stepUpIso = -1
-        if (manual) iso = clampIso(p / steps[k])
+        if (manual) iso = clampIso(need / steps[k])
         val gainNote = if (manual) ", ISO $iso" else ""
         return ExposureUpdate(
             true,
-            "scan start: cap ${ms(from)} -> ${ms(steps[k])} ms$gainNote (newest frame ISO $lumaIso, " +
-                "${ms(lumaExpNs)} ms, luma ${"%.0f".format(Locale.US, luma)})",
+            "scan start: cap ${ms(from)} -> ${ms(steps[k])} ms$gainNote (newest metered frame ${results - p.result} results old: " +
+                "ISO ${p.iso}, ${ms(p.exposureNs)} ms, ${describe(p.meter)})",
         )
     }
 
@@ -116,10 +194,11 @@ class ExposureLogic(
     }
 
     /**
-     * One capture result: the exposure and gain the frame used, and whether the camera reported
-     * 50 Hz flicker for it.
+     * One capture result: its sensor timestamp, the exposure and gain the frame used, and whether
+     * the camera reported 50 Hz flicker for it.
      */
-    fun onResult(exposureNs: Long?, isoNow: Int?, flicker50: Boolean): ExposureUpdate? {
+    fun onResult(tNs: Long, exposureNs: Long?, isoNow: Int?, flicker50: Boolean): ExposureUpdate? {
+        results++
         var log: String? = null
         var gain = false
         if (flickerHzForced == null && flickerHz == 60) {
@@ -134,8 +213,14 @@ class ExposureLogic(
             }
         }
         if (isoNow == null || exposureNs == null) return update(log, gain)
-        lastIso = isoNow
-        lastExpNs = exposureNs
+        val m = pendingMeters.remove(tNs)
+        if (m != null) {
+            pair = Pair(m, exposureNs, isoNow, results)
+            pairedAtResult++
+        } else {
+            pendingShots[tNs] = Shot(exposureNs, isoNow, results)
+            while (pendingShots.size > PENDING) pendingShots.remove(pendingShots.keys.first())
+        }
         if (starting) {
             // The camera's AE converges over the first frames: the later results count.
             startProducts += exposureNs.toDouble() * isoNow
@@ -151,28 +236,38 @@ class ExposureLogic(
         }
         winIso[winN] = isoNow
         winExp[winN] = exposureNs
-        winLuma[winN] = luma
         winN++
+        pair?.let { p ->
+            if (p.result > lastWindowPair) {
+                lastWindowPair = p.result
+                winNeed += need(p)
+                winMean += p.meter.mean
+                winP95 += p.meter.p95
+            }
+        }
         if (manual) gain = manualGain()
         if (winN < WINDOW) return update(log, gain)
 
         val medIso = winIso.sortedArray()[WINDOW / 2]
         val medExp = winExp.sortedArray()[WINDOW / 2]
-        val lumas = winLuma.filter { !it.isNaN() }
-        val meanLuma = if (lumas.isEmpty()) Float.NaN else lumas.average().toFloat()
         val stalled = prevWindowIso > 0 && abs(medIso - prevWindowIso) <= 0.03 * prevWindowIso
         prevWindowIso = medIso
+        if (winNeed.isEmpty()) {
+            resetWindow()
+            return update(log, gain)
+        }
+        val meanLuma = winMean.average().toFloat()
+        val p95 = winP95.sorted()[winP95.size / 2]
+        val need = winNeed.sorted()[winNeed.size / 2]
         resetWindow()
-        if (meanLuma.isNaN()) return update(log, gain)
         val dark = meanLuma < LUMA_DARK
         val exhausted = dark && (medIso >= 0.9 * isoMax || (!manual && stalled))
         darkWindows = if (exhausted && scanning) darkWindows + 1 else 0
-        // Gain the target brightness would need at each step, from this window.
-        val p = medExp.toDouble() * medIso * (LUMA_TARGET / max(meanLuma, 1f)).toDouble().pow(GAIN_EXPONENT)
         val ceiling = if (stepUpIso > 0) min(stepUpIso, isoMax) else isoMax
         var down = step
-        while (down > 0 && p / steps[down - 1] <= DOWN_MARGIN * ceiling) down--
-        val why = "(window: ISO $medIso, ${ms(medExp)} ms, mean luma ${"%.0f".format(Locale.US, meanLuma)})"
+        while (down > 0 && need / steps[down - 1] <= DOWN_MARGIN * ceiling) down--
+        val why = "(window: ISO $medIso, ${ms(medExp)} ms, mean luma ${"%.0f".format(Locale.US, meanLuma)}, " +
+            "p95 ${"%.0f".format(Locale.US, p95)})"
         if (darkWindows >= 2 && step < steps.size - 1) {
             val from = steps[step]
             step++
@@ -190,24 +285,37 @@ class ExposureLogic(
         return update(log, gain)
     }
 
-    /** Unlogged gain sends since the last call and the largest single gain change (ratio). */
-    fun takeSendStats(): Pair<Int, Double> = Pair(gainSends, gainMaxRatio).also {
+    /** Counters since the last call. */
+    fun takeStats() = ExposureStats(gainSends, gainMaxRatio, gainLimited, pairedAtFrame, pairedAtResult, unpaired).also {
         gainSends = 0
         gainMaxRatio = 1.0
+        gainLimited = 0
+        pairedAtFrame = 0
+        pairedAtResult = 0
+        unpaired = 0
     }
 
-    /** exposure x gain the target brightness needs, from the newest frame (null: none measured). */
-    private fun product(): Double? {
-        if (luma.isNaN() || lumaIso <= 0 || lumaExpNs <= 0) return null
-        return lumaExpNs.toDouble() * lumaIso * (LUMA_TARGET / max(luma, 1f)).toDouble().pow(GAIN_EXPONENT)
-    }
+    /** exposure x gain (ns x ISO) the gain law asks for, from a pair. */
+    private fun need(p: Pair) = p.exposureNs.toDouble() * p.iso * gainRatio(p.meter)
 
     private fun manualGain(): Boolean {
-        if (luma.isNaN() || lumaIso <= 0 || lumaExpNs <= 0 || ++sinceGain < GAIN_EVERY) return false
+        val p = pair ?: return false
+        if (++sinceGain < gainEvery) return false
         sinceGain = 0
-        val ratio = min(4.0, max(0.25, (LUMA_TARGET / max(luma, 1f)).toDouble().pow(GAIN_EXPONENT)))
-        val want = clampIso(lumaIso * (lumaExpNs.toDouble() / steps[step]) * ratio)
-        if (abs(want - iso) <= 0.04 * iso) return false
+        // A pair older than this describes a scene the camera has probably left.
+        if (results - p.result > PAIR_MAX_AGE) return false
+        val target = clampIso(need(p) / steps[step])
+        if (abs(ln(target.toDouble() / iso)) <= ln(1 + deadBand)) return false
+        var want = clampIso(iso * (target.toDouble() / iso).pow(approach))
+        if (maxGainStep > 1.0) {
+            val lo = clampIso(iso / maxGainStep)
+            val hi = clampIso(iso * maxGainStep)
+            if (want > hi || want < lo) {
+                want = min(hi, max(lo, want))
+                gainLimited++
+            }
+        }
+        if (want == iso) return false
         val r = if (want > iso) want.toDouble() / iso else iso.toDouble() / want
         gainMaxRatio = max(gainMaxRatio, r)
         gainSends++
@@ -221,6 +329,9 @@ class ExposureLogic(
 
     private fun resetWindow() {
         winN = 0
+        winNeed.clear()
+        winMean.clear()
+        winP95.clear()
     }
 
     private fun makeSteps() {
@@ -241,14 +352,62 @@ class ExposureLogic(
     companion object {
         const val WINDOW = 30            // results per decision, 1 s at 30 fps
         const val FLICKER_RESULTS = 15
-        const val GAIN_EVERY = 3
+        const val GAIN_EVERY = 2
         const val INITIAL_ISO = 400
         const val START_RESULTS = 20     // MANUAL: results of the camera's AE before taking over
         const val GAIN_EXPONENT = 1.5
-        const val LUMA_TARGET = 110f     // mean of the frame's centre, 0..255
+        const val LUMA_TARGET = 110f     // whole-frame mean, 0..255
+        const val LUMA_FLOOR = 80f       // the highlight limit stops here (unclipped mean)
+        const val CLIPPED = 245          // luma at and above which a sample counts as clipped
+        const val MIN_UNCLIPPED = 0.2f
         const val LUMA_DARK = 70f
+        const val P95_TARGET = 225f      // start of the tone curve's shoulder
+        const val P95_CLIPPED_RATIO = 0.7
+        const val DEAD_BAND = 0.04
+        const val APPROACH = 0.5
+        const val DEFAULT_GAIN_STEP = 1.25
         const val DOWN_MARGIN = 0.6
         const val START_MARGIN = 0.9
+        const val PENDING = 8            // metered frames / results waiting for their other half
+        const val PAIR_MAX_AGE = 15      // results
+
+        /** The change of exposure x gain the gain law asks for (see the class comment), 0.25..4. */
+        fun gainRatio(m: Meter): Double {
+            if (m.unclipped < MIN_UNCLIPPED) return P95_CLIPPED_RATIO
+            val mean = max(m.meanUnclipped, 1f).toDouble()
+            val toMean = (LUMA_TARGET / mean).pow(GAIN_EXPONENT)
+            val toP95 = if (m.p95 >= CLIPPED) P95_CLIPPED_RATIO else (P95_TARGET / max(m.p95, 1f).toDouble()).pow(GAIN_EXPONENT)
+            val floor = (LUMA_FLOOR / mean).pow(GAIN_EXPONENT)
+            return min(4.0, max(0.25, max(min(toMean, toP95), min(toMean, floor))))
+        }
+
+        /** Mean and 95th percentile from a 256-bin luma histogram of [n] samples (null when empty). */
+        fun meterOf(hist: IntArray, n: Int): Meter? {
+            if (n <= 0) return null
+            var sum = 0L
+            var low = 0L
+            var lowN = 0
+            var p95 = -1
+            var acc = 0
+            val at = (0.95 * n).toInt()
+            for (v in 0 until 256) {
+                sum += v.toLong() * hist[v]
+                if (v < CLIPPED) {
+                    low += v.toLong() * hist[v]
+                    lowN += hist[v]
+                }
+                acc += hist[v]
+                if (p95 < 0 && acc > at) p95 = v
+            }
+            return Meter(
+                sum.toFloat() / n, max(p95, 0).toFloat(),
+                if (lowN > 0) low.toFloat() / lowN else CLIPPED.toFloat(), lowN.toFloat() / n,
+            )
+        }
+
+        fun describe(m: Meter) = String.format(
+            Locale.US, "mean luma %.0f, p95 %.0f, %.0f%% clipped", m.mean, m.p95, 100 * (1 - m.unclipped),
+        )
 
         fun ms(ns: Long) = String.format(Locale.US, "%.2f", ns / 1e6)
     }

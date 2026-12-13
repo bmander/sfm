@@ -105,7 +105,8 @@ class MainActivity : ComponentActivity() {
     private val lensChoice by lazy { intent.getStringExtra("lens") }
     // Exposure (see Exposure.kt): `--es exposure auto|cap|manual` (default auto: the camera's own
     // AE), `--ei exposure_cap_us N` (first cap; default one flicker period), `--ei flicker_hz 50|60`
-    // (mains frequency; default: what the camera reports, else 60).
+    // (mains frequency; default: what the camera reports, else 60), `--ef exposure_gain_step X`
+    // (largest gain change per send of the manual loop; default 1.25, <= 1 for no limit).
     private val exposurePolicy by lazy {
         val s = intent.getStringExtra("exposure")
         ExposurePolicy.parse(s) ?: ExposurePolicy.AUTO.also {
@@ -118,6 +119,10 @@ class MainActivity : ComponentActivity() {
     private val flickerHz by lazy {
         intent.getIntExtra("flicker_hz", 0).takeIf { it == 50 || it == 60 }
     }
+    private val exposureGainStep by lazy {
+        intent.getFloatExtra("exposure_gain_step", ExposureLogic.DEFAULT_GAIN_STEP.toFloat()).toDouble()
+    }
+    private val meterHist = IntArray(256)  // analysis thread only
 
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
@@ -583,7 +588,7 @@ class MainActivity : ComponentActivity() {
             val sc = pin?.let { runCatching { manager.getCameraCharacteristics(it) }.getOrNull() } ?: lc
             @Suppress("UNCHECKED_CAST")
             val fps = p.settings.firstOrNull { it.request == CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE }?.value as Range<Int>?
-            ExposureControl(exposurePolicy, exposureCapNs, flickerHz).also { it.configure(lc, sc, fps) }
+            ExposureControl(exposurePolicy, exposureCapNs, flickerHz, exposureGainStep).also { it.configure(lc, sc, fps) }
         } catch (e: Exception) {
             Log.w(TAG, "exposure: cannot read camera $logicalId; auto exposure", e)
             null
@@ -747,7 +752,7 @@ class MainActivity : ComponentActivity() {
         recorder?.addMeta(m)
         sceneFlicker = m.sceneFlicker
         val ex = exposure
-        ex?.onResult(m.exposureNs, m.iso, m.sceneFlicker)?.let { u ->
+        ex?.onResult(m.tNs, m.exposureNs, m.iso, m.sceneFlicker)?.let { u ->
             if (u.resend) ui.post { if (exposure === ex) applyCameraOptions(u.log) }
         }
         if (resultsSinceBind % EXPOSURE_STATUS_RESULTS == 0) exposureStatus(m)
@@ -768,11 +773,9 @@ class MainActivity : ComponentActivity() {
                 (focusLockDiopters?.let { d -> ", ${m.focusDiopters ?: "?"} dpt for $d" } ?: "") + ")"
             else -> "FOCUS LOCK LOST (AF mode ${VioCamera.AF_NAMES[m.afMode] ?: m.afMode}, asked ${VioCamera.AF_NAMES[lockMode]})"
         }
-        val (sends, maxRatio) = ex.takeSendStats()
         Log.i(
             TAG,
-            "exposure status: ${ex.describe()}; gain-loop sends since the last status $sends (largest ISO change " +
-                "${"%.2f".format(Locale.US, maxRatio)}x); last frame exposure ${m.exposureNs?.let { ExposureControl.ms(it) } ?: "?"} ms, " +
+            "exposure status: ${ex.describe()}; since the last status: ${ex.takeStatus()}; last frame exposure ${m.exposureNs?.let { ExposureControl.ms(it) } ?: "?"} ms, " +
                 "ISO ${m.iso ?: "?"}, frame ${m.frameDurationNs?.let { ExposureControl.ms(it) } ?: "?"} ms, AE mode ${m.aeMode ?: "?"}, " +
                 "scene flicker ${m.sceneFlicker ?: "not reported"}; $lock",
         )
@@ -974,8 +977,8 @@ class MainActivity : ComponentActivity() {
         try {
             exposure?.let {
                 if (it.route != ExposureRoute.NONE) {
-                    val fm = metas.find(image.imageInfo.timestamp)
-                    it.setLuma(centreLuma(image), fm?.iso, fm?.exposureNs)
+                    val t0 = System.nanoTime()
+                    frameMeter(image, meterHist)?.let { m -> it.setMeter(image.imageInfo.timestamp, m, System.nanoTime() - t0) }
                 }
             }
             if (!scanning) return
@@ -1857,29 +1860,29 @@ class MainActivity : ComponentActivity() {
         }
 
         /**
-         * Mean of the luma plane over the middle half of the image (every 8th pixel of every 8th
-         * row), 0..255: what the exposure loop holds steady (see Exposure.kt).
+         * Brightness of the whole luma plane, every 8th pixel of every 8th row (4800 samples at
+         * 640x480), through a 256-bin histogram [hist] (overwritten): what the exposure loop meters
+         * (see ExposureLogic).
          */
-        fun centreLuma(image: ImageProxy): Float {
+        fun frameMeter(image: ImageProxy, hist: IntArray): Meter? {
             val plane = image.planes[0]
             val buf = plane.buffer
             val rs = plane.rowStride
             val ps = plane.pixelStride
-            val w = image.width
-            val h = image.height
-            var sum = 0L
+            hist.fill(0)
             var n = 0
-            var y = h / 4
-            while (y < 3 * h / 4) {
-                var x = w / 4
-                while (x < 3 * w / 4) {
-                    sum += buf.get(y * rs + x * ps).toInt() and 0xff
+            var y = 4
+            while (y < image.height) {
+                var x = 4
+                val row = y * rs
+                while (x < image.width) {
+                    hist[buf.get(row + x * ps).toInt() and 0xff]++
                     n++
                     x += 8
                 }
                 y += 8
             }
-            return if (n == 0) Float.NaN else sum.toFloat() / n
+            return ExposureLogic.meterOf(hist, n)
         }
         val IDENTITY = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 

@@ -105,7 +105,8 @@ import kotlin.math.min
  *                   max_frame_duration_ns, available AE / antibanding / scene / AE priority
  *                   modes), and the exposure setting: exposure_policy (auto | cap | manual),
  *                   exposure_route (none | priority | manual), exposure_cap_ns (first cap; 0 with
- *                   the camera's AE), exposure_cap_steps_ns, exposure_flicker_hz (50 | 60 and
+ *                   the camera's AE), exposure_cap_steps_ns, exposure_gain_step (largest gain change per send
+ *                   of the manual route, or none), exposure_flicker_hz (50 | 60 and
  *                   whether forced, from the camera, or the default), scene_flicker_at_start.
  *                   Keys without a prefix describe the camera the frames came from; "logical_"
  *                   keys the logical camera when that is a different one.

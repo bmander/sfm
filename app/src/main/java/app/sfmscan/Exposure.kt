@@ -35,11 +35,14 @@ import kotlin.math.min
  *    CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY; the app sets SENSOR_EXPOSURE_TIME,
  *    the camera's own AE picks the gain (and the frame duration, which the 30-30 fps range pins).
  *  - MANUAL (fallback, or `--es exposure manual`): AE off (MANUAL_SENSOR), fixed exposure and
- *    frame duration, and the gain from a loop on the analysis frames' mean brightness. The
+ *    frame duration, and the gain from a loop on the analysis frames' brightness (mean of the
+ *    whole frame's unclipped part, held back by the 95th percentile; see ExposureLogic). The
  *    camera's own AE runs for the first START_RESULTS results after binding (about 2/3 s, also
  *    long enough for its 50/60 Hz flicker reading), and its exposure x gain sets the first gain,
  *    so the frames do not start dark or blown out. With AE off the camera no longer reports
  *    flicker; `--ei flicker_hz` forces the choice.
+ * `--ef exposure_gain_step X` (default 1.25) limits each gain change of the MANUAL loop to a
+ * factor X (<= 1: no limit): the tracker assumes constant brightness between consecutive frames.
  * `--es exposure auto` (the default for now) leaves the camera's AE alone, as before.
  *
  * Nothing here changes what is recorded per frame: exposure_ns and iso are the capture result's
@@ -48,7 +51,7 @@ import kotlin.math.min
  * estimator to use, from frame_meta.csv.
  *
  * Thread use: [configure], [requestOptions], [scanStart], [scanStop] on the UI thread; [onResult]
- * on the camera thread, [setLuma] on the analysis thread; all guarded by `this`.
+ * on the camera thread, [setMeter] on the analysis thread; all guarded by `this`.
  */
 
 enum class ExposurePolicy { AUTO, CAP, MANUAL;
@@ -70,6 +73,8 @@ class ExposureControl(
     private val capNsRequested: Long?,
     /** 50 or 60 to force the mains frequency, or null to take it from the camera (default 60). */
     private val flickerHzForced: Int?,
+    /** MANUAL: the largest gain change per send (<= 1: none). */
+    private val maxGainStep: Double = ExposureLogic.DEFAULT_GAIN_STEP,
 ) {
     var route = ExposureRoute.NONE
         private set
@@ -125,6 +130,7 @@ class ExposureControl(
             longestNs = min(frameDurationNs, exposureRange?.upper ?: frameDurationNs),
             capFirstNs = capNsRequested,
             flickerHzForced = flickerHzForced,
+            maxGainStep = maxGainStep,
         )
     }
 
@@ -148,16 +154,20 @@ class ExposureControl(
         }
     }
 
-    /** Mean centre luma of an analysis frame and the gain / exposure its capture result reports. Analysis thread. */
+    private val meterNs = LongArray(512)
+    private var meterN = 0
+
+    /** An analysis frame's brightness ([tNs]: its sensor timestamp), and how long metering it took. Analysis thread. */
     @Synchronized
-    fun setLuma(v: Float, frameIso: Int?, frameExposureNs: Long?) {
-        logic?.setLuma(v, frameIso ?: 0, frameExposureNs ?: 0L)
+    fun setMeter(tNs: Long, m: Meter, tookNs: Long) {
+        if (meterN < meterNs.size) meterNs[meterN++] = tookNs
+        logic?.setMeter(tNs, m)
     }
 
-    /** One capture result. Camera thread. */
+    /** One capture result ([tNs]: its sensor timestamp). Camera thread. */
     @Synchronized
-    fun onResult(exposureNs: Long?, isoNow: Int?, sceneFlicker: Int?): ExposureUpdate? =
-        logic?.onResult(exposureNs, isoNow, sceneFlicker == CameraMetadata.STATISTICS_SCENE_FLICKER_50HZ)
+    fun onResult(tNs: Long, exposureNs: Long?, isoNow: Int?, sceneFlicker: Int?): ExposureUpdate? =
+        logic?.onResult(tNs, exposureNs, isoNow, sceneFlicker == CameraMetadata.STATISTICS_SCENE_FLICKER_50HZ)
 
     /** A scan starts: the cap goes to the lowest step the light allows (sent with the focus lock). UI thread. */
     @Synchronized
@@ -168,9 +178,24 @@ class ExposureControl(
         logic?.scanStop()
     }
 
-    /** Unlogged gain sends since the last call and the largest single gain change. */
+    /**
+     * For the status line, since the last call: gain sends (count, largest change, how many the
+     * per-send limit cut short), how luma and results were paired, and the metering time.
+     */
     @Synchronized
-    fun takeSendStats(): Pair<Int, Double> = logic?.takeSendStats() ?: Pair(0, 1.0)
+    fun takeStatus(): String {
+        val t = meterNs.copyOf(meterN).sorted()
+        meterN = 0
+        val time = if (t.isEmpty()) "no frames metered" else
+            String.format(Locale.US, "metering p50 %.0f us, max %.0f us over %d frames", t[t.size / 2] / 1e3, t.last() / 1e3, t.size)
+        val s = logic?.takeStats() ?: return time
+        return String.format(
+            Locale.US,
+            "gain-loop sends %d (largest ISO change %.2fx, %d cut to the %.2fx limit); metered frames paired with their " +
+                "result: %d at the frame, %d at the result, %d never; %s",
+            s.sends, s.maxRatio, s.limited, maxGainStep, s.pairedAtFrame, s.pairedAtResult, s.unpaired, time,
+        )
+    }
 
     /** One line: route, cap, mains frequency, and the gain and exposure ranges. Any thread. */
     @Synchronized
@@ -194,6 +219,7 @@ class ExposureControl(
         append("exposure_route ").append(route.name.lowercase(Locale.US)).append('\n')
         append("exposure_cap_ns ").append(l?.steps?.get(0) ?: 0).append('\n')
         append("exposure_cap_steps_ns ").append(l?.steps?.joinToString(" ") ?: "none").append('\n')
+        append("exposure_gain_step ").append(if (route == ExposureRoute.MANUAL) "$maxGainStep" else "none").append('\n')
         append("exposure_flicker_hz ").append(l?.flickerHz ?: (flickerHzForced ?: 60)).append(' ')
             .append(l?.flickerSource ?: if (flickerHzForced != null) "forced" else "default").append('\n')
     }
