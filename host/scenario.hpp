@@ -132,6 +132,8 @@ struct Options {
   // Called after finish() and waitIdle(), before anything is measured (selfcheck's dense chunk
   // checks). It may change the scanner's map: the Result then describes the changed map.
   std::function<void(sfm::Scanner&)> atEnd;
+  // Called after each frame's processFrame (selfcheck's loss-guard transform check).
+  std::function<void(sfm::Scanner&, int frame)> afterFrame;
 };
 
 const synth::Scene& scene();

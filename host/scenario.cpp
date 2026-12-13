@@ -486,6 +486,7 @@ Result run(const Spec& s, const Options& o) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     trackMs += ms;
     r.worstMs = std::max(r.worstMs, ms);
+    if (o.afterFrame) o.afterFrame(scanner, k);
     fps[k] = scanner.framePose();
     if (fps[k].frame != k) r.framePoseMismatch++;
     sfm::Status st = scanner.status();

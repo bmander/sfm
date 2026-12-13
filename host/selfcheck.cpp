@@ -538,6 +538,45 @@ int selfCheck(int argc, char** argv) {
     scenario::run(spec, o);
   }
 
+  // S2.5: the loss guard's state follows a transform of the map. A gentle run blacked out for a
+  // second after reaching Metric; halfway into the blackout a candidate pose is judged, the map is
+  // transformed (s 1.05, 10.7 deg, as in 8), and the same candidate moved with it is judged again.
+  std::printf("\n9. Loss guard across a map transform (S2.5)\n");
+  {
+    const std::string exe = argv[0];
+    const size_t slash = exe.find_last_of('/');
+    const std::string cache = (slash == std::string::npos ? std::string(".") : exe.substr(0, slash)) + "/frame-cache";
+    scenario::Spec spec;
+    spec.name = "selfcheck-guard";
+    spec.blackA = 150;
+    spec.blackB = 180;
+    scenario::Options o;
+    o.cacheDir = cache;
+    o.verbose = false;
+    scenario::ensureFrames(spec, cache, false);
+    const double sT = 1.05;
+    const cv::Matx33d RT = synth::expSO3(cv::Vec3d(0.1, -0.05, 0.15));
+    sfm::Scanner::GuardProbe pr;
+    bool probed = false;
+    o.afterFrame = [&](sfm::Scanner& sc, int k) {
+      if (k == 165 && !probed) probed = sc.testGuardAcrossTransform(sT, RT, &pr);
+    };
+    scenario::run(spec, o);
+    char what[300];
+    std::snprintf(what, sizeof what, "a loss in progress at frame 165 (%.2f s into it)", pr.lossS);
+    check(probed, what);
+    std::snprintf(what, sizeof what, "rotation innovation %.6f -> %.6f deg (sigma %.4f -> %.4f), bias measurement %.6f -> %.6f rad/s",
+                  pr.rotDeg[0], pr.rotDeg[1], pr.rotSigDeg[0], pr.rotSigDeg[1], pr.sbg[0], pr.sbg[1]);
+    check(probed && pr.rotDeg[0] > 2 && std::abs(pr.rotDeg[1] - pr.rotDeg[0]) < 1e-6 &&
+              std::abs(pr.rotSigDeg[1] - pr.rotSigDeg[0]) < 1e-9 && pr.sbg[0] > 0 && std::abs(pr.sbg[1] - pr.sbg[0]) < 1e-9,
+          what);
+    std::snprintf(what, sizeof what, "position innovation %.4f -> %.4f cm (x s: %.4f), sigma %.4f -> %.4f cm (x s: %.4f)", pr.posCm[0],
+                  pr.posCm[1], sT * pr.posCm[0], pr.posSigCm[0], pr.posSigCm[1], sT * pr.posSigCm[0]);
+    check(probed && pr.posCm[0] > 1 && std::abs(pr.posCm[1] - sT * pr.posCm[0]) < 1e-3 * pr.posCm[0] &&
+              std::abs(pr.posSigCm[1] - sT * pr.posSigCm[0]) < 1e-3 * pr.posSigCm[0],
+          what);
+  }
+
   std::printf("\nS4a revisit detector (core/revisit.hpp) on a hand-built map\n");
   {
     // 60 keyframes along x looking at a wall of points 2 m ahead: 0-29 go out, 30-59 come back

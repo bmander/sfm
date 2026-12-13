@@ -281,6 +281,11 @@ class LossGuard {
   };
   // Judges a candidate camera pose at camera time t (this frame or an earlier one of the loss).
   Verdict check(double t, const Pose& P);
+  // selfcheck: s_bg as measured at this loss's start, measured again now from the stored history.
+  double remeasureBias() const {
+    double span = 0;
+    return measureBias(t0_ - kBiasSpanS, t0_, &span);
+  }
   std::string describe(const Verdict& v) const;
 
   bool inLoss() const { return inLoss_; }
@@ -327,6 +332,11 @@ class RelocDriver {
 
   // The scanner's dead-reckoning guard (it updates it every frame); attempts must pass it.
   void setGuard(LossGuard* g) { guard_ = g; }
+
+  // The scanner moved its world frame (X' = s R X). What this driver keeps in world coordinates
+  // follows (probation's start pose, the path's last centre); map snapshots and chains of passes
+  // from before it are dropped, and an answer to a query posted before it is discarded.
+  void transformWorld(double s, const cv::Matx33d& R);
 
   void addKeyframe(int kf, double t, const cv::Mat& gray, std::vector<cv::Point2f> px, std::vector<int> ids) {
     q_.addKeyframe(kf, t, gray, std::move(px), std::move(ids));
@@ -412,6 +422,8 @@ class RelocDriver {
   };
   std::vector<ShadowPass> shPasses_;
   // Probation.
+  uint64_t epoch_ = 0, postEpoch_ = 0;  // transformWorld count; its value when the query in flight was posted
+  int nStale_ = 0;
   int probation_ = 0;
   double probT0_ = -1;
   Pose probP0_;

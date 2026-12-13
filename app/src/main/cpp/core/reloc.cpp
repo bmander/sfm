@@ -1207,8 +1207,8 @@ RelocDriver::~RelocDriver() {
   if (debug_ || nAttempts_ > 0)
     std::fprintf(stderr,
                  "global reloc: projection searches in %d of %d attempts; rejected by negative evidence %d; by dead reckoning: "
-                 "position %d, rotation %d, no prediction %d\n",
-                 nSearched_, nAttempts_, nNegative_, nDrPos_, nDrRot_, nDrNone_);
+                 "position %d, rotation %d, no prediction %d; answers dropped after a map transform %d\n",
+                 nSearched_, nAttempts_, nNegative_, nDrPos_, nDrRot_, nDrNone_, nStale_);
   if (shadow_) {
     std::fprintf(stderr,
                  "global reloc shadow: %d attempts [%.1f ms mean], %d searched; passed single checks: %d correct, %d wrong, %d between; "
@@ -1315,8 +1315,14 @@ bool RelocDriver::step(const Frame& f, const cv::Mat& gray, const std::vector<cv
     const bool dropShadow = lost && shadowQuery_;
     if ((f.idx >= collectAt_ || dropShadow) && (wait_ || q_.ready())) {
       const RelocResult r = q_.take();
-      if (shadowQuery_) handleShadow(r, f);
-      else handle(r, f, out, &accepted);
+      if (postEpoch_ != epoch_) {
+        nStale_++;  // its pose is in the world frame from before a transform
+        if (debug_) std::printf("greloc frame %d: answer to the query of frame %d dropped, the map moved since\n", f.idx, r.frame);
+      } else if (shadowQuery_) {
+        handleShadow(r, f);
+      } else {
+        handle(r, f, out, &accepted);
+      }
       qPyr_.clear();
     }
   }
@@ -1375,6 +1381,7 @@ bool RelocDriver::step(const Frame& f, const cv::Mat& gray, const std::vector<cv
   qUp_ = q.map->up;
   q.gray = gray;
   shadowQuery_ = shadow;
+  postEpoch_ = epoch_;
   qPyr_ = pyr;
   q_.post(std::move(q));
   collectAt_ = f.idx + kCollect;
@@ -1565,6 +1572,16 @@ void RelocDriver::handleShadow(const RelocResult& r, const Frame& f) {
     }
     std::printf("\n");
   }
+}
+
+void RelocDriver::transformWorld(double s, const cv::Matx33d& R) {
+  epoch_++;
+  probP0_.R = probP0_.R * R.t();
+  probP0_.t *= s;
+  lastC_ = s * (R * lastC_);
+  episodeMap_.reset();
+  chain_.clear();
+  shChain_.clear();
 }
 
 void RelocDriver::installFailed(int frame, size_t followed, size_t inliers) {

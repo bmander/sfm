@@ -1266,7 +1266,10 @@ struct Scanner::Impl {
     }
     move(curPose);
     move(pred.P);
-    if (guard) guard->transformWorld(T.R);  // S2.5
+    // S2.5: world-frame state of the relocalisations follows (see the audit in reloc.hpp).
+    if (guard) guard->transformWorld(T.R);
+    if (greloc) greloc->transformWorld(T.s, T.R);
+    for (RelocTarget& r : reloc) move(r.pose);
     lastKfCenter = T.s * (T.R * lastKfCenter);
     markDirty(true);
   }
@@ -2452,6 +2455,37 @@ void Scanner::testTransform(double s, const cv::Matx33d& R) {
     d->transformMap(T);
   }
   waitIdle();
+}
+
+bool Scanner::testGuardAcrossTransform(double s, const cv::Matx33d& R, GuardProbe* out) {
+  if (!d->vio || !d->guard) return false;
+  {
+    std::lock_guard<std::mutex> lk(d->trackMu);
+    if (!d->guard->inLoss() || d->frameT < 0) return false;
+    const double a = 3 * CV_PI / 180;
+    Pose P = d->curPose;
+    P.R = cv::Matx33d(1, 0, 0, 0, std::cos(a), -std::sin(a), 0, std::sin(a), std::cos(a)) * P.R;
+    P.t += cv::Vec3d(0.05, 0, 0);
+    auto judge = [&](int i) {
+      const LossGuard::Verdict v = d->guard->check(d->frameT, P);
+      out->lossS = v.lossS;
+      out->rotDeg[i] = v.rotDeg;
+      out->rotSigDeg[i] = v.rotSigDeg;
+      out->posCm[i] = v.posCm;
+      out->posSigCm[i] = v.posSigCm;
+      out->sbg[i] = d->guard->remeasureBias();
+    };
+    judge(0);
+    Vio::Transform T;
+    T.s = s;
+    T.R = R;
+    d->transformMap(T);
+    P.R = P.R * R.t();
+    P.t *= s;
+    judge(1);
+  }
+  waitIdle();
+  return true;
 }
 
 std::vector<Scanner::MapObservation> Scanner::mapObservations() const {

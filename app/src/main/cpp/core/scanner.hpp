@@ -320,6 +320,15 @@ class Scanner {
   // a transform does to snapshots. Needs an IMU; call after finish() and waitIdle(). Returns once
   // the new snapshot is published.
   void testTransform(double s, const cv::Matx33d& R);
+  // selfcheck (S2.5): while tracking is lost, judges a candidate pose (this frame's pose turned by
+  // 3 deg and moved 5 cm) with the loss guard, applies testTransform's transform, and judges the
+  // same candidate moved with the map. False when there is no loss in progress.
+  struct GuardProbe {
+    double lossS = -1;
+    double rotDeg[2] = {-1, -1}, rotSigDeg[2] = {-1, -1}, posCm[2] = {-1, -1}, posSigCm[2] = {-1, -1};
+    double sbg[2] = {-1, -1};  // the loss's bias measurement, from the history before and after
+  };
+  bool testGuardAcrossTransform(double s, const cv::Matx33d& R, GuardProbe* out);
   // One line on what the map snapshots cost a viewer so far (bytes to upload, map lock hold,
   // vertices copied under it); memoryReport() has it too.
   std::string viewerFeedSummary() const;
