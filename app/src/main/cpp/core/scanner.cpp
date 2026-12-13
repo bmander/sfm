@@ -21,6 +21,7 @@
 
 #include "ba.hpp"
 #include "dense.hpp"
+#include "reloc.hpp"  // S2.5
 #include "vi_ba.hpp"
 #include "vio.hpp"
 
@@ -215,6 +216,10 @@ struct Scanner::Impl {
 
   // ---- inertial, tracking thread only; null without an IMU (see vio.hpp) ----
   std::unique_ptr<Vio> vio;
+  // S2.5 whole-map relocalisation (reloc.hpp); null without an IMU or with SFM_NO_GLOBAL_RELOC.
+  // After vio: destroyed first.
+  std::unique_ptr<RelocDriver> greloc;
+  int pnpN = 0, pnpInliers = 0;  // the last estimatePose's mapped tracks and RANSAC inliers
   double frameT = -1, prevFrameT = -1;  // timestamps of this frame and the previous one
   double refT = -1;                     // and of the bootstrap reference frame
   double coastFrom = -1;                // when the pose being coasted on was last seen
@@ -331,6 +336,7 @@ struct Scanner::Impl {
     empty->points = std::make_shared<std::vector<Vertex>>();
     current = empty;
     if (cfg.imu.enabled) vio.reset(new Vio(cfg.imu));
+    if (vio && !std::getenv("SFM_NO_GLOBAL_RELOC")) greloc.reset(new RelocDriver(K, size, cfg, undistValid, vio.get()));  // S2.5
     pubThread = std::thread([this] { publishLoop(); });
     if (cfg.dense) denseThread = std::thread([this] { denseLoop(); });
   }
@@ -680,6 +686,7 @@ struct Scanner::Impl {
     refColor.release();
     detect(gray, 1);
     rememberKeyframe(gray, pyr);
+    if (greloc) greloc->addKeyframe(1, frameT, gray, reloc.back().pts, reloc.back().mps);  // S2.5
     markDirty(true);
     enqueueDense(1);
     return true;
@@ -730,6 +737,8 @@ struct Scanner::Impl {
     } catch (const cv::Exception&) {
       ok = false;
     }
+    pnpN = n;  // S2.5 (probation)
+    pnpInliers = ok ? (int)inl.size() : 0;
     static const bool dbg = std::getenv("SFM_TRACK_DEBUG") != nullptr;
     if (!ok || (int)inl.size() < std::max(12, (int)(0.3 * n))) {
       if (dbg && state == State::Tracking) {
@@ -1316,6 +1325,7 @@ struct Scanner::Impl {
                  tracks.end());
     detect(gray, id);
     rememberKeyframe(gray, pyr);
+    if (greloc) greloc->addKeyframe(id, frameT, gray, reloc.back().pts, reloc.back().mps);  // S2.5
     setLive();
     markDirty(true);
   }
@@ -1403,6 +1413,78 @@ struct Scanner::Impl {
     framesSinceKf = 0;
     onTracked();
     return true;
+  }
+
+  // S2.5: whole-map relocalisation (reloc.hpp), once per frame after the state machine. Posts and
+  // collects queries; installs a confirmed pose the way relocalizeFrom does, on probation.
+  void globalReloc(const FrameInput& in, const cv::Mat& gray, const std::vector<cv::Mat>& pyr) {
+    RelocDriver::Frame f;
+    f.idx = frameIdx;
+    f.t = frameT;
+    f.state = state;
+    f.metric = vio->metric();
+    f.canPost = !be.pending;
+    f.pose = curPose;
+    f.up = in.up;
+    auto makeMap = [&] {
+      auto m = std::make_shared<RelocMap>();
+      m->X.resize(pts.size());
+      m->bad.resize(pts.size());
+      for (size_t i = 0; i < pts.size(); i++) {
+        m->X[i] = pts[i].X;
+        m->bad[i] = pts[i].bad;
+      }
+      for (size_t k = 0; k < kfs.size(); k++) {
+        m->kfPose.push_back(kfs[k].pose);
+        m->kfTime.push_back(k < vio->kf.size() ? vio->kf[k].t : -1);
+      }
+      return m;
+    };
+    RelocDriver::Accept a;
+    if (!greloc->step(f, gray, pyr, makeMap, &a)) return;
+    // Follow the matches from the query frame into this one, starting where the query pose turned
+    // by the gyro puts their points.
+    Pose guess = a.P;
+    cv::Matx33d R;
+    if (frameT > a.t && vio->cameraRotation(a.t, frameT, &R)) {
+      const cv::Vec3d C = guess.center();
+      guess.R = R * guess.R;
+      guess.t = -(guess.R * C);
+    }
+    const size_t n = a.ids.size();
+    std::vector<cv::Point2f> cur(a.px), back(a.px);
+    for (size_t i = 0; i < n; i++) {
+      cv::Point2d uv;
+      if (project(K, guess, pts[a.ids[i]].X, uv)) cur[i] = cv::Point2f((float)uv.x, (float)uv.y);
+    }
+    std::vector<uchar> st, st2;
+    std::vector<float> err;
+    const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
+    if (n > 0) {
+      cv::calcOpticalFlowPyrLK(a.pyr, pyr, a.px, cur, st, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      cv::calcOpticalFlowPyrLK(pyr, a.pyr, cur, back, st2, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+    }
+    tracks.clear();
+    for (size_t i = 0; i < n; i++) {
+      if (!st[i] || !st2[i] || cv::norm(back[i] - a.px[i]) > cfg.fbThreshold * s || !inside(cur[i])) continue;
+      if (pts[a.ids[i]].bad) continue;
+      Track t;
+      t.px = t.kfPx = cur[i];
+      t.mp = a.ids[i];
+      tracks.push_back(std::move(t));
+    }
+    const size_t followed = tracks.size();
+    const bool posed = followed >= 30 && estimatePose();  // still Lost: minimal solves from nothing
+    if (!posed || tracks.size() < 25) {
+      greloc->installFailed(frameIdx, followed, posed ? tracks.size() : 0);
+      tracks.clear();
+      return;
+    }
+    state = State::Tracking;
+    framesSinceKf = 0;
+    vio->dropAnchor();  // stale; re-anchored when probation passes
+    setLive();
+    greloc->startProbation(frameIdx, frameT, curPose, tracks.size());
   }
 
   // ------------------------------------------------------------------ dense worker
@@ -1776,6 +1858,18 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
       m.trackKLT(kltPyr);
       const bool tracked = m.estimatePose();
       if (m.vio) m.scorePredictors(tracked);
+      if (m.greloc && m.greloc->inProbation()) {  // S2.5: no coasting, keyframes or IMU anchor yet
+        const int v = m.greloc->probationFrame(m.frameIdx, tracked, m.mappedCount(), m.pnpN, m.pnpInliers, m.frameT, m.curPose);
+        if (v < 0) {
+          m.tracks.clear();
+          m.state = State::Lost;
+        } else if (v == 0) {
+          m.setLive();
+        } else {
+          m.onTracked();
+        }
+        break;
+      }
       if (!tracked) {
         m.tracks.clear();
         m.state = m.startCoasting() ? State::Coasting : State::Lost;
@@ -1796,6 +1890,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
     case State::Finished:
       break;
   }
+  if (m.greloc) m.globalReloc(in, gray, pyr);  // S2.5
   m.prevPyr = std::move(pyr);
   m.prevTracked = m.state == State::Tracking;
   m.prevPose = m.curPose;

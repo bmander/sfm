@@ -82,6 +82,7 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
   sfm::Config cfg;
   cfg.focusDiopters = focusDiopters;
   cfg.focalLengthMm = focalLengthMm;
+  cfg.relocWait = false;  // the camera thread never waits for the relocalisation worker
   if (distortion && env->GetArrayLength(distortion) >= 5) {
     env->GetDoubleArrayRegion(distortion, 0, 5, cfg.distortion);
   }

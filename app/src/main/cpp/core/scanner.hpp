@@ -205,6 +205,11 @@ struct Config {
   // feature detection. Everything the scanner outputs (poses, points, keyframe colours, dense
   // depth) then refers to that pinhole image, not to the frames as given.
   double distortion[5] = {0, 0, 0, 0, 0};
+  // Whole-map relocalisation (with an IMU, once Metric, while Lost) runs on a worker thread. true:
+  // its answer is collected a fixed number of frames after the query, waiting if need be, so a
+  // replay is reproducible (host). false: collected at the first frame after it is ready; the
+  // tracking thread never waits (app).
+  bool relocWait = true;
   ImuConfig imu;
 };
 

@@ -272,6 +272,51 @@ bool Vio::predict(double t, Pose* P, double* posSigma) const {
   return true;
 }
 
+// ---- whole-map relocalisation ----------------------------------------------------------------
+
+bool Vio::preintegrate(double t0, double t1, ImuPreintegration* p) const {
+  if (!(t1 > t0)) return false;
+  const double a = t0 + td_, b = t1 + td_;
+  const cv::Vec3d ba = metric_ && haveAnchor_ ? anchor_.ba : !kf.empty() ? kf.back().ba : cv::Vec3d(0, 0, 0);
+  return p->integrate(samples(a, b, 0.02), a, b, cfg_, gyroBias(), ba, kPredictHoldS, 0.1);
+}
+
+bool Vio::upInCamera(double t, double window, cv::Vec3d* up, double* forceErr) const {
+  ImuPreintegration p;
+  if (!preintegrate(t - window, t, &p)) return false;
+  // dV = sum dR_k (a - ba) dt in the body frame at t - window: the mean specific force there,
+  // carried into the body frame at t by dR^T.
+  const cv::Vec3d f = p.dR().t() * (p.dV() * (1.0 / p.dt()));
+  const double n = cv::norm(f);
+  if (n < 1e-6) return false;
+  *up = cfg_.R_cam_imu * (f * (1.0 / n));
+  if (forceErr) *forceErr = std::abs(n - cv::norm(g_));
+  return true;
+}
+
+bool Vio::reanchor(double t0, const Pose& P0, double t1, const Pose& P1) {
+  if (!metric_ || kf.empty() || !(t1 > t0)) return false;
+  ImuState x0;
+  x0.t = t0 + td_;
+  bodyFromCameraPose(P0, cfg_, &x0.R, &x0.p);
+  x0.bg = kf.back().bg;
+  x0.ba = kf.back().ba;
+  ImuPreintegration pi;
+  const double tb = t1 + td_;
+  if (!pi.integrate(samples(x0.t, tb, 0.02), x0.t, tb, cfg_, x0.bg, x0.ba, 0.005, 0.1)) return false;
+  const double T = pi.dt();
+  ImuState x1 = x0;
+  x1.t = tb;
+  bodyFromCameraPose(P1, cfg_, &x1.R, &x1.p);
+  x1.v = (x1.p - x0.p - 0.5 * T * T * gNav_ - x0.R * pi.dP()) * (1 / T) + gNav_ * T + x0.R * pi.dV();
+  anchor_ = x1;
+  haveAnchor_ = true;
+  velFix_ = x1;
+  velVar_ = 2 * kPosSigma * kPosSigma / (T * T) + std::pow(0.5 * kForceSigma * T, 2);
+  if (debug_) std::printf("vio: re-anchored after relocalisation, v %.3f %.3f %.3f m/s from %.2f s\n", x1.v[0], x1.v[1], x1.v[2], T);
+  return true;
+}
+
 // ---- keyframes -------------------------------------------------------------------------------
 
 void Vio::addKeyframe(double t, const Pose& P) {

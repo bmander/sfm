@@ -1,0 +1,249 @@
+// Whole-map relocalisation (design stage S2.5): finding the camera again in any part of the map
+// after tracking has been lost, not only near the last keyframes (Scanner's own relocalisation).
+//
+// Database: at each keyframe, ORB descriptors at its mapped corners (the map's own GFTT corners,
+// so a query frame's corners, found the same way, coincide with them) with their map point ids,
+// and an 80x60 grey thumbnail. About 36 bytes per mapped corner plus 4.8 kB per keyframe.
+//
+// Query (one frame): corners on the frame and on a half-size copy, ORB at both; keyframes ranked by
+// thumbnail correlation (both brought upright with gravity) and the best few, with their temporal
+// neighbours, matched by Hamming distance with a ratio test across distinct map points, one
+// match per point; P3P RANSAC on the 2D-3D matches, a robust pose refinement, and single-attempt
+// checks (inlier count and ratio, spread over the image, gravity, plausible position and depth).
+// Then a projection search over the candidate keyframes' points adds matches for tracking; it
+// never decides acceptance. The caller confirms a pose over consecutive attempts against the IMU
+// (see Scanner) and then tracks it on probation.
+//
+// Threading: one worker thread, FIFO, owns the database. Keyframes and queries are posted from
+// the tracking thread with their own copies (or reference-counted, never-written cv::Mat headers)
+// of everything they read; a query is collected by the tracking thread. Because jobs run in
+// order, a query sees exactly the keyframes posted before it, so a replay that collects at fixed
+// frames is reproducible.
+#pragma once
+
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <opencv2/core.hpp>
+
+#include "scanner.hpp"
+#include "types.hpp"
+
+namespace sfm {
+
+// The map as a query reads it: copied on the tracking thread when the query is posted (once per
+// Lost episode: the map does not change while Lost).
+struct RelocMap {
+  std::vector<cv::Vec3d> X;  // by map point id
+  std::vector<char> bad;
+  std::vector<Pose> kfPose;  // by keyframe id
+  std::vector<double> kfTime;
+  cv::Vec3d up = cv::Vec3d(0, 0, 1);  // world up (the map is gravity-aligned: Metric)
+};
+
+struct RelocQuery {
+  int frame = -1;
+  double t = -1;
+  cv::Mat gray;                  // the frame (never written after posting)
+  cv::Vec3d upCam;               // up in camera coordinates from the IMU (unit)
+  std::shared_ptr<const RelocMap> map;
+  double excludeAfter = 1e300;   // ignore keyframes newer than this (shadow mode)
+};
+
+struct RelocResult {
+  bool done = false;
+  bool pass = false;             // all single-attempt checks passed
+  std::string why;               // first failed check, or "pass"
+  int frame = -1;
+  double t = -1;
+  Pose P;                        // world-to-camera, refined on the pre-search inliers
+  // Matches for tracking (pre-search inliers plus the projection search, at the refined pose):
+  // map point id and pixel in the query frame.
+  std::vector<int> ids;
+  std::vector<cv::Point2f> px;
+  // Diagnostics.
+  int corners = 0, candidates = 0, matches = 0, ransacInliers = 0, inliers = 0, guided = 0;
+  double inlierRatio = 0, hullPct = 0, gravityDeg = -1, searchMoveCm = -1, searchMoveDeg = -1;
+  int quadrants = 0;
+  bool plausible = false;
+  std::vector<int> topKfs;       // candidate keyframes by thumbnail rank (best first)
+  std::vector<int> voteKfs;      // keyframes holding the most inliers (best first, up to 3)
+  double ms = 0;
+};
+
+class GlobalReloc {
+ public:
+  // `valid`: pixels of the frame that hold image (undistorted frames), empty for all.
+  GlobalReloc(const Intrinsics& K, cv::Size size, const Config& cfg, const cv::Mat& valid);
+  ~GlobalReloc();
+  GlobalReloc(const GlobalReloc&) = delete;
+  GlobalReloc& operator=(const GlobalReloc&) = delete;
+
+  // A new keyframe: its image (a header of a buffer nobody writes), the pixels of its mapped
+  // corners and their point ids. Runs on the worker.
+  void addKeyframe(int kf, double t, const cv::Mat& gray, std::vector<cv::Point2f> px, std::vector<int> ids);
+
+  // Posts a query (at most one in flight).
+  void post(RelocQuery q);
+  bool busy() const;    // a query is posted and not yet taken
+  bool ready() const;   // ... and done
+  // Takes the posted query's result, waiting for it.
+  RelocResult take();
+
+  // Bytes held by the database (waits for the worker to be idle). Diagnostics.
+  size_t bytes();
+  int keyframes();
+
+  // Single-attempt thresholds, shared with the caller's log lines.
+  static constexpr int kMinInliers = 30;
+  static constexpr double kMinInlierRatio = 0.5;
+  static constexpr int kMinQuadrants = 3;
+  static constexpr double kMinHullPct = 10;
+  static constexpr double kMaxGravityDeg = 3;
+  static constexpr double kMaxSearchMoveCm = 2, kMaxSearchMoveDeg = 1;
+
+ private:
+  struct Kf {
+    int id = -1;
+    double t = -1;
+    cv::Mat thumb;  // 80x60 CV_8U
+    cv::Mat desc;   // n x 32 CV_8U
+    std::vector<int> ids;
+  };
+  void runQuery(const RelocQuery& q, RelocResult* r);
+  void postJob(std::function<void()> job);
+  void loop();
+  void waitIdle();
+
+  Intrinsics K_;
+  cv::Size size_;
+  Config cfg_;
+  double s_ = 1;
+  cv::Mat valid_;
+
+  // Worker-owned.
+  std::vector<Kf> db_;
+  // Upright, normalised thumbnails for the current map copy (cached across a Lost episode).
+  const RelocMap* thumbFor_ = nullptr;
+  std::shared_ptr<const RelocMap> thumbMapHold_;
+  std::vector<std::vector<float>> thumbs_;
+
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> jobs_;
+  bool running_ = false, stop_ = false;
+  bool posted_ = false, done_ = false;
+  RelocResult result_;
+  std::thread t_;
+};
+
+class Vio;
+
+// The tracking thread's side of whole-map relocalisation: when to post a query, the confirmation
+// of a pose over consecutive attempts against the IMU, probation, and the log. The scanner calls
+// step() once per frame after its own state machine, installs an accepted pose (it owns tracks and
+// state), then reports each probation frame.
+//
+// Timing (fixed frame offsets, so a replay is reproducible when `wait` is set; in the app a query
+// not done at its collection frame is collected at the first frame after it is, never waited for):
+//  - while Lost and Metric, a query every kEvery frames, every kEveryConfirm while an attempt
+//    that passed every single-attempt check waits for its confirmation;
+//  - collected kCollect frames after it was posted;
+//  - accepted when kConfirm consecutive attempts pass and agree with the IMU's motion between
+//    them (rotation within 2 deg pair by pair; the third position, predicted from the first two
+//    and the accelerometer, within 5 cm);
+//  - then kProbation frames of tracking, each with a pose, >= kProbationMapped mapped tracks and
+//    a PnP inlier ratio >= kProbationRatio, before keyframes and the IMU anchor resume.
+// Shadow mode (SFM_RELOC_SHADOW, diagnosis): while Tracking and Metric, a query every
+// kShadowEvery frames against the keyframes older than kShadowAgeS, compared with the tracked
+// pose and never acted on; counts are printed by the destructor.
+class RelocDriver {
+ public:
+  static constexpr int kEvery = 6, kEveryConfirm = 3, kCollect = 3, kConfirm = 3;
+  static constexpr int kProbation = 15, kProbationMapped = 100;
+  static constexpr double kProbationRatio = 0.7;
+  static constexpr double kMaxRotDeg = 2, kMaxPosM = 0.05;
+  static constexpr double kUpWindowS = 1.0, kMaxForceErr = 0.3;
+  static constexpr int kShadowEvery = 30;
+  static constexpr double kShadowAgeS = 20;
+
+  RelocDriver(const Intrinsics& K, cv::Size size, const Config& cfg, const cv::Mat& valid, Vio* vio);
+  ~RelocDriver();
+
+  void addKeyframe(int kf, double t, const cv::Mat& gray, std::vector<cv::Point2f> px, std::vector<int> ids) {
+    q_.addKeyframe(kf, t, gray, std::move(px), std::move(ids));
+  }
+
+  struct Frame {
+    int idx = -1;
+    double t = -1;
+    State state = State::Initializing;
+    bool metric = false;
+    bool canPost = false;    // the map is settled (no back end pending)
+    Pose pose;               // this frame's pose when Tracking
+    cv::Vec3d up = cv::Vec3d(0, 0, 0);  // FrameInput::up (logged only)
+  };
+  struct Accept {
+    int frame = -1;
+    double t = -1;
+    Pose P;                            // at the query frame
+    std::vector<int> ids;              // matched map points and their pixels in the query frame
+    std::vector<cv::Point2f> px;
+    std::vector<cv::Mat> pyr;          // the query frame's pyramid
+    std::vector<int> kfs;              // keyframes holding the most inliers
+  };
+  // makeMap: a copy of the map (called on the tracking thread when a query needs one).
+  bool step(const Frame& f, const cv::Mat& gray, const std::vector<cv::Mat>& pyr,
+            const std::function<std::shared_ptr<RelocMap>()>& makeMap, Accept* out);
+  // The scanner could not solve the frame from an accepted attempt.
+  void installFailed(int frame, size_t followed, size_t inliers);
+  void startProbation(int frame, double t, const Pose& P, size_t tracks);
+  bool inProbation() const { return probation_ > 0; }
+  // One tracked (or failed) frame on probation: -1 failed (back to Lost), 0 continue, 1 passed.
+  int probationFrame(int frame, bool tracked, int mapped, int pnpN, int pnpInliers, double t, const Pose& P);
+
+ private:
+  struct Attempt {
+    int frame;
+    double t;
+    Pose P;
+  };
+  // Motion between consecutive attempts against the IMU. *why: the failed test.
+  bool agrees(const std::vector<Attempt>& c, std::string* why, double* rotDeg, double* posCm) const;
+  void handle(const RelocResult& r, const Frame& f, Accept* out, bool* accepted);
+
+  GlobalReloc q_;
+  Vio* vio_;
+  bool wait_ = true, debug_ = false, shadow_ = false;
+  // In flight.
+  bool shadowQuery_ = false;
+  int collectAt_ = 0, nextPost_ = 0;
+  std::vector<cv::Mat> qPyr_;
+  Pose qTracked_;  // shadow: the tracked pose of the query frame
+  bool qRevisit_ = false;
+  cv::Vec3d qUpSensor_ = cv::Vec3d(0, 0, 0);
+  double qUpSensorDeg_ = -1;
+  std::shared_ptr<RelocMap> episodeMap_;
+  std::vector<Attempt> chain_;
+  // Probation.
+  int probation_ = 0;
+  double probT0_ = -1;
+  Pose probP0_;
+  int probFrame0_ = -1;
+  // Shadow counts: single-attempt passes and confirmed poses, correct / wrong / in between.
+  int shAttempts_ = 0, shPass_[3] = {0, 0, 0}, shConfirmed_[3] = {0, 0, 0}, shRevisit_ = 0, shRevisitPass_ = 0,
+      shRevisitConfirmed_ = 0;
+  double shMs_ = 0;
+  int shMsN_ = 0;
+  // Lost-mode counts.
+  int nAttempts_ = 0, nPass_ = 0, nAccepted_ = 0, nProbationFailed_ = 0, nProbationPassed_ = 0;
+  double msSum_ = 0, msMax_ = 0;
+};
+
+}  // namespace sfm
