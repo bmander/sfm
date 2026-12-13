@@ -875,13 +875,8 @@ bool Vio::useRefinement(Transform* T) {
       contradictions_ = 1;
       contradictFirstB_ = b;
       contradictLog_ = ls;
-      contradictPasses_ = mapperChances_;
-    } else if (b - contradictFirstB_ >= 4 &&
-               (mapperPasses_ == 0 || mapperHeld_ || mapperChances_ - contradictPasses_ >= 2 ||
-                (std::abs(std::log(lastMapperScale_)) >= 0.1 && std::log(lastMapperScale_) * ls > 0))) {
-      // With the mapper owning the map: withdrawn once it has had two passes since the
-      // contradiction and the claim still stands, or at once when its own latest pass found the
-      // same gross error (10% or more, same direction): two estimators agree the claim is wrong.
+      contradictPasses_ = mapperPasses_;
+    } else if (b - contradictFirstB_ >= 4 && (mapperPasses_ == 0 || mapperHeld_ || mapperPasses_ - contradictPasses_ >= 2)) {
       char buf[160];
       std::snprintf(buf, sizeof buf, "Metric withdrawn: the IMU says the map's scale is x%.3f (sigma %.1f%%), twice",
                     r.scale, 100 * sS);

@@ -1548,7 +1548,6 @@ struct Scanner::Impl {
     const double sm = vio->scaleSigma() > 0 && vio->scaleSigma() < 1 ? vio->scaleSigma() : 0.0;
     const double bound = std::max(0.03, 3 * std::sqrt(sm * sm + 0.02 * 0.02));
     MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply || (vio && vio->contradictions() > 0), bound);
-    if (r.solved) vio->mapperPassSeen(g.scale);
     // A change over 3% needs the next pass (more keyframes, same map) to agree within 1%.
     std::string confirm;
     if (g.pass && g.needsConfirm) {

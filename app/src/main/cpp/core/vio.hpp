@@ -168,12 +168,6 @@ class Vio {
   // The mapper's last pass was refused (unassociated revisits): while held, refinements correct
   // scale and gravity again as without the mapper.
   void setMapperHeld(bool held) { mapperHeld_ = held; }
-  // A pass went through the result gate (applied, held for confirmation or rejected) and asked
-  // to scale the map by `scale`: the mapper's chance to repair a contradicted claim.
-  void mapperPassSeen(double scale) {
-    mapperChances_++;
-    lastMapperScale_ = scale;
-  }
   // Refinements that currently contradict the Metric claim (0 or 1; see useRefinement).
   int contradictions() const { return contradictions_; }
 
@@ -248,13 +242,10 @@ class Vio {
   int contradictions_ = 0, contradictFirstB_ = -1;
   int claimB_ = -1;  // newest keyframe of the alignment that made the Metric claim
   // S4a: global passes applied so far. Once > 0 a refinement no longer transforms the map while
-  // the mapper is not held (it owns scale and gravity then); it monitors, and withdraws the
-  // Metric claim only if a contradiction outlives two further passes through the gate, or the
-  // mapper's latest pass finds the same gross error (contradictPasses_: mapperChances_ when the
-  // contradiction was raised).
+  // the mapper is not held (it owns scale and gravity then); it monitors, and withdraws the Metric claim only if a
+  // contradiction outlives two further applied passes (contradictPasses_: the count when it
+  // was raised).
   int mapperPasses_ = 0, contradictPasses_ = 0;
-  int mapperChances_ = 0;        // passes through the gate so far (mapperPassSeen)
-  double lastMapperScale_ = 1;   // the latest of them's scale change
   bool mapperHeld_ = false;
   double contradictLog_ = 0;
   bool testErrorUsed_ = false;  // ImuConfig::testScaleError applied
