@@ -49,6 +49,7 @@
 #include "calba.hpp"
 #include "dataset.hpp"
 #include "replay_hooks.hpp"
+#include "mapdump_scan.hpp"
 
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -400,6 +401,15 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   scanner.waitIdle();
   const auto snap = scanner.snapshot();
   const auto kfs = scanner.keyframePoses();
+  // SFM_DUMPMAP=PATH: the final map, keyframe states and raw IMU for mapstats / sfm_vitime.
+  mapdump::dumpIfAsked(q.name, [&] {
+    return mapdump::fromScanner(scanner, cfg, q.K, q.size, q.name, q.imu.gyro, q.imu.accel, [&](int j, sfm::Pose* P) {
+      const auto it = frameOf.find(j);
+      if (it == frameOf.end() || q.hasTruth.empty() || !q.hasTruth[it->second]) return false;
+      *P = q.truth[it->second];
+      return true;
+    });
+  });
   if (levelN[0] + levelN[1] + levelN[2] + levelN[3] > 0) {
     std::printf("live level by quarter of the frames, mean deg (up error of the map's level | of the window's gravity | "
                 "between them), true up from %s:", q.hasTruth.empty() ? "the gravity sensor" : "ground truth");

@@ -282,6 +282,18 @@ class Scanner {
   };
   std::vector<MapObservation> mapObservations() const;
 
+  // The inertial state of every keyframe (indexed as keyframePoses()), for offline evaluation
+  // (host map dumps); empty without an IMU. Read-only. Call from the thread that calls
+  // processFrame(), or after finish().
+  struct KeyframeState {
+    double t = -1;  // camera timestamp
+    cv::Vec3d v = cv::Vec3d(0, 0, 0), bg = cv::Vec3d(0, 0, 0), ba = cv::Vec3d(0, 0, 0);
+    bool hasState = false;  // v, bg, ba are estimates (Metric only)
+    int link = 0;           // to the next keyframe: 0 none, 1 pending, 2 valid, 3 broken
+    double linkT0 = 0, linkT1 = 0;  // a valid link's span on the IMU clock (t + td when it was built)
+  };
+  std::vector<KeyframeState> keyframeStates() const;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> d;

@@ -19,9 +19,23 @@ struct Scene {
   std::vector<Face> faces;
   // Distance from a point to the nearest surface.
   double distance(const cv::Vec3d& X) const;
+  // Distance along the ray C + t dir to the first face hit (as render() finds it), or -1.
+  double raycast(const cv::Vec3d& C, const cv::Vec3d& dir) const;
 };
 
 Scene makeScene(unsigned seed);
+
+// Room-scale scenes (S0 of the streaming whole-scene design): a 4 x 5 x 2.5 m room, x in
+// [-2, 2], y in [-2.5, 2.5], z in [0, 2.5], textured walls, floor and ceiling, furniture boxes.
+//  kRoom:      the room alone.
+//  kRoomBlank: plus two plain grey panels (blank-wall legs): P1 on the x = -2 wall for y in
+//              [-0.9, 0.7], P2 on the x = +2 wall for y in [0.2, 1.8], both z in [0.2, 2.3].
+//  kRoomTrap:  for false relocalisation: two identical stations, each a rug, a box and a
+//              blinds panel (periodic stripes) on the wall behind, the second the first turned
+//              180 degrees about the room's vertical axis, with identical textures; plus P1.
+// Scene ids 1-3 (0 is makeScene's desk scene).
+enum RoomVariant { kRoom = 1, kRoomBlank = 2, kRoomTrap = 3 };
+Scene makeRoomScene(int variant, unsigned seed);
 
 // Camera for frame k of n. Orbits the origin at 0.8 m, with a little hand shake. `portrait`
 // turns the sensor the way a phone held upright has it (image x points down).

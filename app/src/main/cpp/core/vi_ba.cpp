@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "vi_ba_profile.hpp"  // timers: nothing unless SFM_VIBA_PROFILE (host tool only)
 #include "vi_factors.hpp"
 
 namespace sfm {
@@ -110,6 +111,7 @@ void addFactor(Eigen::MatrixXd& H, Eigen::VectorXd& b, const std::vector<Seg>& s
 }  // namespace
 
 ViBAResult viBundleAdjust(ViBAProblem& p, int maxIterations) {
+  VIBA_CLOCK(tSetup0);
   ViBAResult res;
   const int nK = (int)p.kfs.size(), nP = (int)p.pts.size(), nO = (int)p.obs.size();
   if (nK == 0) return res;
@@ -230,8 +232,15 @@ ViBAResult viBundleAdjust(ViBAProblem& p, int maxIterations) {
   std::vector<NavState> candX;
   std::vector<cv::Vec3d> candPts;
   const double is = 1.0 / f.sigma;
+  VIBA_PROF({
+    prof_->n = n;
+    prof_->factorFlops = (double)n * n * n / 3;
+    for (int j = 0; j < nP; j++) prof_->schurProducts += 0.5 * (start[j + 1] - start[j]) * (start[j + 1] - start[j] + 1);
+    prof_->msSetup += VIBA_MS(tSetup0, std::chrono::steady_clock::now());
+  });
 
   for (int it = 0; it < maxIterations; it++) {
+    VIBA_CLOCK(tIt0);
     H.setZero();
     b.setZero();
     std::fill(Hpp.begin(), Hpp.end(), Mat3::Zero());
@@ -311,10 +320,15 @@ ViBAResult viBundleAdjust(ViBAProblem& p, int maxIterations) {
       H.block<6, 6>(poseOff[k], poseOff[k]) += Hcc[k];
       b.segment<6>(poseOff[k]) += bc[k];
     }
+    VIBA_PROF({
+      prof_->it.emplace_back();
+      prof_->it.back().msLinearize = VIBA_MS(tIt0, std::chrono::steady_clock::now());
+    });
 
     bool accepted = false;
     double gain = 0;
     for (int attempt = 0; attempt < 8 && !accepted; attempt++) {
+      VIBA_CLOCK(tA0);
       S = H;
       for (int d = 0; d < n; d++) S(d, d) = H(d, d) * (1.0 + lambda) + 1e-9;
       gv = b;
@@ -336,6 +350,11 @@ ViBAResult viBundleAdjust(ViBAProblem& p, int maxIterations) {
             S.block<6, 6>(oa, camOff[list[c]]).noalias() -= Y[a] * Hcp[list[c]].transpose();
         }
       }
+      VIBA_CLOCK(tA1);
+      VIBA_PROF({
+        prof_->it.back().msSchur += VIBA_MS(tA0, tA1);
+        prof_->it.back().attempts++;
+      });
       if (n > 0) {
         Eigen::LLT<Eigen::MatrixXd> llt(S);
         if (llt.info() != Eigen::Success) {
@@ -349,6 +368,8 @@ ViBAResult viBundleAdjust(ViBAProblem& p, int maxIterations) {
         }
       }
 
+      VIBA_CLOCK(tA2);
+      VIBA_PROF(prof_->it.back().msFactor += VIBA_MS(tA1, tA2));
       candX = X;
       for (int k = 0; k < nK; k++) {
         Vec15 d = Vec15::Zero();
@@ -369,7 +390,10 @@ ViBAResult viBundleAdjust(ViBAProblem& p, int maxIterations) {
         candPts[j] -= toCv(Vec3(Hinv[j] * v));
       }
 
+      VIBA_CLOCK(tA3);
+      VIBA_PROF(prof_->it.back().msUpdate += VIBA_MS(tA2, tA3));
       const Costs next = evalCost(p, f, candX, candRwg, candPts);
+      VIBA_PROF(prof_->it.back().msCost += VIBA_MS(tA3, std::chrono::steady_clock::now()));
       if (next.total() < cur.total()) {
         gain = (cur.total() - next.total()) / std::max(cur.total(), 1e-12);
         cur = next;
@@ -383,11 +407,13 @@ ViBAResult viBundleAdjust(ViBAProblem& p, int maxIterations) {
       }
     }
     res.iterations = it + 1;
+    VIBA_PROF(prof_->it.back().cost = cur.total());
     // Stricter than ba.cpp's 1e-4: the inertial cost is orders of magnitude smaller than the
     // reprojection cost, so a relative test that loose can stop before the IMU terms settle.
     if (!accepted || gain < 1e-5) break;
   }
 
+  VIBA_CLOCK(tF0);
   for (int k = 0; k < nK; k++) {
     ViKeyframe& kf = p.kfs[k];
     kf.pose = cameraPoseFromBody(toCv(X[k].R), toCv(X[k].p), p.imu);
@@ -408,6 +434,7 @@ ViBAResult viBundleAdjust(ViBAProblem& p, int maxIterations) {
   res.imuCost = cur.imu;
   res.biasCost = cur.bias;
   res.priorCost = cur.prior;
+  VIBA_PROF(prof_->msFinal += VIBA_MS(tF0, std::chrono::steady_clock::now()));
   return res;
 }
 

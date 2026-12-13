@@ -46,7 +46,128 @@ cv::Matx33d lookAt(const cv::Vec3d& C, const cv::Vec3d& target, double roll, boo
 
 cv::Vec3d onCircle(double r, double th, double h) { return cv::Vec3d(r * std::cos(th), r * std::sin(th), h); }
 
+// Room paths as a list of keys: the camera centre and the point it looks at, at given times.
+// Between two keys both move along the straight line with a septic smoothstep in time, so the
+// path is C3 and comes to rest at every key: a person sweeping side to side, walking from one
+// place to another, or holding a view (two keys with the same values).
+struct Key {
+  double t;
+  cv::Vec3d C, target;
+};
+
+// Corner A (x = -2, y = -2.5): side-to-side sweeps from about 1.5 m, starting at t0, for
+// `dur` seconds, each sweep `per` seconds.
+void sweep(std::vector<Key>& k, double t0, double dur, const cv::Vec3d& c0, const cv::Vec3d& c1,
+           const cv::Vec3d& tg0, const cv::Vec3d& tg1, double per) {
+  const int n = std::max(1, (int)std::lround(dur / per));
+  for (int i = 0; i <= n; i++) {
+    const bool odd = i % 2;
+    k.push_back({t0 + dur * i / n, odd ? c1 : c0, odd ? tg1 : tg0});
+  }
+}
+
+const cv::Vec3d kAc0(-0.6, -1.1, 1.45), kAc1(-1.2, -1.5, 1.3), kAt0(-1.6, -2.3, 0.8), kAt1(-1.9, -1.9, 1.0);
+// The far side (y = +2.5): sofa and the far wall.
+const cv::Vec3d kFc0(-0.8, 0.9, 1.4), kFc1(1.0, 1.0, 1.5), kFt0(-0.6, 2.5, 0.7), kFt1(1.1, 2.5, 0.9);
+// In front of the plain panels (0.45 m away) and looking at them.
+const cv::Vec3d kP1c(-1.54, -0.1, 1.25), kP1t(-2.0, -0.1, 1.2), kP2c(1.54, 1.0, 1.25), kP2t(2.0, 1.0, 1.2);
+// Trap station 1 (rug, box and blinds at the y = -2.5 wall, x about -1); station 2 = -(x, y).
+const cv::Vec3d kS1c0(-1.35, -0.75, 1.3), kS1c1(-0.65, -0.8, 1.35), kS1t0(-1.05, -2.1, 0.5), kS1t1(-0.95, -2.1, 0.6);
+const cv::Vec3d kB1t(-1.0, -2.5, 1.3);  // the blinds' centre
+cv::Vec3d turned(const cv::Vec3d& v) { return cv::Vec3d(-v[0], -v[1], v[2]); }
+
+std::vector<Key> roomKeys(Profile p) {
+  std::vector<Key> k;
+  switch (p) {
+    case Profile::Excursion:
+      sweep(k, 0, 20, kAc0, kAc1, kAt0, kAt1, 4);
+      sweep(k, 26, 60, kFc0, kFc1, kFt0, kFt1, 5);
+      sweep(k, 92, 18, kAc0, kAc1, kAt0, kAt1, 4);
+      break;
+    case Profile::Pans: {
+      // 1.6 m from the y = +2.5 wall, panning over it with a little sideways step.
+      for (int i = 0; i <= 10; i++) {
+        const double sg = i % 2 ? 1 : -1;
+        k.push_back({6.0 * i, cv::Vec3d(0.35 * sg, 0.9, 1.4), cv::Vec3d(1.5 * sg, 2.5, 1.1 + 0.15 * sg)});
+      }
+      break;
+    }
+    case Profile::BlankReturn:
+      sweep(k, 0, 20, kAc0, kAc1, kAt0, kAt1, 4);
+      k.push_back({23, kP1c, kP1t});
+      k.push_back({28, kP1c + cv::Vec3d(0, 0.1, 0.05), kP1t + cv::Vec3d(0, 0.1, 0)});
+      k.push_back({33, kP1c, kP1t});
+      sweep(k, 36, 14, kAc0, kAc1, kAt0, kAt1, 3.5);
+      break;
+    case Profile::BlankFar:
+      sweep(k, 0, 20, kAc0, kAc1, kAt0, kAt1, 4);
+      sweep(k, 26, 60, kFc0, kFc1, kFt0, kFt1, 5);
+      k.push_back({89, kP2c, kP2t});
+      k.push_back({94, kP2c + cv::Vec3d(0, -0.1, 0.05), kP2t + cv::Vec3d(0, -0.1, 0)});
+      k.push_back({99, kP2c, kP2t});
+      sweep(k, 106, 14, kAc0, kAc1, kAt0, kAt1, 3.5);
+      break;
+    case Profile::Trap:
+    case Profile::TrapBlinds:
+      sweep(k, 0, 18, kS1c0, kS1c1, kS1t0, kS1t1, 3.6);
+      k.push_back({21, kP1c, kP1t});
+      k.push_back({26, kP1c + cv::Vec3d(0, 0.1, 0.05), kP1t + cv::Vec3d(0, 0.1, 0)});
+      k.push_back({31, kP1c, kP1t});
+      if (p == Profile::Trap) {
+        sweep(k, 37, 18, turned(kS1c0), turned(kS1c1), turned(kS1t0), turned(kS1t1), 3.6);
+      } else {
+        // Close to station 2's blinds, looking only at them (no box, no rug in view).
+        const cv::Vec3d c0(0.75, 1.75, 1.35), c1(1.25, 1.75, 1.4), t0(0.8, 2.5, 1.35), t1(1.2, 2.5, 1.4);
+        sweep(k, 37, 18, c0, c1, t0, t1, 3.6);
+      }
+      break;
+    default:
+      break;
+  }
+  return k;
+}
+
+void keyedCamera(const std::vector<Key>& k, double s, cv::Vec3d& C, cv::Vec3d& target) {
+  if (s <= k.front().t) {
+    C = k.front().C;
+    target = k.front().target;
+    return;
+  }
+  for (size_t i = 0; i + 1 < k.size(); i++)
+    if (s < k[i + 1].t) {
+      const double u = step7((s - k[i].t) / (k[i + 1].t - k[i].t));
+      C = k[i].C + u * (k[i + 1].C - k[i].C);
+      target = k[i].target + u * (k[i + 1].target - k[i].target);
+      return;
+    }
+  C = k.back().C;
+  target = k.back().target;
+}
+
 }  // namespace
+
+bool roomProfile(Profile p) {
+  switch (p) {
+    case Profile::RoomLoop:
+    case Profile::Excursion:
+    case Profile::Pans:
+    case Profile::BlankReturn:
+    case Profile::BlankFar:
+    case Profile::Trap:
+    case Profile::TrapBlinds: return true;
+    default: return false;
+  }
+}
+
+bool blankLeg(Profile p, double* a, double* b) {
+  switch (p) {
+    case Profile::BlankReturn: *a = 23; *b = 33; return true;
+    case Profile::BlankFar: *a = 89; *b = 99; return true;
+    case Profile::Trap:
+    case Profile::TrapBlinds: *a = 21; *b = 31; return true;
+    default: return false;
+  }
+}
 
 const char* profileName(Profile p) {
   switch (p) {
@@ -56,13 +177,21 @@ const char* profileName(Profile p) {
     case Profile::Walk: return "walk";
     case Profile::RotateFirst: return "rotfirst";
     case Profile::StillStart: return "still";
+    case Profile::RoomLoop: return "roomloop";
+    case Profile::Excursion: return "excursion";
+    case Profile::Pans: return "pans";
+    case Profile::BlankReturn: return "blank-return";
+    case Profile::BlankFar: return "blank-far";
+    case Profile::Trap: return "trap";
+    case Profile::TrapBlinds: return "trap-blinds";
   }
   return "?";
 }
 
 bool parseProfile(const std::string& s, Profile& p) {
   for (Profile q : {Profile::Legacy, Profile::Gentle, Profile::Energetic, Profile::Walk,
-                    Profile::RotateFirst, Profile::StillStart})
+                    Profile::RotateFirst, Profile::StillStart, Profile::RoomLoop, Profile::Excursion,
+                    Profile::Pans, Profile::BlankReturn, Profile::BlankFar, Profile::Trap, Profile::TrapBlinds})
     if (s == profileName(q)) {
       p = q;
       return true;
@@ -205,6 +334,23 @@ void Trajectory::camera(double s, cv::Matx33d& R_wc, cv::Vec3d& C) const {
       for (const Turn& q : turns) flick += q.deg * kDeg * bump((s - q.t) / 0.6 + 0.5) * q.axis;
       break;
     }
+    default:  // room profiles, below
+      break;
+  }
+  if (roomProfile(p_.profile)) {
+    if (p_.profile == Profile::RoomLoop) {
+      // An ellipse 0.8 m in from the walls (semi-axes 1.2 and 1.7 m), twice round in T,
+      // looking at a point that leads the room's centre a little towards the far side.
+      const double th = -0.5 * kPi + 4 * kPi * s / T;
+      C = cv::Vec3d(1.2 * std::cos(th), 1.7 * std::sin(th), 1.4 + 0.08 * std::sin(0.6 * s));
+      target = cv::Vec3d(-0.5 * std::cos(th), -0.7 * std::sin(th), 0.9 + 0.1 * std::sin(0.45 * s + 1));
+    } else {
+      static const std::vector<Key> keys[] = {roomKeys(Profile::Excursion), roomKeys(Profile::Pans),
+                                              roomKeys(Profile::BlankReturn), roomKeys(Profile::BlankFar),
+                                              roomKeys(Profile::Trap), roomKeys(Profile::TrapBlinds)};
+      keyedCamera(keys[(int)p_.profile - (int)Profile::Excursion], s, C, target);
+    }
+    roll = 0.03 * std::sin(0.5 * s + 0.7);
   }
   C += gain * handAt(s);
   R_wc = lookAt(C, target, roll, portrait) * expSO3(gain * swayAt(s) + flick);

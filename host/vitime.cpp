@@ -1,0 +1,375 @@
+// sfm_vitime: the visual-inertial bundle adjustment run on a map dump (mapdump.hpp) as one
+// problem, timed per phase (S0 of the streaming whole-scene design, part 3c).
+//
+//   sfm_vitime DUMP [--solver dense|sparse|both] [--iters N | --converge] [--prefix N]
+//                   [--window W] [--links valid|all] [--link-td final|built] [--no-gravity]
+//                   [--check]
+//
+// Problem (default "full"): every keyframe of the dump (or the first N with --prefix), the first
+// one's pose fixed (the gauge), gravity's direction estimated (--no-gravity: fixed at -z), all
+// map points and observations, one IMU factor per keyframe link that was valid in the run,
+// re-integrated from the dump's raw IMU at the final time offset (--link-td built: at the time
+// offset each link was built with; --links all: every consecutive pair the samples cover).
+// Velocities and biases start from the dump's states (keyframes without one: velocity from the
+// neighbouring positions, biases from the nearest keyframe with a state). Settings (Huber,
+// pixel sigma, noise densities) are the scanner's, from the dump.
+// --window W instead builds the scanner's own local problem at the last keyframe (buildViBA in
+// scanner.cpp): the newest W keyframes free, the one before joining with its pose fixed when
+// linked, older ones (2W back) anchoring points, a bias prior on the first inertial keyframe.
+//
+// Solvers: dense is vi_ba.cpp's viBundleAdjust (n x n system, Eigen::LLT), sparse is
+// vi_ba_sparse.cpp (block Schur complement, SimplicialLLT with AMD). Both are compiled here with
+// SFM_VIBA_PROFILE, so the tool prints per-iteration times of each phase and the flop counts.
+// --iters N runs the solver once with up to N iterations (its own stop rule: relative gain
+// < 1e-5); --converge calls it for one iteration at a time (damping restarts at 1e-3 each call)
+// until the relative cost change is below 1e-6, no step is accepted, or 50 iterations.
+// --check runs both solvers from the same start, 1 and then 5 iterations, and prints the
+// largest differences of the results (step equivalence).
+//
+// Times depend on the machine's load: the 1-minute load average is printed with them.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "imu.hpp"
+#include "mapdump.hpp"
+#include "vi_ba.hpp"
+#include "vi_ba_profile.hpp"
+#include "vi_ba_sparse.hpp"
+
+namespace {
+
+struct Options {
+  std::string solver = "sparse";
+  int iters = 10;
+  bool converge = false;
+  int prefix = -1, window = -1;
+  bool allLinks = false, builtTd = false, gravity = true, check = false;
+};
+
+double load1() {
+  double l[3] = {-1, -1, -1};
+  getloadavg(l, 3);
+  return l[0];
+}
+
+double angleDeg(const cv::Matx33d& R) {
+  return std::acos(std::max(-1.0, std::min(1.0, (cv::trace(R) - 1) / 2))) * 180 / CV_PI;
+}
+
+// Similarity scale of `b` against `a` (least squares, Umeyama): how much b's spread is a's.
+double simScale(const std::vector<cv::Vec3d>& a, const std::vector<cv::Vec3d>& b) {
+  const int n = (int)a.size();
+  cv::Vec3d ma(0, 0, 0), mb(0, 0, 0);
+  for (int i = 0; i < n; i++) {
+    ma += a[i];
+    mb += b[i];
+  }
+  ma *= 1.0 / n;
+  mb *= 1.0 / n;
+  cv::Matx33d C = cv::Matx33d::zeros();
+  double var = 0;
+  for (int i = 0; i < n; i++) {
+    C += (b[i] - mb) * (a[i] - ma).t();
+    var += (a[i] - ma).dot(a[i] - ma);
+  }
+  cv::Mat w, u, vt;
+  cv::SVD::compute(cv::Mat(C), w, u, vt);
+  const double d = cv::determinant(cv::Mat(u)) * cv::determinant(cv::Mat(vt)) < 0 ? -1 : 1;
+  return (w.at<double>(0) + w.at<double>(1) + d * w.at<double>(2)) / var;
+}
+
+struct Built {
+  sfm::ViBAProblem p;
+  std::vector<int> kfOf;  // problem keyframe -> dump keyframe
+  int links = 0, linksFailed = 0;
+};
+
+bool build(const mapdump::Dump& d, const Options& o, Built& B) {
+  sfm::ViBAProblem& p = B.p;
+  p = sfm::ViBAProblem();
+  p.K = d.K;
+  p.imu.enabled = true;
+  p.imu.R_cam_imu = d.R_cam_imu;
+  p.imu.p_cam_imu = d.p_cam_imu;
+  p.imu.gyroNoise = d.gyroNoise;
+  p.imu.accelNoise = d.accelNoise;
+  p.imu.gyroBiasWalk = d.gyroBiasWalk;
+  p.imu.accelBiasWalk = d.accelBiasWalk;
+  p.imu.gravity = d.gravity;
+  p.imu.timeOffset = d.td;
+  p.gravity = cv::Vec3d(0, 0, -d.gravity);
+  p.huber = d.huberPx;
+  p.pixelSigma = d.pixelSigma;
+  p.refineGravity = o.gravity;
+  sfm::ImuBuffer buf;
+  for (const auto& s : d.gyro) buf.addGyro(s.t, s.v);
+  for (const auto& s : d.accel) buf.addAccel(s.t, s.v);
+  const int K = o.prefix > 0 ? std::min(o.prefix, (int)d.kfs.size()) : (int)d.kfs.size();
+  std::vector<int> camOf(K, -1);
+  // Nearest keyframe with a state, for the biases of those without one.
+  auto nearestState = [&](int k) {
+    for (int r = 0; r < K; r++) {
+      if (k - r >= 0 && d.kfs[k - r].hasState) return k - r;
+      if (k + r < K && d.kfs[k + r].hasState) return k + r;
+    }
+    return -1;
+  };
+  auto linkOk = [&](int k) { return k + 1 < K && (o.allLinks || d.kfs[k].link == 2); };
+  int first = 0, w0 = 0, oldest = 0, a0 = 0;
+  std::vector<char> seen(K, 1);
+  std::vector<char> usePt(d.pts.size(), 1);
+  if (o.window > 0) {
+    // As buildViBA (scanner.cpp).
+    w0 = std::max(0, K - o.window);
+    oldest = w0 - 2 * o.window;
+    a0 = w0 > 0 && d.kfs[w0 - 1].link == 2 && d.kfs[w0 - 1].hasState ? w0 - 1 : w0;
+    std::fill(seen.begin(), seen.end(), 0);
+    for (size_t i = 0; i < d.pts.size(); i++) {
+      bool inWin = false;
+      for (int k : d.pts[i].kf) inWin = inWin || (k >= w0 && k < K);
+      usePt[i] = inWin;
+      if (inWin)
+        for (int k : d.pts[i].kf)
+          if (k >= oldest && k < K) seen[k] = 1;
+    }
+    for (int k = std::max(0, oldest); k < a0; k++) {
+      if (!seen[k]) continue;
+      sfm::ViKeyframe f;
+      f.t = d.kfs[k].t;
+      f.pose = d.kfs[k].pose;
+      f.poseFixed = f.speedBiasFixed = true;
+      f.inertial = false;
+      camOf[k] = (int)p.kfs.size();
+      B.kfOf.push_back(k);
+      p.kfs.push_back(f);
+    }
+    first = (int)p.kfs.size();
+  }
+  const int kStart = o.window > 0 ? a0 : 0;
+  for (int k = kStart; k < K; k++) {
+    const mapdump::Keyframe& r = d.kfs[k];
+    sfm::ViKeyframe f;
+    f.t = r.t;
+    f.pose = r.pose;
+    if (r.hasState) {
+      f.v = r.v;
+      f.bg = r.bg;
+      f.ba = r.ba;
+    } else {
+      const int s = nearestState(k);
+      if (s >= 0) {
+        f.bg = d.kfs[s].bg;
+        f.ba = d.kfs[s].ba;
+      }
+      const int a = std::max(0, k - 1), b = std::min(K - 1, k + 1);
+      if (b > a && d.kfs[b].t > d.kfs[a].t)
+        f.v = (d.kfs[b].pose.center() - d.kfs[a].pose.center()) * (1.0 / (d.kfs[b].t - d.kfs[a].t));
+    }
+    const bool linked = (k > kStart && linkOk(k - 1)) || linkOk(k);
+    if (o.window > 0) {
+      f.poseFixed = k < w0 || k == 0;
+      f.speedBiasFixed = !r.hasState || !linked;
+    } else {
+      f.poseFixed = k == 0;
+      f.speedBiasFixed = !linked;
+    }
+    camOf[k] = (int)p.kfs.size();
+    B.kfOf.push_back(k);
+    p.kfs.push_back(f);
+  }
+  p.preint.resize(p.kfs.size() - 1);
+  for (int k = kStart; k + 1 < K; k++) {
+    if (!linkOk(k)) continue;
+    double t0 = d.kfs[k].t + d.td, t1 = d.kfs[k + 1].t + d.td;
+    if (o.builtTd && d.kfs[k].link == 2) {
+      t0 = d.kfs[k].linkT0;
+      t1 = d.kfs[k].linkT1;
+    }
+    if (t1 - t0 > 2.5) continue;  // kMaxLinkS
+    sfm::ImuPreintegration& pre = p.preint[camOf[k]];
+    const sfm::ViKeyframe& f = p.kfs[camOf[k]];
+    if (pre.integrate(buf.samples(t0, t1, 0.02), t0, t1, p.imu, f.bg, f.ba, 0.01, 0.05)) B.links++;
+    else B.linksFailed++;
+  }
+  if (o.window > 0)
+    p.priors.push_back(sfm::ViPrior::biases(first, p.kfs[first].bg, p.kfs[first].ba, 1e-3, 0.02));
+  for (size_t i = 0; i < d.pts.size(); i++) {
+    if (!usePt[i]) continue;
+    const mapdump::Point& m = d.pts[i];
+    int nObs = 0;
+    for (int k : m.kf) nObs += k < K && (o.window > 0 ? k >= oldest : true) && camOf[k] >= 0;
+    if (nObs < 2) continue;
+    const int j = (int)p.pts.size();
+    p.pts.push_back(m.X);
+    for (size_t q = 0; q < m.kf.size(); q++) {
+      const int k = m.kf[q];
+      if (k < K && (o.window > 0 ? k >= oldest : true) && camOf[k] >= 0)
+        p.obs.push_back({camOf[k], j, cv::Point2d(m.px[q])});
+    }
+  }
+  return !p.kfs.empty();
+}
+
+typedef sfm::ViBAResult (*Solver)(sfm::ViBAProblem&, int);
+
+struct RunOut {
+  sfm::ViBAProfile prof;
+  sfm::ViBAResult last;
+  double wallMs = 0, firstCost = 0;
+  int iterations = 0;
+  std::string stop;
+};
+
+RunOut solve(Solver fn, sfm::ViBAProblem& p, const Options& o) {
+  RunOut out;
+  sfm::viBAProfile() = &out.prof;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!o.converge) {
+    out.last = fn(p, o.iters);
+    out.firstCost = out.last.initialCost;
+    out.iterations = out.last.iterations;
+    out.stop = out.iterations >= o.iters ? "iteration cap" : "solver's own stop (gain < 1e-5 or no step)";
+  } else {
+    double prev = -1;
+    for (int it = 0; it < 50; it++) {
+      out.last = fn(p, 1);
+      if (it == 0) out.firstCost = out.last.initialCost;
+      out.iterations++;
+      const double c0 = out.last.initialCost, c1 = out.last.finalCost;
+      prev = c1;
+      if (!(c1 < c0)) {
+        out.stop = "no step accepted";
+        break;
+      }
+      if ((c0 - c1) / std::max(c0, 1e-12) < 1e-6) {
+        out.stop = "relative cost change < 1e-6";
+        break;
+      }
+    }
+    if (out.stop.empty()) out.stop = "50 iterations";
+    (void)prev;
+  }
+  out.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  sfm::viBAProfile() = nullptr;
+  return out;
+}
+
+void report(const char* name, const RunOut& r, const sfm::ViBAProblem& p, double loadBefore) {
+  const sfm::ViBAProfile& f = r.prof;
+  std::printf("\n[%s] n = %d unknowns in the reduced system, %zu keyframes, %zu points, %zu observations\n", name, f.n,
+              p.kfs.size(), p.pts.size(), p.obs.size());
+  std::printf("flops: Schur build %.3g (%.3g 6x3x6 block products at 216), factorisation %.3g%s\n", 216 * f.schurProducts,
+              f.schurProducts, f.factorFlops,
+              f.nnzL ? "" : " (dense n^3/3)");
+  if (f.nnzL) std::printf("sparse: nnz(S lower) %ld, nnz(L) %ld (%.1f MB)\n", f.nnzS, f.nnzL, f.nnzL * 12 / 1e6);
+  std::printf("cost %.6g -> %.6g (reproj %.6g imu %.6g bias %.6g prior %.6g), %d iterations, stop: %s\n", r.firstCost,
+              r.last.finalCost, r.last.reprojCost, r.last.imuCost, r.last.biasCost, r.last.priorCost, r.iterations,
+              r.stop.c_str());
+  std::printf("times (ms; load average %.1f before, %.1f after): setup %.1f, final %.1f, wall %.0f\n", loadBefore, load1(),
+              f.msSetup, f.msFinal, r.wallMs);
+  std::printf("  it  attempts  linearize     schur    factor    update      cost   total   cost after\n");
+  double prev = r.firstCost;
+  bool mono = true;
+  for (size_t i = 0; i < f.it.size(); i++) {
+    const sfm::ViBAProfileIter& q = f.it[i];
+    std::printf("  %2zu  %8d %10.1f %9.1f %9.1f %9.1f %9.1f %7.0f   %.8g\n", i + 1, q.attempts, q.msLinearize, q.msSchur,
+                q.msFactor, q.msUpdate, q.msCost, q.msLinearize + q.msSchur + q.msFactor + q.msUpdate + q.msCost, q.cost);
+    mono = mono && q.cost <= prev;
+    prev = q.cost;
+  }
+  std::printf("cost %s every iteration\n", mono ? "non-increasing" : "INCREASED in some iteration");
+}
+
+void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& after) {
+  std::vector<cv::Vec3d> a, b;
+  double rot = 0;
+  for (size_t i = 0; i < after.kfs.size(); i++) {
+    const int k = B.kfOf[i];
+    a.push_back(d.kfs[k].pose.center());
+    b.push_back(after.kfs[i].pose.center());
+    rot = std::max(rot, angleDeg(after.kfs[i].pose.R * d.kfs[k].pose.R.t()));
+  }
+  double mv = 0;
+  for (size_t i = 0; i < a.size(); i++) mv = std::max(mv, cv::norm(a[i] - b[i]));
+  const cv::Vec3d g = after.gravity;
+  const double tilt = std::acos(std::max(-1.0, std::min(1.0, -g[2] / cv::norm(g)))) * 180 / CV_PI;
+  std::printf("oracle: keyframe centres after / before, similarity scale %.5f (%+.3f%%); gravity tilt from the map's -z "
+              "%.3f deg; largest keyframe move %.3f, rotation %.3f deg\n",
+              simScale(a, b), 100 * (simScale(a, b) - 1), tilt, mv, rot);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Options o;
+  std::string path;
+  for (int i = 1; i < argc; i++) {
+    const std::string a = argv[i];
+    auto next = [&] { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
+    if (a == "--solver") o.solver = next();
+    else if (a == "--iters") o.iters = std::atoi(next().c_str());
+    else if (a == "--converge") o.converge = true;
+    else if (a == "--prefix") o.prefix = std::atoi(next().c_str());
+    else if (a == "--window") o.window = std::atoi(next().c_str());
+    else if (a == "--links") o.allLinks = next() == "all";
+    else if (a == "--link-td") o.builtTd = next() == "built";
+    else if (a == "--no-gravity") o.gravity = false;
+    else if (a == "--check") o.check = true;
+    else if (a[0] != '-' && path.empty()) path = a;
+    else {
+      std::fprintf(stderr, "unknown option %s\n", a.c_str());
+      return 2;
+    }
+  }
+  mapdump::Dump d;
+  std::string err;
+  if (path.empty() || !mapdump::load(path, d, &err)) {
+    std::fprintf(stderr, "usage: sfm_vitime DUMP [options] (%s)\n", err.c_str());
+    return 2;
+  }
+  if (!d.metric) std::printf("warning: the map is not metric; the IMU factors will fight its scale\n");
+  Built B;
+  if (!build(d, o, B)) {
+    std::fprintf(stderr, "empty problem\n");
+    return 2;
+  }
+  std::printf("%s: %s problem, %zu keyframes (%s), %zu points, %zu observations, %d IMU links (%d failed to "
+              "integrate), td %.2f ms (%s), gravity %s\n",
+              d.name.c_str(), o.window > 0 ? "window" : "full", B.p.kfs.size(),
+              o.prefix > 0 ? ("first " + std::to_string(o.prefix)).c_str() : "all", B.p.pts.size(), B.p.obs.size(),
+              B.links, B.linksFailed, 1e3 * d.td, o.builtTd ? "as each link was built" : "final", o.gravity ? "estimated" : "fixed");
+  if (o.check) {
+    for (int its : {1, 5}) {
+      sfm::ViBAProblem pd = B.p, ps = B.p;
+      const sfm::ViBAResult rd = sfm::viBundleAdjust(pd, its), rs = sfm::viBundleAdjustSparse(ps, its);
+      double dt = 0, dr = 0, dp = 0, dv = 0, scaleP = 0;
+      for (size_t k = 0; k < pd.kfs.size(); k++) {
+        dt = std::max(dt, cv::norm(pd.kfs[k].pose.t - ps.kfs[k].pose.t));
+        dr = std::max(dr, angleDeg(pd.kfs[k].pose.R * ps.kfs[k].pose.R.t()));
+        dv = std::max(dv, cv::norm(pd.kfs[k].v - ps.kfs[k].v));
+        scaleP = std::max(scaleP, cv::norm(pd.kfs[k].pose.t - B.p.kfs[k].pose.t));
+      }
+      for (size_t j = 0; j < pd.pts.size(); j++) dp = std::max(dp, cv::norm(pd.pts[j] - ps.pts[j]));
+      std::printf("check, %d iteration(s): dense cost %.10g -> %.10g (%d it), sparse %.10g -> %.10g (%d it); largest "
+                  "difference: pose t %.3g, rotation %.3g deg, velocity %.3g, point %.3g (largest pose move %.3g); "
+                  "gravity %.3g\n",
+                  its, rd.initialCost, rd.finalCost, rd.iterations, rs.initialCost, rs.finalCost, rs.iterations, dt, dr, dv,
+                  dp, scaleP, cv::norm(pd.gravity - ps.gravity));
+    }
+    return 0;
+  }
+  for (const char* which : {"dense", "sparse"}) {
+    if (o.solver != which && o.solver != "both") continue;
+    sfm::ViBAProblem p = B.p;
+    const double l0 = load1();
+    const RunOut r = solve(std::string(which) == "dense" ? &sfm::viBundleAdjust : &sfm::viBundleAdjustSparse, p, o);
+    report(which, r, p, l0);
+    if (o.window <= 0) oracle(d, B, p);
+  }
+  return 0;
+}

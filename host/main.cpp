@@ -8,6 +8,7 @@
 //   sfm_host euroc DIR [options]    a EuRoC MAV sequence (ASL format) against its ground truth
 //   sfm_host vicheck DIR [options]  frame-by-frame visual rotation vs gyro, gravity (vicheck.cpp)
 //   sfm_host measure DATASET PICKS  tape-measured lengths against the reconstruction (measure.cpp)
+//   sfm_host mapstats DUMP          statistics of a map dump (SFM_DUMPMAP; mapstats.cpp)
 //
 // Synthetic run options:
 //   --out DIR          cloud.ply, view_side.png, view_top.png, trajectory_est/true.txt
@@ -42,9 +43,19 @@
 //   --record DIR       the run as a phone-format dataset (calib.txt, frames.csv, ...) plus truth.txt
 //   --raw-frames       feed the rendered pixels directly (no JPEG round trip, no cache), as the
 //                      old harness did
+//   --scene N          0 the desk scene (default); 1 room, 2 room with plain panels, 3 room trap
+//                      (synth::makeRoomScene; use with the room profiles: roomloop, excursion, pans,
+//                      blank-return, blank-far, trap, trap-blinds)
+//   --accel-bias X,Y,Z added to every accelerometer sample (m/s^2, body axes)
+//   --peek T,T,...     write the true view at these times as peek_T.png into --out and exit
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+
+#include <sstream>
+#include <vector>
+
+#include <opencv2/imgcodecs.hpp>
 
 #include "scenario.hpp"
 
@@ -54,6 +65,7 @@ int runReplay(int argc, char** argv);
 int runEuroc(int argc, char** argv);
 int runViCheck(int argc, char** argv);
 int runMeasure(int argc, char** argv);
+int runMapStats(int argc, char** argv);
 
 int main(int argc, char** argv) {
   if (argc > 1) {
@@ -64,11 +76,13 @@ int main(int argc, char** argv) {
     if (cmd == "euroc") return runEuroc(argc, argv);
     if (cmd == "vicheck") return runViCheck(argc, argv);
     if (cmd == "measure") return runMeasure(argc, argv);
+    if (cmd == "mapstats") return runMapStats(argc, argv);
   }
   scenario::Spec s;
   scenario::Options o;
   o.outDir = "sfm-out";
   int frames = -1;
+  std::string peek;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
     auto next = [&] { return i + 1 < argc ? argv[++i] : (char*)""; };
@@ -130,12 +144,34 @@ int main(int argc, char** argv) {
     else if (a == "--dump") o.dumpDir = next();
     else if (a == "--record") o.recordDir = next();
     else if (a == "--raw-frames") o.rawFrames = true;
+    else if (a == "--scene") s.scene = std::atoi(next());
+    else if (a == "--peek") peek = next();
+    else if (a == "--accel-bias") {
+      double x, y, z;
+      if (std::sscanf(next(), "%lf,%lf,%lf", &x, &y, &z) != 3) {
+        std::fprintf(stderr, "--accel-bias wants X,Y,Z\n");
+        return 2;
+      }
+      s.accelBiasExtra = cv::Vec3d(x, y, z);
+    }
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
     }
   }
   if (frames > 0) s.motion.duration = frames / s.fps;
+  if (!peek.empty()) {
+    std::system(("mkdir -p '" + o.outDir + "'").c_str());
+    const synth::Trajectory tr(s.motion);
+    std::stringstream ps(peek);
+    for (std::string x; std::getline(ps, x, ',');) {
+      const double t = std::atof(x.c_str());
+      const cv::Mat img = synth::render(scenario::sceneFor(s.scene), scenario::intrinsics(s.width),
+                                        cv::Size(s.width, s.width * 3 / 4), tr.pose(t), 1);
+      cv::imwrite(o.outDir + "/peek_" + x + ".png", img);
+    }
+    return 0;
+  }
   const scenario::Result r = scenario::run(s, o);
   scenario::print(s, r);
   if (r.started && !o.outDir.empty())

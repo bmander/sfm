@@ -68,6 +68,55 @@ cv::Mat splat(const std::vector<sfm::Vertex>& pts, const Similarity& S, const sf
 // writes PREFIX_top.png and PREFIX_side.png.
 void orthoViews(const sfm::Snapshot& snap, const std::vector<cv::Vec3d>& path, const std::string& prefix);
 
+// ---- Whole-scene metrics (S0 of the streaming whole-scene design) -------------------------
+
+// Relative pose error over a time window: for each keyframe i, the first j with t_j >= t_i + w;
+// the motion i -> j (in i's camera axes) of the estimate, scaled by `scale`, against the
+// truth's. Translation error as a percentage of the true path length from i to j.
+struct RpeStats {
+  int n = 0;
+  double meanPct = -1, p90Pct = -1;      // translation, % of distance travelled
+  double meanDeg = -1, p90Deg = -1;      // rotation
+};
+RpeStats rpe(const std::vector<double>& t, const std::vector<sfm::Pose>& est, const std::vector<sfm::Pose>& gt,
+             double scale, double window);
+
+// Relative pose error of given keyframe pairs (i, j): translation in metres (estimate scaled
+// by `scale`) and rotation in degrees.
+struct PairErr {
+  int n = 0;
+  double medCm = -1, p90Cm = -1, medDeg = -1, p90Deg = -1;
+};
+PairErr pairError(const std::vector<std::pair<int, int>>& pairs, const std::vector<sfm::Pose>& est,
+                  const std::vector<sfm::Pose>& gt, double scale);
+
+// Revisit keyframes, pose-gated (design part 1): keyframe i is a revisit if some keyframe more
+// than gapS older has its camera centre within maxDist and its optical axis within maxDeg.
+// `stretches` (optional): runs of consecutive revisit keyframes. `pairs` (optional): every such
+// (older, newer) pair.
+std::vector<char> revisitKeyframes(const std::vector<double>& t, const std::vector<sfm::Pose>& P, double gapS,
+                                   double maxDist, double maxDeg, int* stretches = nullptr,
+                                   std::vector<std::pair<int, int>>* pairs = nullptr);
+
+// Re-observation (design part 7, metric 3; needs no ground truth): the share of keyframes'
+// mapped observations that fall on points first observed more than ageS earlier, overall and
+// over the keyframes flagged in `subset` (if given), and the longest point span.
+struct Reobs {
+  long obs = 0, oldObs = 0;
+  double rate = 0;                 // oldObs / obs
+  long subsetObs = 0, subsetOld = 0;
+  double subsetRate = -1;          // over the subset's keyframes; < 0 without one
+  int maxSpanKf = 0;               // newest minus oldest observing keyframe index
+  double maxSpanS = 0;             // the same in seconds
+  int spanP50 = 0, spanP90 = 0, spanP99 = 0;
+};
+// pointKfs[i]: the keyframe indices observing point i (any order).
+Reobs reobservation(const std::vector<double>& kfT, const std::vector<std::vector<int>>& pointKfs, double ageS,
+                    const std::vector<char>* subset = nullptr);
+
+// Points per occupied cubic voxel of side `voxel` (design part 7, metric 4, dense form).
+double pointsPerVoxel(const std::vector<cv::Vec3d>& pts, double voxel);
+
 // TUM format: time tx ty tz qx qy qz qw, camera-to-world.
 bool writeTum(const std::string& path, const std::vector<std::pair<double, sfm::Pose>>& poses);
 
