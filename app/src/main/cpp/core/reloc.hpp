@@ -65,6 +65,30 @@ struct RelocQuery {
   double excludeAfter = 1e300;   // ignore keyframes newer than this (shadow mode)
 };
 
+// SFM_RELOC_NO_NEG (diagnosis): the negative-evidence check is skipped on both paths.
+bool noNegativeEvidence();
+
+// Negative evidence (S2.5 review M1a), shared by both relocalisations. Per image quadrant, n points
+// the map predicts in view at the candidate pose and f of them found. A twin repeats only part of
+// the view: where it differs, far fewer are found than elsewhere. Each quadrant with at least
+// kNegMinPredicted predicted points is tested against the found rate of the other such quadrants
+// (binomial lower tail, log10 P(found <= f)); one where that rate expects fewer than
+// kNegMinExpected found gives no verdict. With no verdict at all the check is unavailable (and
+// passes). The candidate is refused when the worst quadrant's log10 P is under kNegMaxLog10P.
+// Found rates on real recordings are 2-15%, on synthetic ones 30-60%, so a fixed share cannot
+// serve both; the binomial compares each quadrant with the view's own rate. Points are clustered,
+// not independent, so the tail is overstated: the threshold is an empirical cut, not a p-value.
+struct NegVerdict {
+  bool available = false;
+  int verdicts = 0;   // quadrants that gave one
+  int quad = -1;      // the worst
+  double log10P = 0;  // its lower tail (0 when unavailable)
+};
+constexpr int kNegMinPredicted = 15;
+constexpr double kNegMinExpected = 5, kNegMaxLog10P = -30;
+NegVerdict negativeEvidence(const int n[4], const int f[4]);
+std::string describe(const NegVerdict& v);
+
 struct RelocResult {
   bool done = false;
   bool pass = false;             // all single-attempt checks passed
@@ -93,6 +117,7 @@ struct RelocResult {
   int negQuads = 0;              // quadrants with at least kNegMinPredicted predicted points
   int negNx[4] = {0, 0, 0, 0}, negFoundX[4] = {0, 0, 0, 0};  // the same without the pre-search inliers
   double negMinX = -1;
+  NegVerdict neg, negX;          // the negative-evidence verdict, and the same without the inliers
   std::string thumbTop;          // diagnosis: database size and the best thumbnail scores
   double negMin = -1;            // the smallest found share over those quadrants (-1: none)
   double ms = 0;
@@ -137,12 +162,7 @@ class GlobalReloc {
   static constexpr double kMinHullPct = 10;
   static constexpr double kMaxGravityDeg = 3;
   static constexpr double kMaxSearchMoveCm = 2, kMaxSearchMoveDeg = 1;
-  // Negative evidence: in every quadrant where the inlier-holding keyframes predict at least
-  // kNegMinPredicted of their points visible, the search must find at least kMinFoundShare of them.
-  static constexpr int kNegMinPredicted = 15;
-  // Calibrated (S2.5 review M1a): on real recordings the search finds 2-11% in a genuine pose's
-  // worst quadrant (40 passes on 215133, 174437, 214941); a twin's missing part 0 of 300.
-  static constexpr double kMinFoundShare = 0.01;
+
 
  private:
   struct Kf {
@@ -219,20 +239,23 @@ class Vio;
 //  - Position: while the loss is under kPosWindowS, within kPosSigmas of Vio::predict (Metric
 //    only; with no prediction while Metric the candidate is refused).
 //  - Rotation: the camera's attitude at the last tracked frame carried forward frame by frame by
-//    the gyro alone (Vio::cameraRotation, current bias estimate). Its sigma grows from kRot0Deg
-//    with a bias residual s_bg times the time since the loss, plus white gyro noise and the bias
-//    random walk. s_bg is measured when the loss begins: the angle between the tracked rotation
-//    over the preceding ~kBiasSpanS and the gyro's over the same span, per second (floor
-//    kBiasFloor). While that sigma is under kRotMaxSigmaDeg the candidate's rotation must be
-//    within max(kRotMinDeg, kRotSigmas sigma) of it. A gyro gap (no rotation for kGapS) ends the
-//    carried attitude for the episode; the rotation check is then unavailable, not failed.
-// SFM_RELOC_NO_NEG (diagnosis): the negative-evidence check is skipped on both paths.
-bool noNegativeEvidence();
-
+//    the gyro alone (Vio::cameraRotation at the current bias estimate). Its sigma:
+//      s^2 = s0^2 + (s_bg dt)^2 + n_g^2 dt + w_g^2 dt^3 / 3 + (k_sf theta)^2,
+//    s0 = kRot0Deg (the tracked attitude), s_bg the bias residual, n_g and w_g the gyro noise and
+//    bias random walk (ImuConfig), theta the rotation turned since the loss (sum of the per-frame
+//    gyro angles) and k_sf = kScaleFactor, a gyro scale-factor error of 0.5% (datasheet class for
+//    a factory-trimmed MEMS gyro; the phone's own is not measured). s_bg is measured when the
+//    loss begins, two ways: the angle between the tracked rotation and the gyro's over
+//    [t0 - kBiasSpanS, t0] ("A") and over [t0 - kBiasSpanS - 1, t0 - 1] ("B", leaving out the
+//    last second, when tracking may already be failing), per second (floor kBiasFloor). The gate
+//    uses one (SFM_RELOC_SBG=B selects B; A by default) and reports both. While 3 sigma is under
+//    kRotMaxDeg the candidate's rotation must be within max(kRotMinDeg, kRotSigmas sigma). A gyro
+//    gap (no rotation for kGapS) ends the carried attitude for the episode; the rotation check is
+//    then unavailable, not failed.
 class LossGuard {
  public:
   static constexpr double kPosWindowS = 3, kPosSigmas = 3;
-  static constexpr double kRot0Deg = 0.2, kRotMaxSigmaDeg = 2.5, kRotMinDeg = 5, kRotSigmas = 3;
+  static constexpr double kRot0Deg = 0.2, kRotMaxDeg = 60, kRotMinDeg = 5, kRotSigmas = 3, kScaleFactor = 0.005;
   static constexpr double kBiasSpanS = 10, kBiasMinSpanS = 2, kBiasFloor = 0.0005, kBiasDefault = 0.003, kGapS = 0.5;
 
   LossGuard(Vio* vio, double gyroNoise, double gyroBiasWalk) : vio_(vio), gn_(gyroNoise), gw_(gyroBiasWalk) {}
@@ -247,6 +270,8 @@ class LossGuard {
     double lossS = -1;
     double posCm = -1, posSigCm = -1;     // < 0: the position check did not run
     double rotDeg = -1, rotSigDeg = -1;   // < 0: the rotation check did not run
+    double rotSigAltDeg = -1;             // sigma with the other s_bg measurement
+    double turnedDeg = 0;                 // gyro rotation since the loss
     const char* rotState = "";            // why it did not: "horizon", "gyro gap", "no gyro", ...
   };
   // Judges a candidate camera pose at camera time t (this frame or an earlier one of the loss).
@@ -256,17 +281,23 @@ class LossGuard {
   bool inLoss() const { return inLoss_; }
 
  private:
-  bool attitudeAt(double t, cv::Matx33d* R, double* sigDeg, const char** why);
-  double sigmaDeg(double dt) const;
+  struct Carried {
+    double t;
+    cv::Matx33d R;
+    double turned;  // radians turned since the loss
+  };
+  bool attitudeAt(double t, Carried* c, const char** why);
+  double sigmaDeg(double dt, double turned, double sbg) const;
+  double measureBias(double ta, double tb, double* span) const;
   void beginLoss(double t);
 
   Vio* vio_;
   double gn_, gw_;
-  bool haveRef_ = false, inLoss_ = false, valid_ = false;
-  double t0_ = -1, sbg_ = 0, sbgSpan_ = 0, failSince_ = -1;
+  bool haveRef_ = false, inLoss_ = false, valid_ = false, useB_ = false;
+  double t0_ = -1, sbgA_ = 0, sbgB_ = 0;
   cv::Matx33d R0_;
-  std::deque<std::pair<double, cv::Matx33d>> hist_;  // tracked frames, last ~kBiasSpanS + 2 s
-  std::vector<std::pair<double, cv::Matx33d>> prop_;  // the loss so far: carried attitude per frame
+  std::deque<std::pair<double, cv::Matx33d>> hist_;  // tracked frames, last ~kBiasSpanS + 3 s
+  std::vector<Carried> prop_;                         // the loss so far: carried attitude per frame
   bool off_ = false;  // SFM_RELOC_NO_DR
 };
 

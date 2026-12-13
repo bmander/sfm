@@ -549,7 +549,8 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
 
   // ---- rank keyframes by upright thumbnail correlation.
   const int nkf = (int)std::min(db_.size(), map.kfPose.size());
-  if (thumbFor_ != q.map.get() || (int)thumbs_.size() > nkf) {
+  static const bool noCache = std::getenv("SFM_RELOC_NOCACHE") != nullptr;  // diagnosis
+  if (noCache || thumbFor_ != q.map.get() || (int)thumbs_.size() > nkf) {
     thumbs_.clear();
     thumbFor_ = q.map.get();
     thumbMapHold_ = q.map;
@@ -616,9 +617,14 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   }
   for (int k = 0; k < (int)score.size() && k < kTopThumbKfs; k++) addCand(score[k].second);
   {
-    char tb[160];
-    int n = std::snprintf(tb, sizeof tb, "nkf %d/%zu/%zu up %.3f %.3f %.3f:", nkf, db_.size(), map.kfPose.size(), q.upCam[0],
-                          q.upCam[1], q.upCam[2]);
+    char tb[320];
+    double hk = 0, hx = 0, ht = 0;  // diagnosis: checksums of the map's keyframe poses and points, the thumbnails
+    for (const Pose& P : map.kfPose) hk += P.t[0] + 2 * P.t[1] + 3 * P.t[2] + P.R(0, 1) + P.R(1, 2);
+    for (size_t i = 0; i < map.X.size(); i++) hx += map.X[i][0] + 2 * map.X[i][1] + 3 * map.X[i][2] + (map.bad[i] ? 7 : 0);
+    for (int i = 0; i < nkf; i++) ht += cv::sum(db_[i].thumb)[0] + cv::sum(db_[i].desc)[0];
+    int n = std::snprintf(tb, sizeof tb, "nkf %d/%zu/%zu up %.3f %.3f %.3f h %.9g %.9g %.9g mapup %.6f %.6f %.6f:", nkf,
+                          db_.size(), map.kfPose.size(), q.upCam[0], q.upCam[1], q.upCam[2], hk, hx, ht, map.up[0], map.up[1],
+                          map.up[2]);
     for (int k = 0; k < (int)score.size() && k < 3 && n < (int)sizeof tb - 20; k++)
       n += std::snprintf(tb + n, sizeof tb - n, " %d:%.4f", db_[score[k].second].id, score[k].first);
     r->thumbTop = tb;
@@ -834,9 +840,10 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
 
   // ---- negative evidence (S2.5 review M1a). A twin (a repeated object somewhere else) agrees
   // with the map only where it repeats; the rest of what the keyframes that hold the inliers saw
-  // should be in view at this pose too, and found by the search. Per image quadrant where those
-  // keyframes predict at least kNegMinPredicted points visible (in front, inside the searched part
-  // of the image, depth within the keyframes' own range), the share found.
+  // should be in view at this pose too, and found by the search. Per image quadrant, the points
+  // those keyframes predict visible (in front, inside the searched part of the image, depth within
+  // the keyframes' own range) and how many were found (a pre-search inlier counts as found);
+  // negativeEvidence judges them.
   {
     std::vector<int> hk;  // db indices of the keyframes holding the most inliers
     for (size_t i = 0; i < held.size() && i < 3; i++)
@@ -886,6 +893,8 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
           const double sh = (double)r->negFoundX[qd] / r->negNx[qd];
           r->negMinX = r->negMinX < 0 ? sh : std::min(r->negMinX, sh);
         }
+      r->neg = negativeEvidence(r->negN, r->negFound);
+      r->negX = negativeEvidence(r->negNx, r->negFoundX);
     }
   }
 
@@ -894,7 +903,7 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   else if (r->hullPct < kMinHullPct) r->why = "hull";
   else if (r->gravityDeg > kMaxGravityDeg) r->why = "gravity";
   else if (!r->plausible) r->why = "implausible";
-  else if (r->negMin >= 0 && r->negMin < kMinFoundShare && !noNegativeEvidence()) r->why = "negative evidence";
+  else if (r->neg.available && r->neg.log10P < kNegMaxLog10P && !noNegativeEvidence()) r->why = "negative evidence";
   else if (r->searchMoveCm > kMaxSearchMoveCm || r->searchMoveDeg > kMaxSearchMoveDeg) r->why = "search moved the pose";
   else r->why = "";
   if (!r->why.empty()) return;
@@ -911,49 +920,119 @@ bool noNegativeEvidence() {
   return off;
 }
 
-double LossGuard::sigmaDeg(double dt) const {
+namespace {
+// log10 P(X <= k), X ~ Binomial(n, p).
+double log10BinomLowerTail(int k, int n, double p) {
+  if (k >= n || p <= 0) return 0;
+  if (p >= 1) return -300;
+  std::vector<double> t(k + 1);
+  double m = -1e300;
+  const double ln = std::lgamma(n + 1.0), lp = std::log(p), lq = std::log1p(-p);
+  for (int i = 0; i <= k; i++) {
+    t[i] = ln - std::lgamma(i + 1.0) - std::lgamma(n - i + 1.0) + i * lp + (n - i) * lq;
+    m = std::max(m, t[i]);
+  }
+  double sum = 0;
+  for (double x : t) sum += std::exp(x - m);
+  return std::max(-300.0, (m + std::log(sum)) / std::log(10.0));
+}
+}  // namespace
+
+NegVerdict negativeEvidence(const int n[4], const int f[4]) {
+  NegVerdict v;
+  int N = 0, F = 0;
+  for (int q = 0; q < 4; q++)
+    if (n[q] >= kNegMinPredicted) {
+      N += n[q];
+      F += f[q];
+    }
+  for (int q = 0; q < 4; q++) {
+    if (n[q] < kNegMinPredicted) continue;
+    const int No = N - n[q], Fo = F - f[q];
+    if (No <= 0) continue;
+    const double p = (double)Fo / No;
+    if (n[q] * p < kNegMinExpected) continue;
+    const double l = log10BinomLowerTail(f[q], n[q], p);
+    v.verdicts++;
+    if (v.quad < 0 || l < v.log10P) {
+      v.log10P = l;
+      v.quad = q;
+    }
+  }
+  v.available = v.verdicts > 0;
+  return v;
+}
+
+std::string describe(const NegVerdict& v) {
+  if (!v.available) return "unavailable";
+  char b[64];
+  std::snprintf(b, sizeof b, "log10 P %.1f in quadrant %d of %d judged", v.log10P, v.quad, v.verdicts);
+  return b;
+}
+
+double LossGuard::sigmaDeg(double dt, double turned, double sbg) const {
   const double r0 = kRot0Deg * CV_PI / 180;
-  const double v = r0 * r0 + sbg_ * sbg_ * dt * dt + gn_ * gn_ * dt + gw_ * gw_ * dt * dt * dt / 3;
+  const double v = r0 * r0 + sbg * sbg * dt * dt + gn_ * gn_ * dt + gw_ * gw_ * dt * dt * dt / 3 +
+                   kScaleFactor * kScaleFactor * turned * turned;
   return std::sqrt(v) * 180 / CV_PI;
 }
 
+// The bias residual from the tracked frames over [ta, tb]: the first one at or after ta and the
+// last one at or before tb, if they span at least kBiasMinSpanS. 0 when not measurable.
+double LossGuard::measureBias(double ta, double tb, double* span) const {
+  *span = 0;
+  const std::pair<double, cv::Matx33d>* a = nullptr;
+  const std::pair<double, cv::Matx33d>* b = nullptr;
+  for (const auto& h : hist_) {
+    if (!a && h.first >= ta - 1e-6) a = &h;
+    if (h.first <= tb + 1e-6) b = &h;
+  }
+  if (!a || !b || b->first - a->first < kBiasMinSpanS) return 0;
+  cv::Matx33d Rg;
+  if (!vio_->cameraRotation(a->first, b->first, &Rg)) return 0;
+  *span = b->first - a->first;
+  const double ang = rotAngleDeg((b->second * a->second.t()) * Rg.t()) * CV_PI / 180;
+  return std::max(kBiasFloor, ang / *span);
+}
+
 void LossGuard::beginLoss(double t) {
+  static const bool useB = [] {
+    const char* e = std::getenv("SFM_RELOC_SBG");
+    return e && e[0] == 'B';
+  }();
+  useB_ = useB;
   inLoss_ = true;
   valid_ = true;
   prop_.clear();
-  prop_.emplace_back(t0_, R0_);
-  // The bias residual: the tracked rotation over the last ~kBiasSpanS against the gyro's.
-  sbg_ = kBiasDefault;
-  sbgSpan_ = 0;
-  for (const auto& h : hist_) {
-    if (h.first < t0_ - kBiasSpanS - 1e-6) continue;
-    if (t0_ - h.first >= kBiasMinSpanS) {
-      cv::Matx33d Rg;
-      if (vio_->cameraRotation(h.first, t0_, &Rg)) {
-        const double ang = rotAngleDeg((R0_ * h.second.t()) * Rg.t()) * CV_PI / 180;
-        sbgSpan_ = t0_ - h.first;
-        sbg_ = std::max(kBiasFloor, ang / sbgSpan_);
-      }
-    }
-    break;
-  }
-  double horizon = 0;
-  while (horizon < 600 && sigmaDeg(horizon + 0.1) < kRotMaxSigmaDeg) horizon += 0.1;
-  std::fprintf(stderr, "loss guard: loss from t %.3f (first untracked frame t %.3f): s_bg %.5f rad/s %s %.1f s, rotation check horizon %.1f s\n",
-               t0_, t, sbg_, sbgSpan_ > 0 ? "measured over" : "default, span", sbgSpan_, horizon);
+  prop_.push_back({t0_, R0_, 0});
+  double spanA = 0, spanB = 0;
+  sbgA_ = measureBias(t0_ - kBiasSpanS, t0_, &spanA);
+  sbgB_ = measureBias(t0_ - kBiasSpanS - 1, t0_ - 1, &spanB);
+  if (spanA <= 0) sbgA_ = kBiasDefault;
+  if (spanB <= 0) sbgB_ = kBiasDefault;
+  // Horizons with no turning (the rotation term only shortens them).
+  auto horizon = [&](double sbg) {
+    double h = 0;
+    while (h < 600 && kRotSigmas * sigmaDeg(h + 0.1, 0, sbg) < kRotMaxDeg) h += 0.1;
+    return h;
+  };
+  std::fprintf(stderr,
+               "loss guard: loss from t %.3f (first untracked frame t %.3f): s_bg A %.5f rad/s (%s %.1f s), B %.5f rad/s "
+               "(%s %.1f s); rotation check horizon A %.0f s, B %.0f s, using %s\n",
+               t0_, t, sbgA_, spanA > 0 ? "over" : "default, span", spanA, sbgB_, spanB > 0 ? "over" : "default, span", spanB,
+               horizon(sbgA_), horizon(sbgB_), useB_ ? "B" : "A");
 }
 
-bool LossGuard::attitudeAt(double t, cv::Matx33d* R, double* sigDeg, const char** why) {
+bool LossGuard::attitudeAt(double t, Carried* c, const char** why) {
   *why = "";
   if (prop_.empty()) {
     *why = "no reference";
     return false;
   }
-  if (t <= prop_.back().first + 1e-6) {
+  if (t <= prop_.back().t + 1e-6) {
     for (auto it = prop_.rbegin(); it != prop_.rend(); ++it)
-      if (std::abs(it->first - t) < 1e-6) {
-        *R = it->second;
-        *sigDeg = sigmaDeg(t - t0_);
+      if (std::abs(it->t - t) < 1e-6) {
+        *c = *it;
         return true;
       }
     *why = "not carried";
@@ -964,15 +1043,14 @@ bool LossGuard::attitudeAt(double t, cv::Matx33d* R, double* sigDeg, const char*
     return false;
   }
   cv::Matx33d Rg;
-  if (!vio_->cameraRotation(prop_.back().first, t, &Rg)) {
+  if (!vio_->cameraRotation(prop_.back().t, t, &Rg)) {
     // Samples not arrived yet are retried next frame; a gap ends the carried attitude.
-    if (t - prop_.back().first > kGapS) valid_ = false;
+    if (t - prop_.back().t > kGapS) valid_ = false;
     *why = valid_ ? "gyro behind" : "gyro gap";
     return false;
   }
-  prop_.emplace_back(t, Rg * prop_.back().second);
-  *R = prop_.back().second;
-  *sigDeg = sigmaDeg(t - t0_);
+  prop_.push_back({t, Rg * prop_.back().R, prop_.back().turned + rotAngleDeg(Rg) * CV_PI / 180});
+  *c = prop_.back();
   return true;
 }
 
@@ -986,16 +1064,15 @@ void LossGuard::endFrame(double t, bool tracking, const Pose& pose) {
     t0_ = t;
     R0_ = pose.R;
     hist_.emplace_back(t, pose.R);
-    while (!hist_.empty() && hist_.front().first < t - kBiasSpanS - 2) hist_.pop_front();
+    while (!hist_.empty() && hist_.front().first < t - kBiasSpanS - 3) hist_.pop_front();
     prop_.clear();
     return;
   }
   if (!haveRef_) return;
   if (!inLoss_) beginLoss(t);
-  cv::Matx33d R;
-  double s;
+  Carried c;
   const char* why;
-  attitudeAt(t, &R, &s, &why);
+  attitudeAt(t, &c, &why);
 }
 
 LossGuard::Verdict LossGuard::check(double t, const Pose& P) {
@@ -1021,17 +1098,20 @@ LossGuard::Verdict LossGuard::check(double t, const Pose& P) {
       }
     }
   }
-  cv::Matx33d R;
-  double sd = 0;
+  Carried c;
   const char* why = "";
-  if (!attitudeAt(t, &R, &sd, &why)) {
+  if (!attitudeAt(t, &c, &why)) {
     v.rotState = why;
-  } else if (sd > kRotMaxSigmaDeg) {
-    v.rotState = "horizon";
   } else {
-    v.rotDeg = rotAngleDeg(P.R * R.t());
+    const double dt = t - t0_;
+    const double sd = sigmaDeg(dt, c.turned, useB_ ? sbgB_ : sbgA_);
+    v.turnedDeg = c.turned * 180 / CV_PI;
+    v.rotDeg = rotAngleDeg(P.R * c.R.t());
     v.rotSigDeg = sd;
-    if (v.ok && v.rotDeg > std::max(kRotMinDeg, kRotSigmas * sd)) {
+    v.rotSigAltDeg = sigmaDeg(dt, c.turned, useB_ ? sbgA_ : sbgB_);
+    if (kRotSigmas * sd >= kRotMaxDeg) {
+      v.rotState = "horizon";
+    } else if (v.ok && v.rotDeg > std::max(kRotMinDeg, kRotSigmas * sd)) {
       v.ok = false;
       v.why = "rotation vs gyro";
     }
@@ -1040,11 +1120,13 @@ LossGuard::Verdict LossGuard::check(double t, const Pose& P) {
 }
 
 std::string LossGuard::describe(const Verdict& v) const {
-  char b[256];
+  char b[400];
   int n = std::snprintf(b, sizeof b, "dead reckoning: loss %.2f s", v.lossS);
   if (v.posCm >= 0) n += std::snprintf(b + n, sizeof b - n, ", position %.1f cm (sigma %.1f)", v.posCm, v.posSigCm);
   if (v.rotDeg >= 0)
-    std::snprintf(b + n, sizeof b - n, ", rotation %.2f deg (sigma %.2f)", v.rotDeg, v.rotSigDeg);
+    std::snprintf(b + n, sizeof b - n, ", rotation %.2f deg (sigma %.2f %s, %.2f %s; turned %.0f deg)%s", v.rotDeg, v.rotSigDeg,
+                  useB_ ? "B" : "A", v.rotSigAltDeg, useB_ ? "A" : "B", v.turnedDeg,
+                  v.rotState[0] ? " unchecked (horizon)" : "");
   else
     std::snprintf(b + n, sizeof b - n, ", rotation unchecked (%s)", v.rotState);
   return b;
@@ -1275,13 +1357,14 @@ std::string attemptLine(const RelocResult& r) {
     neg += (qd ? " " : "") + std::to_string(r.negFound[qd]) + "/" + std::to_string(r.negN[qd]);
     negx += (qd ? " " : "") + std::to_string(r.negFoundX[qd]) + "/" + std::to_string(r.negNx[qd]);
   }
-  char b[1024];
+  char b[1400];
   std::snprintf(b, sizeof b,
                 "%d corners, %d kf [top %s], %d matches, ransac %d, inliers %d (%.2f), quadrants %d, hull %.0f%%, gravity %.2f deg, "
-                "%s, search %d (moved %.1f cm %.2f deg), found %s (min %.2f), without inliers %s (min %.2f), votes [%s] {%s}",
+                "%s, search %d (moved %.1f cm %.2f deg), found %s (min %.2f; %s), without inliers %s (min %.2f; %s), votes [%s] {%s}",
                 r.corners, r.candidates, top.c_str(), r.matches, r.ransacInliers, r.inliers, r.inlierRatio, r.quadrants, r.hullPct,
                 r.gravityDeg, r.plausible ? "plausible" : "implausible", r.guided, r.searchMoveCm, r.searchMoveDeg, neg.c_str(),
-                r.negMin, negx.c_str(), r.negMinX, votes.c_str(), r.thumbTop.c_str());
+                r.negMin, describe(r.neg).c_str(), negx.c_str(), r.negMinX, describe(r.negX).c_str(), votes.c_str(),
+                r.thumbTop.c_str());
   return b;
 }
 
@@ -1359,10 +1442,10 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
     top += (i ? "," : "") + std::to_string(r.topKfs[i]) + ":" + std::to_string(r.topVotes[i]);
   std::fprintf(stderr,
                "global reloc ACCEPTED at frame %d (query frame %d, t %.3f): %d inliers (%.2f), %d tracks after search, "
-               "quadrants %d, hull %.0f%%, gravity %.2f deg, found min %.2f over %d quadrants%s, imu rot %.2f deg pos %.1f cm; "
+               "quadrants %d, hull %.0f%%, gravity %.2f deg, found min %.2f over %d quadrants, negative evidence %s%s, imu rot %.2f deg pos %.1f cm; "
                "inliers held by keyframes %s; most votes %s; centre %.3f %.3f %.3f\n",
                f.idx, r.frame, r.t, r.inliers, r.inlierRatio, r.guided, r.quadrants, r.hullPct, r.gravityDeg, r.negMin, r.negQuads,
-               drLine.c_str(), rotDeg, posCm, votes.c_str(), top.c_str(), r.P.center()[0], r.P.center()[1], r.P.center()[2]);
+               describe(r.neg).c_str(), drLine.c_str(), rotDeg, posCm, votes.c_str(), top.c_str(), r.P.center()[0], r.P.center()[1], r.P.center()[2]);
   *accepted = true;
 }
 

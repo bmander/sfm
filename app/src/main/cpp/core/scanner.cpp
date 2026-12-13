@@ -1498,15 +1498,17 @@ struct Scanner::Impl {
     // SFM_LOCAL_RELOC_UNCHECKED (diagnosis) logs the checks but accepts as before.
     static const bool unchecked = std::getenv("SFM_LOCAL_RELOC_UNCHECKED") != nullptr;
     std::string why;
-    const std::string neg = localNegativeEvidence(T, pyr, &why);
+    const auto c0 = std::chrono::steady_clock::now();
+    const std::string neg = localNegativeEvidence(pyr, &why);
+    const double negMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
     std::string dr;
     if (why.empty() && guard) {
       const LossGuard::Verdict v = guard->check(frameT, curPose);
       dr = "; " + guard->describe(v);
       if (!v.ok) why = v.why;
     }
-    std::fprintf(stderr, "local reloc frame %d (t %.3f): %zu followed, %zu inliers; %s%s; %s%s\n", frameIdx, frameT, klt,
-                 tracks.size(), neg.c_str(), dr.c_str(), why.empty() ? "accepted" : "rejected: ", why.c_str());
+    std::fprintf(stderr, "local reloc frame %d (t %.3f): %zu followed, %zu inliers; %s [%.1f ms]%s; %s%s\n", frameIdx, frameT,
+                 klt, tracks.size(), neg.c_str(), negMs, dr.c_str(), why.empty() ? "accepted" : "rejected: ", why.c_str());
     if (!why.empty() && !unchecked) {
       tracks.clear();
       curPose = before;
@@ -1518,72 +1520,76 @@ struct Scanner::Impl {
     return true;
   }
 
-  // S2.5 review M1a for the local path: the target keyframe's points that should be in view at
-  // the solved pose (in front, inside the searched part of the image, depth within the keyframe's
-  // own range) are searched for by KLT from the keyframe, started at their projections; one is
-  // found when it converges within 4 s px of that, both ways. In each quadrant with at least
-  // GlobalReloc::kNegMinPredicted of them the found share must reach kMinFoundShare. Sets *why to
-  // "negative evidence" when not; returns the counts (with and without the pose's own inliers).
-  std::string localNegativeEvidence(const RelocTarget& T, const std::vector<cv::Mat>& pyr, std::string* why) {
-    std::vector<double> z;
-    for (int mp : T.mps)
-      if (!pts[mp].bad) {
-        const double zz = T.pose.apply(pts[mp].X)[2];
-        if (zz > 0) z.push_back(zz);
-      }
-    if (z.size() < 10) return "found: too few points";
-    std::sort(z.begin(), z.end());
-    const double zlo = 0.8 * z[z.size() / 20], zhi = 1.25 * z[z.size() - 1 - z.size() / 20];
-    std::vector<char> inl(pts.size(), 0);
+  // S2.5 review M1a for the local path: the points of every recent target keyframe (RelocTarget,
+  // each point once, newest target first) that should be in view at the solved pose (in front,
+  // inside the searched part of the image, depth within that target's own range) are searched for
+  // by KLT from that target, started at their projections; one is found when it converges within
+  // 4 s px of that, both ways. The pose's own inliers count as found. Per image quadrant,
+  // negativeEvidence judges the counts. Sets *why to "negative evidence" when it refuses; returns
+  // the counts and verdicts, with and without the pose's inliers.
+  std::string localNegativeEvidence(const std::vector<cv::Mat>& pyr, std::string* why) {
+    std::vector<char> inl(pts.size(), 0), seen(pts.size(), 0);
     for (const Track& t : tracks)
       if (t.mp >= 0) inl[t.mp] = 1;
-    std::vector<cv::Point2f> from, to;
-    std::vector<int> qd;
-    std::vector<char> isInl;
-    const double bd = 12 * s;
-    for (size_t i = 0; i < T.mps.size(); i++) {
-      const int mp = T.mps[i];
-      if (pts[mp].bad) continue;
-      const cv::Vec3d Xc = curPose.apply(pts[mp].X);
-      if (Xc[2] < zlo || Xc[2] > zhi) continue;
-      cv::Point2d uv;
-      if (!project(K, curPose, pts[mp].X, uv) || uv.x < bd || uv.y < bd || uv.x >= size.width - bd || uv.y >= size.height - bd)
-        continue;
-      if (!undistValid.empty() && !undistValid.at<uchar>((int)uv.y, (int)uv.x)) continue;
-      from.push_back(T.pts[i]);
-      to.push_back(cv::Point2f((float)uv.x, (float)uv.y));
-      qd.push_back((uv.x >= 0.5 * size.width) + 2 * (uv.y >= 0.5 * size.height));
-      isInl.push_back(inl[mp]);
-    }
     int nq[4] = {0, 0, 0, 0}, fq[4] = {0, 0, 0, 0}, nx[4] = {0, 0, 0, 0}, fx[4] = {0, 0, 0, 0};
-    if (!from.empty()) {
+    const double bd = 12 * s, fb = cfg.fbThreshold * s;
+    const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
+    int searched = 0;
+    for (int ti = (int)reloc.size() - 1; ti >= 0; ti--) {
+      const RelocTarget& T = reloc[ti];
+      std::vector<double> z;
+      for (int mp : T.mps)
+        if (!pts[mp].bad) {
+          const double zz = T.pose.apply(pts[mp].X)[2];
+          if (zz > 0) z.push_back(zz);
+        }
+      if (z.size() < 10) continue;
+      std::sort(z.begin(), z.end());
+      const double zlo = 0.8 * z[z.size() / 20], zhi = 1.25 * z[z.size() - 1 - z.size() / 20];
+      std::vector<cv::Point2f> from, to;
+      std::vector<int> qd, mpOf;
+      for (size_t i = 0; i < T.mps.size(); i++) {
+        const int mp = T.mps[i];
+        if (pts[mp].bad || seen[mp]) continue;
+        const cv::Vec3d Xc = curPose.apply(pts[mp].X);
+        if (Xc[2] < zlo || Xc[2] > zhi) continue;
+        cv::Point2d uv;
+        if (!project(K, curPose, pts[mp].X, uv) || uv.x < bd || uv.y < bd || uv.x >= size.width - bd ||
+            uv.y >= size.height - bd)
+          continue;
+        if (!undistValid.empty() && !undistValid.at<uchar>((int)uv.y, (int)uv.x)) continue;
+        seen[mp] = 1;
+        const int q = (uv.x >= 0.5 * size.width) + 2 * (uv.y >= 0.5 * size.height);
+        nq[q]++;
+        if (inl[mp]) {
+          fq[q]++;
+          continue;
+        }
+        from.push_back(T.pts[i]);
+        to.push_back(cv::Point2f((float)uv.x, (float)uv.y));
+        qd.push_back(q);
+        mpOf.push_back(mp);
+      }
+      if (from.empty()) continue;
+      searched += (int)from.size();
       std::vector<cv::Point2f> cur(to), back(from);
       std::vector<uchar> st, st2;
       std::vector<float> err;
-      const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
       cv::calcOpticalFlowPyrLK(T.pyr, pyr, from, cur, st, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
       cv::calcOpticalFlowPyrLK(pyr, T.pyr, cur, back, st2, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
-      const double fb = cfg.fbThreshold * s;
       for (size_t i = 0; i < from.size(); i++) {
         const bool f = st[i] && st2[i] && cv::norm(back[i] - from[i]) <= fb && cv::norm(cur[i] - to[i]) <= 4 * s;
-        nq[qd[i]]++;
         fq[qd[i]] += f;
-        if (!isInl[i]) {
-          nx[qd[i]]++;
-          fx[qd[i]] += f;
-        }
+        nx[qd[i]]++;
+        fx[qd[i]] += f;
       }
     }
-    double mn = -1, mnx = -1;
-    for (int q = 0; q < 4; q++) {
-      if (nq[q] >= GlobalReloc::kNegMinPredicted) mn = mn < 0 ? (double)fq[q] / nq[q] : std::min(mn, (double)fq[q] / nq[q]);
-      if (nx[q] >= GlobalReloc::kNegMinPredicted) mnx = mnx < 0 ? (double)fx[q] / nx[q] : std::min(mnx, (double)fx[q] / nx[q]);
-    }
-    if (mn >= 0 && mn < GlobalReloc::kMinFoundShare && !noNegativeEvidence()) *why = "negative evidence";
-    char b[256];
-    std::snprintf(b, sizeof b, "found %d/%d %d/%d %d/%d %d/%d (min %.2f), without inliers %d/%d %d/%d %d/%d %d/%d (min %.2f)",
-                  fq[0], nq[0], fq[1], nq[1], fq[2], nq[2], fq[3], nq[3], mn, fx[0], nx[0], fx[1], nx[1], fx[2], nx[2], fx[3],
-                  nx[3], mnx);
+    const NegVerdict v = negativeEvidence(nq, fq), vx = negativeEvidence(nx, fx);
+    if (v.available && v.log10P < kNegMaxLog10P && !noNegativeEvidence()) *why = "negative evidence";
+    char b[320];
+    std::snprintf(b, sizeof b, "%zu targets, %d searched; found %d/%d %d/%d %d/%d %d/%d (%s), without inliers %d/%d %d/%d %d/%d %d/%d (%s)",
+                  reloc.size(), searched, fq[0], nq[0], fq[1], nq[1], fq[2], nq[2], fq[3], nq[3], describe(v).c_str(), fx[0],
+                  nx[0], fx[1], nx[1], fx[2], nx[2], fx[3], nx[3], describe(vx).c_str());
     return b;
   }
 
