@@ -1266,6 +1266,7 @@ struct Scanner::Impl {
     }
     move(curPose);
     move(pred.P);
+    if (guard) guard->transformWorld(T.R);  // S2.5
     lastKfCenter = T.s * (T.R * lastKfCenter);
     markDirty(true);
   }

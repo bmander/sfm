@@ -1100,6 +1100,14 @@ bool LossGuard::attitudeAt(double t, Carried* c, const char** why) {
   return true;
 }
 
+void LossGuard::transformWorld(const cv::Matx33d& R) {
+  const cv::Matx33d Rt = R.t();
+  for (auto& h : hist_) h.second = h.second * Rt;
+  for (Carried& c : prop_) c.R = c.R * Rt;
+  R0_ = R0_ * Rt;
+  R0early_ = R0early_ * Rt;
+}
+
 void LossGuard::endFrame(double t, bool tracking, const Pose& pose) {
   static const bool off = std::getenv("SFM_RELOC_NO_DR") != nullptr;  // diagnosis
   off_ = off;

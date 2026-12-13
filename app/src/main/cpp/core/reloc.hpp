@@ -285,6 +285,10 @@ class LossGuard {
 
   bool inLoss() const { return inLoss_; }
 
+  // The scanner moved its world frame (X' = s R X, Scanner's transformMap): the stored attitudes
+  // follow, or a measurement spanning the change would include its rotation.
+  void transformWorld(const cv::Matx33d& R);
+
  private:
   struct Carried {
     double t;
