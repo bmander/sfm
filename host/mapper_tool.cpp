@@ -4,7 +4,7 @@
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //                            [--drift RATE SEED] [--split-points FILE K]
-//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR] [--drift-calib FILE] [--drift-cap CAP] [--drift-along SIGN] [--drift-model]
+//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR] [--drift-calib FILE] [--drift-cap CAP] [--drift-along SIGN] [--drift-model] [--drift-profile P0,..,P4] [--drift-profile-edge P0,..,P4 --profile-edge-labels FILE] [--no-remainder]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -103,7 +103,15 @@ int runMapperPassTool(int argc, char** argv) {
   // direction at the measured remainder RMS per axis, both by frames since the first observation
   // (piecewise linear between the bins' mean frames, flat past the last).
   bool driftModel = false;
-  std::vector<double> dmF, dmAlong, dmRem;  // --drift-cap CAP: the drift stops growing at CAP px per axis RMS
+  std::vector<double> dmF, dmAlong, dmRem;
+  // S2e revised: --drift-profile P0,..,P4 (px; keyframe ages 0, 1, 2-4, 5-9, 10+): each
+  // observation offset by its age's value along its own local image motion (the true projections
+  // of the track's neighbouring observations), replacing --drift-model's along curve;
+  // --drift-profile-edge with --profile-edge-labels FILE: the edge profile for labelled tracks;
+  // --no-remainder: the profile alone (no random part).
+  std::vector<double> profOne, profEdge;
+  std::string profEdgePath;
+  bool noRemainder = false;  // --drift-cap CAP: the drift stops growing at CAP px per axis RMS
   int labelCol = 0;  // --label-col N: which label column of a label file (0: the last)
   // --gauge A|B|C|D: keyframe 0's velocity and biases. C (the default, MapperOptions'): velocity
   // free, biases under the window's prior; A: both held (the pre-ruling gauge); B: velocity free,
@@ -133,6 +141,18 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--drift-cap" && i + 1 < argc) driftCap = std::atof(argv[++i]);
     else if (a == "--drift-along" && i + 1 < argc) driftAlong = std::atof(argv[++i]);
     else if (a == "--drift-model") driftModel = true;
+    else if ((a == "--drift-profile" || a == "--drift-profile-edge") && i + 1 < argc) {
+      std::vector<double>& v = a == "--drift-profile" ? profOne : profEdge;
+      v.clear();
+      std::stringstream ps(argv[++i]);
+      std::string c;
+      while (std::getline(ps, c, ',')) v.push_back(std::atof(c.c_str()));
+      if (v.size() != 5) {
+        std::fprintf(stderr, "mapperpass: %s takes 5 comma-separated values (ages 0, 1, 2-4, 5-9, 10+)\n", a.c_str());
+        return 2;
+      }
+    } else if (a == "--profile-edge-labels" && i + 1 < argc) profEdgePath = argv[++i];
+    else if (a == "--no-remainder") noRemainder = true;
     else if (a == "--gauge" && i + 1 < argc) {
       gauge = argv[++i][0];
       if (gauge < 'A' || gauge > 'D') {
@@ -593,6 +613,8 @@ int runMapperPassTool(int argc, char** argv) {
       }
       if (truthObs >= 0) {
         cv::RNG rng(4242);
+        std::vector<char> profLab(d.pts.size(), 0);
+        if (!profEdgePath.empty()) readLabels(profEdgePath, profLab);
         size_t replaced = 0, dropped = 0;
         double frames = 0;
         size_t tracks = 0;
@@ -641,7 +663,29 @@ int runMapperPassTool(int argc, char** argv) {
                 if (cv::norm(m) > 1e-9) m *= 1 / cv::norm(m);
               }
               const cv::Vec2d ur(std::cos(ang), std::sin(ang));
-              add = at(dmAlong) * m + at(dmRem) * std::sqrt(2.0) * ur;
+              add = (profOne.empty() ? at(dmAlong) * m : cv::Vec2d(0, 0)) +
+                    (noRemainder ? 0.0 : at(dmRem)) * std::sqrt(2.0) * ur;
+            }
+            if (!profOne.empty() && ok[j]) {
+              // Local motion: towards the track's next observation (the last: from the previous).
+              int prevK = -1, nextK = 1 << 30, k0 = 1 << 30;
+              for (const auto& q : job0.obs[j]) {
+                k0 = std::min(k0, q.first);
+                if (q.first < o.first) prevK = std::max(prevK, q.first);
+                if (q.first > o.first) nextK = std::min(nextK, q.first);
+              }
+              const int other = nextK < (1 << 30) ? nextK : prevK;
+              cv::Point2d po;
+              if (other >= 0 && project(d.kfs[other].truth, Xt[j], po)) {
+                cv::Vec2d m(po.x - uv.x, po.y - uv.y);
+                if (other < o.first) m = -m;
+                if (cv::norm(m) > 1e-9) {
+                  m *= 1 / cv::norm(m);
+                  const int age = o.first - k0, b = age == 0 ? 0 : age == 1 ? 1 : age <= 4 ? 2 : age <= 9 ? 3 : 4;
+                  const std::vector<double>& pr = profLab[job0.pointId[j]] && !profEdge.empty() ? profEdge : profOne;
+                  add += pr[b] * m;
+                }
+              }
             }
             o.second = cv::Point2f((float)(uv.x + add[0] + rng.gaussian(truthObs)),
                                    (float)(uv.y + add[1] + rng.gaussian(truthObs)));
