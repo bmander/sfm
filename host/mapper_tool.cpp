@@ -72,6 +72,10 @@ int runMapperPassTool(int argc, char** argv) {
   // point's first) and image region; --truth-obs SIGMA replaces every observation by that
   // point's true projection plus iid Gaussian noise of SIGMA px (0: none) before the solves.
   bool truthAudit = false;
+  // --start-scale E: the start (keyframe positions, velocities and points) rescaled about the
+  // origin so that its scale against truth (estimated / true - 1) is E, e.g. -0.03.
+  double startScale = 0;
+  bool haveStartScale = false;
   // --drift RATE SEED (with --truth-obs): each track drifts in its own fixed random direction,
   // RATE px per frame per axis RMS, from its first observation (frame index).
   double driftRate = 0;
@@ -97,6 +101,10 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--readout" && i + 1 < argc) readout = std::atof(argv[++i]);
     else if (a == "--imu-noise" && i + 1 < argc) imuScale = std::atof(argv[++i]);
     else if (a == "--truth-audit") truthAudit = true;
+    else if (a == "--start-scale" && i + 1 < argc) {
+      startScale = std::atof(argv[++i]);
+      haveStartScale = true;
+    }
     else if (a == "--split-points" && i + 2 < argc) {
       splitPath = argv[++i];
       splitK = std::atoi(argv[++i]);
@@ -228,6 +236,25 @@ int runMapperPassTool(int argc, char** argv) {
   o.pixelSigma = d.pixelSigma * 640.0 / d.width;
   o.crossVisitKernel = kernel;
   o.readoutS = readout;
+  if (haveStartScale) {
+    std::vector<cv::Vec3d> e, t;
+    for (const auto& k : d.kfs) {
+      if (!k.hasTruth) continue;
+      e.push_back(k.pose.center());
+      t.push_back(k.truth.center());
+    }
+    if (e.size() < 3) {
+      std::fprintf(stderr, "mapperpass: --start-scale needs truth poses\n");
+      return 1;
+    }
+    const double e0 = 1 / eval::align(e, t, true).s - 1, f = (1 + startScale) / (1 + e0);
+    for (auto& k : job0.kfs) {
+      k.pose.t *= f;
+      k.v *= f;
+    }
+    for (auto& X : job0.X) X *= f;
+    std::printf("start rescaled by %.5f: scale against truth %+.3f%% -> %+.3f%%\n", f, 100 * e0, 100 * startScale);
+  }
   {
     bool all = !d.kfs.empty();
     for (const auto& k : d.kfs) all = all && k.hasTruth;
