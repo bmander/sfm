@@ -3,7 +3,7 @@
 //
 //   sfm_vitime DUMP [--solver dense|sparse|both] [--iters N | --converge] [--prefix N]
 //                   [--window W] [--links valid|all] [--link-td final|built] [--no-gravity]
-//                   [--check] [--restart-check]
+//                   [--check] [--restart-check] [--write-tum PREFIX]
 //
 // Problem (default "full"): every keyframe of the dump (or the first N with --prefix), the first
 // one's pose fixed (the gauge), gravity's direction estimated (--no-gravity: fixed at -z), all
@@ -26,6 +26,8 @@
 // --check runs both solvers from the same start, 1 and then 5 iterations, and prints the
 // largest differences of the results (step equivalence). --restart-check compares the cost
 // at the end of a call with the cost a fresh call computes on the same state, by term.
+// --write-tum PREFIX writes the keyframe poses before and after as PREFIX_before.txt and
+// PREFIX_after.txt (replay's trajectory.txt format), for `sfm_host measure --poses`.
 //
 // Times depend on the machine's load: the 1-minute load average is printed with them.
 #include <algorithm>
@@ -35,6 +37,8 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+
+#include <opencv2/calib3d.hpp>
 
 #include "imu.hpp"
 #include "mapdump.hpp"
@@ -50,6 +54,7 @@ struct Options {
   bool converge = false;
   int prefix = -1, window = -1;
   bool allLinks = false, builtTd = false, gravity = true, check = false, restartCheck = false;
+  std::string tumPrefix;  // --write-tum: keyframe poses before/after, as replay's trajectory.txt
 };
 
 double load1() {
@@ -382,7 +387,25 @@ void report(const char* name, const RunOut& r, const sfm::ViBAProblem& p, double
   std::printf("%s\n", mono ? "cost non-increasing in every iteration" : "cost INCREASED in some iteration");
 }
 
-void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& after) {
+// TUM lines as eval::writeTum writes them (time = the keyframe's frame time; camera-to-world).
+bool writeTum(const std::string& path, const std::vector<double>& t, const std::vector<sfm::Pose>& P) {
+  FILE* f = std::fopen(path.c_str(), "w");
+  if (!f) return false;
+  std::fprintf(f, "# time tx ty tz qx qy qz qw (camera-to-world)\n");
+  for (size_t i = 0; i < P.size(); i++) {
+    const cv::Matx33d Rwc = P[i].R.t();
+    const cv::Vec3d C = P[i].center();
+    cv::Vec3d r;
+    cv::Rodrigues(cv::Mat(Rwc), r);
+    const double th = cv::norm(r), s = th > 1e-12 ? std::sin(th / 2) / th : 0.5;
+    std::fprintf(f, "%.9f %.6f %.6f %.6f %.9f %.9f %.9f %.9f\n", t[i], C[0], C[1], C[2], r[0] * s, r[1] * s, r[2] * s,
+                 std::cos(th / 2));
+  }
+  std::fclose(f);
+  return true;
+}
+
+void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& after, const Options& o) {
   std::vector<cv::Vec3d> a, b;
   double rot = 0;
   for (size_t i = 0; i < after.kfs.size(); i++) {
@@ -415,6 +438,57 @@ void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& afte
     std::printf("truth: after:  scale error %+.2f%%, gravity error %.2f deg (up = -estimated gravity), rigid ATE %.1f mm, "
                 "similarity RMSE %.1f mm\n",
                 e1.scaleErrPct, e1.gravDeg, e1.ateMm, e1.simMm);
+    // Gravity error per 30 s of keyframes, before and after.
+    std::printf("truth: gravity error per 30 s (before -> after):");
+    const double t0 = d.kfs[B.kfOf[0]].t;
+    for (double a = 0;; a += 30) {
+      std::vector<int> idx;
+      std::vector<sfm::Pose> sb, sa;
+      bool any = false;
+      for (size_t i = 0; i < after.kfs.size(); i++) {
+        const double t = d.kfs[B.kfOf[i]].t - t0;
+        any = any || t >= a;
+        if (t < a || t >= a + 30) continue;
+        idx.push_back(B.kfOf[i]);
+        sb.push_back(pb[i]);
+        sa.push_back(pa[i]);
+      }
+      if (!any) break;
+      if (idx.size() < 3) continue;
+      const TruthEval gb = truthEval(d, idx, sb, d.up), ga = truthEval(d, idx, sa, -g);
+      std::printf(" [%.0f-%.0f s: %.2f -> %.2f deg]", a, a + 30, gb.gravDeg, ga.gravDeg);
+    }
+    std::printf("\n");
+  }
+  // Accelerometer and gyro bias, mean over the keyframes (IMU body axes of the run), before
+  // (the dump's states, keyframes that had one) and after.
+  cv::Vec3d ba0(0, 0, 0), ba1(0, 0, 0), bg0(0, 0, 0), bg1(0, 0, 0);
+  int n0 = 0;
+  for (size_t i = 0; i < after.kfs.size(); i++) {
+    const mapdump::Keyframe& k = d.kfs[B.kfOf[i]];
+    if (k.hasState) {
+      ba0 += k.ba;
+      bg0 += k.bg;
+      n0++;
+    }
+    ba1 += after.kfs[i].ba;
+    bg1 += after.kfs[i].bg;
+  }
+  const double n1 = (double)after.kfs.size();
+  if (n0) {
+    ba0 *= 1.0 / n0;
+    bg0 *= 1.0 / n0;
+  }
+  std::printf("biases, mean over keyframes (body axes): ba before (%.4f %.4f %.4f) after (%.4f %.4f %.4f) m/s^2; "
+              "bg before (%.5f %.5f %.5f) after (%.5f %.5f %.5f) rad/s\n",
+              ba0[0], ba0[1], ba0[2], ba1[0] / n1, ba1[1] / n1, ba1[2] / n1, bg0[0], bg0[1], bg0[2], bg1[0] / n1,
+              bg1[1] / n1, bg1[2] / n1);
+  if (!o.tumPrefix.empty()) {
+    std::vector<double> t;
+    for (size_t i = 0; i < after.kfs.size(); i++) t.push_back(d.kfs[B.kfOf[i]].t);
+    const bool ok = writeTum(o.tumPrefix + "_before.txt", t, pb) && writeTum(o.tumPrefix + "_after.txt", t, pa);
+    std::printf("%s %s_before.txt and _after.txt (for sfm_host measure --poses ... --poses-metric)\n",
+                ok ? "wrote" : "could not write", o.tumPrefix.c_str());
   }
 }
 
@@ -436,6 +510,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-gravity") o.gravity = false;
     else if (a == "--check") o.check = true;
     else if (a == "--restart-check") o.restartCheck = true;
+    else if (a == "--write-tum") o.tumPrefix = next();
     else if (a[0] != '-' && path.empty()) path = a;
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -503,7 +578,7 @@ int main(int argc, char** argv) {
     const double l0 = load1();
     const RunOut r = solve(std::string(which) == "dense" ? &sfm::viBundleAdjust : &sfm::viBundleAdjustSparse, p, o);
     report(which, r, p, l0);
-    if (o.window <= 0) oracle(d, B, p);
+    if (o.window <= 0) oracle(d, B, p, o);
   }
   return 0;
 }

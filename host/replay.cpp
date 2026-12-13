@@ -165,6 +165,18 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
       std::printf("focal length scaled by %.4f (SFM_FOCAL_SCALE)\n", fs);
     }
   }
+  // SFM_PP_SHIFT=D or DX,DY moves the principal point the scanner is given by that many pixels
+  // (D: both cx and cy), for intrinsics-sensitivity ensembles; the frames are unchanged.
+  if (const char* e = std::getenv("SFM_PP_SHIFT")) {
+    double dx = 0, dy = 0;
+    const int n = std::sscanf(e, "%lf,%lf", &dx, &dy);
+    if (n == 1) dy = dx;
+    if (n >= 1 && std::abs(dx) < 50 && std::abs(dy) < 50) {
+      q.K.cx += dx;
+      q.K.cy += dy;
+      std::printf("principal point moved by (%+.3f, %+.3f) px (SFM_PP_SHIFT)\n", dx, dy);
+    }
+  }
   const double t0 = q.frameT[idx.front()], t1 = q.frameT[idx.back()];
   std::printf("%s: %zu frames, %.1f s, %dx%d, fx %.1f fy %.1f cx %.1f cy %.1f\n", q.name.c_str(), idx.size(), t1 - t0,
               q.size.width, q.size.height, q.K.fx, q.K.fy, q.K.cx, q.K.cy);

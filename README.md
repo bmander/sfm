@@ -139,6 +139,7 @@ Environment variables, read once. None changes what the app does: the app never 
 | `SFM_VIO_NONAVG=1` | Propagation keeps the map's gravity instead of the VI-BA window's. |
 | `SFM_BACKEND_FRAMES=N` | Back end collected N frames after its keyframe (default 4; 0: at once). Re-running with 3/4/5 shows how much of a result is timing noise. |
 | `SFM_FOCAL_SCALE=S` | fx and fy given to the scanner times S (replay, EuRoC, scenarios; the frames are unchanged). |
+| `SFM_PP_SHIFT=D` or `DX,DY` | principal point given to the scanner moved by D px (both axes) or DX, DY (replay, EuRoC, measure; the frames are unchanged). |
 | `SFM_CALBA=1` | After the run, a visual-only bundle adjustment of the final map with the focal length (then also k1) free: halves and sigmas. About 1% biased low on the synthetic scenes; the formal sigma is optimistic. `SFM_CALBA_EXACT=px` replaces the observations with exact projections plus noise (solver check). |
 | `SFM_NOMINAL_INTRINSICS=1` | replay: calib.txt's intrinsics instead of camera_info's factory calibration. |
 | `SFM_P_CAM_IMU="x y z"`, `SFM_GYRO_SCALE="sx sy sz"` | replay: override the lever arm; scale the gyro axes. |
