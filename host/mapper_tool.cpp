@@ -3,6 +3,7 @@
 //   sfm_host mapperpass DUMP [--iters N] [--passes N] [--full N] [--force]
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
+//                            [--drift RATE SEED] [--split-points FILE K]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -71,9 +72,16 @@ int runMapperPassTool(int argc, char** argv) {
   // point's first) and image region; --truth-obs SIGMA replaces every observation by that
   // point's true projection plus iid Gaussian noise of SIGMA px (0: none) before the solves.
   bool truthAudit = false;
+  // --drift RATE SEED (with --truth-obs): each track drifts in its own fixed random direction,
+  // RATE px per frame per axis RMS, from its first observation (frame index).
+  double driftRate = 0;
+  unsigned driftSeed = 1;
   // --drop-points FILE: lines "<dump point index> <0|1>", points labelled 1 are left out of the
   // job; --drop-random N SEED: N points chosen at random are left out (the control).
   std::string dropPath;
+  // --split-points FILE K: points labelled 1 are split into segments of at most K keyframes.
+  std::string splitPath;
+  int splitK = 0;
   int dropRandom = 0;
   unsigned dropSeed = 1;
   double truthObs = -1;  // --imu-noise K: the IMU's noise and bias walk densities times K (a diagnostic)
@@ -89,6 +97,14 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--readout" && i + 1 < argc) readout = std::atof(argv[++i]);
     else if (a == "--imu-noise" && i + 1 < argc) imuScale = std::atof(argv[++i]);
     else if (a == "--truth-audit") truthAudit = true;
+    else if (a == "--split-points" && i + 2 < argc) {
+      splitPath = argv[++i];
+      splitK = std::atoi(argv[++i]);
+    }
+    else if (a == "--drift" && i + 2 < argc) {
+      driftRate = std::atof(argv[++i]);
+      driftSeed = (unsigned)std::atoi(argv[++i]);
+    }
     else if (a == "--drop-points" && i + 1 < argc) dropPath = argv[++i];
     else if (a == "--drop-random" && i + 2 < argc) {
       dropRandom = std::atoi(argv[++i]);
@@ -135,6 +151,15 @@ int runMapperPassTool(int argc, char** argv) {
   job0.gravity = cv::Vec3d(0, 0, -d.gravity);
   for (const auto& k : d.kfs) job0.kfs.push_back({k.t, k.pose, k.v, k.bg, k.ba, k.hasState});
   std::vector<char> drop(d.pts.size(), 0);
+  std::vector<char> split(d.pts.size(), 0);
+  size_t splitPts = 0, splitSegs = 0, splitLost = 0;
+  if (!splitPath.empty()) {
+    std::ifstream f(splitPath);
+    long idx;
+    int lab;
+    while (f >> idx >> lab)
+      if (idx >= 0 && idx < (long)split.size() && lab) split[idx] = 1;
+  }
   if (!dropPath.empty()) {
     std::ifstream f(dropPath);
     long idx;
@@ -165,10 +190,35 @@ int runMapperPassTool(int argc, char** argv) {
     for (size_t i = 0; i < d.pts[m].kf.size(); i++)
       if (d.pts[m].kf[i] >= 0 && d.pts[m].kf[i] <= job0.ks) ob.push_back({d.pts[m].kf[i], d.pts[m].px[i]});
     if (ob.size() < 2) continue;
+    if (splitK > 0 && split[m]) {
+      // Segment test: a labelled track becomes consecutive points of at most splitK keyframes
+      // each (from the segment's first), each starting at the original point; one-observation
+      // segments are left out.
+      std::sort(ob.begin(), ob.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+      size_t a = 0;
+      while (a < ob.size()) {
+        size_t b = a;
+        while (b < ob.size() && ob[b].first - ob[a].first < splitK) b++;
+        if (b - a >= 2) {
+          job0.pointId.push_back((int)m);
+          job0.X.push_back(d.pts[m].X);
+          job0.obs.push_back(std::vector<std::pair<int, cv::Point2f>>(ob.begin() + a, ob.begin() + b));
+          splitSegs++;
+        } else {
+          splitLost += b - a;
+        }
+        a = b;
+      }
+      splitPts++;
+      continue;
+    }
     job0.pointId.push_back((int)m);
     job0.X.push_back(d.pts[m].X);
     job0.obs.push_back(ob);
   }
+  if (splitK > 0)
+    std::printf("split: %zu labelled points into %zu segments of at most %d keyframes; %zu single observations left out\n",
+                splitPts, splitSegs, splitK, splitLost);
   for (const auto& ob : job0.obs) keptObs += ob.size();
   if (droppedPts)
     std::printf("dropped: %zu of %zu dump points (%.1f%%), %zu observations (%.1f%% of those within the job)\n", droppedPts,
@@ -234,6 +284,37 @@ int runMapperPassTool(int argc, char** argv) {
         Xt[j] = X;
         ok[j] = 1;
       }
+      if (truthObs >= 0) {
+        cv::RNG rng(4242);
+        size_t replaced = 0, dropped = 0;
+        double frames = 0;
+        size_t tracks = 0;
+        for (size_t j = 0; j < job0.X.size(); j++) {
+          int f0 = 1 << 30, f1 = -1;
+          for (const auto& o : job0.obs[j]) f0 = std::min(f0, d.kfs[o.first].frame), f1 = std::max(f1, d.kfs[o.first].frame);
+          frames += f1 - f0 + 1;
+          tracks++;
+          // S2d: a per-track drift in a fixed random direction, growing linearly with frames
+          // since the track's first observation (per-axis RMS rate driftRate px/frame).
+          cv::RNG tr(driftSeed * 1000003u + (unsigned)job0.pointId[j]);
+          const double ang = tr.uniform(0.0, 2 * CV_PI), mag = driftRate * std::sqrt(2.0);
+          const cv::Vec2d u(std::cos(ang), std::sin(ang));
+          for (auto& o : job0.obs[j]) {
+            cv::Point2d uv;
+            if (!ok[j] || !project(d.kfs[o.first].truth, Xt[j], uv)) {
+              dropped++;
+              continue;
+            }
+            const double df = d.kfs[o.first].frame - f0;
+            o.second = cv::Point2f((float)(uv.x + mag * df * u[0] + rng.gaussian(truthObs)),
+                                   (float)(uv.y + mag * df * u[1] + rng.gaussian(truthObs)));
+            replaced++;
+          }
+        }
+        std::printf("truth observations: %zu replaced by true projections + %.2f px noise + drift %.4f px/frame per axis "
+                    "(seed %u) (%zu left as they were); mean frames per track %.1f\n",
+                    replaced, truthObs, driftRate, driftSeed, dropped, tracks ? frames / tracks : 0.0);
+      }
       if (truthAudit) {
         // Mean residual by track age (keyframes since the point's first observation), along the
         // track's image motion at that observation (towards the next observation of the point;
@@ -295,22 +376,6 @@ int runMapperPassTool(int argc, char** argv) {
                       ageName[b], nObs[b], ptAlong[b].size(), std::sqrt(rms[b] / nObs[b]), ma, sea, sea > 0 ? ma / sea : 0.0, mc,
                       sec, sec > 0 ? mc / sec : 0.0);
         }
-      }
-      if (truthObs >= 0) {
-        cv::RNG rng(4242);
-        size_t replaced = 0, dropped = 0;
-        for (size_t j = 0; j < job0.X.size(); j++)
-          for (auto& o : job0.obs[j]) {
-            cv::Point2d uv;
-            if (!ok[j] || !project(d.kfs[o.first].truth, Xt[j], uv)) {
-              dropped++;
-              continue;
-            }
-            o.second = cv::Point2f((float)(uv.x + rng.gaussian(truthObs)), (float)(uv.y + rng.gaussian(truthObs)));
-            replaced++;
-          }
-        std::printf("truth observations: %zu replaced by true projections + %.2f px noise (%zu left as they were)\n",
-                    replaced, truthObs, dropped);
       }
     }
   }
