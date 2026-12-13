@@ -340,6 +340,7 @@ int runMapperPassTool(int argc, char** argv) {
     bool all = !d.kfs.empty();
     for (const auto& k : d.kfs) all = all && k.hasTruth;
     if (all) {
+      double lastScaleErr = 0;
       auto camMed = [&](const std::vector<sfm::Pose>& ps) {
         std::vector<cv::Vec3d> e, t;
         for (size_t i = 0; i < ps.size(); i++) {
@@ -349,12 +350,14 @@ int runMapperPassTool(int argc, char** argv) {
         const eval::Similarity S = eval::align(e, t, true);
         std::vector<double> err;
         for (size_t i = 0; i < e.size(); i++) err.push_back(cv::norm(S.apply(e[i]) - t[i]));
+        lastScaleErr = 100 * (1 / S.s - 1);  // estimated / true - 1, as eval::evalMetric
         return 1000 * eval::pct(err, 0.5);
       };
       std::vector<sfm::Pose> dumpPoses;
       for (const auto& k : d.kfs) dumpPoses.push_back(k.pose);
-      std::printf("  against truth: camera median after similarity: dump %.2f mm, pass %.2f mm\n", camMed(dumpPoses),
-                  camMed(r.poses));
+      const double cd = camMed(dumpPoses), sd = lastScaleErr, cp = camMed(r.poses), sp = lastScaleErr;
+      std::printf("  against truth: camera median after similarity: dump %.2f mm, pass %.2f mm; scale (estimated / true - 1, "
+                  "keyframe centres): dump %+.3f%%, pass %+.3f%%\n", cd, cp, sd, sp);
     }
   };
 
