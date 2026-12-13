@@ -5,6 +5,8 @@
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //                            [--drift RATE SEED] [--split-points FILE K]
 //                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR] [--drift-calib FILE] [--drift-cap CAP] [--drift-along SIGN] [--drift-model] [--drift-profile P0,..,P4] [--drift-profile-edge P0,..,P4 --profile-edge-labels FILE] [--no-remainder] [--truth-tracks F SEED] [--perturb SEED]
+//                            [--true-points FILE] [--track-slopes CLASSFILE [--track-slopes-out FILE]] [--swap-worst F]
+//                            [--inject-slopes SEED]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -22,6 +24,7 @@
 // merged points it un-merges, against the truth. --no-kernel solves the flagged observations
 // under Huber like the rest.
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -118,6 +121,21 @@ int runMapperPassTool(int argc, char** argv) {
   // positions +-1 mm per axis, rotations by up to 0.05 deg about a random axis, velocities
   // +-1 cm/s per axis; points' depths from their first observing keyframe +-0.5%; uniform.
   unsigned perturbSeed = 0;
+  // (ii), the tracker's acceptance measure. --true-points FILE: lines "<dump point index> x y z",
+  // the point's true position (world of the truth poses); it replaces the point triangulated
+  // through the true poses wherever given. --track-slopes CLASSFILE (realdata's 5-column labels;
+  // the last column, the worst class over the life, groups the tracks: 0-1 one surface, 2-3
+  // crease or small jump, 4+ narrow edge): per track, the residual against the true projection,
+  // along and across the local image motion (towards the track's next observation; the last:
+  // from the previous), fitted against frames since detection (OLS: intercept, slope px/frame,
+  // slope SE), its RMS and length; the distribution by class and length; with
+  // --track-slopes-out FILE the per-track table. --swap-worst F (with --truth-obs): only the
+  // worst fraction F of the tracks by that RMS get true projections. --inject-slopes SEED (with
+  // --truth-obs): each track gets an along-motion drift slope * frames since its first
+  // observation, slope drawn from the measured one-surface tracks' slopes.
+  std::string truePtsPath, slopesClassPath, slopesOutPath;
+  double swapWorst = -1;
+  unsigned injectSeed = 0;
   // --truth-tracks F SEED (with --truth-obs): only a random fraction F of the tracks (chosen per
   // dump point with SEED) get true projections; the others keep their real observations.
   double truthFrac = 1;
@@ -164,6 +182,11 @@ int runMapperPassTool(int argc, char** argv) {
     } else if (a == "--profile-edge-labels" && i + 1 < argc) profEdgePath = argv[++i];
     else if (a == "--no-remainder") noRemainder = true;
     else if (a == "--perturb" && i + 1 < argc) perturbSeed = (unsigned)std::atoi(argv[++i]);
+    else if (a == "--true-points" && i + 1 < argc) truePtsPath = argv[++i];
+    else if (a == "--track-slopes" && i + 1 < argc) slopesClassPath = argv[++i];
+    else if (a == "--track-slopes-out" && i + 1 < argc) slopesOutPath = argv[++i];
+    else if (a == "--swap-worst" && i + 1 < argc) swapWorst = std::atof(argv[++i]);
+    else if (a == "--inject-slopes" && i + 1 < argc) injectSeed = (unsigned)std::atoi(argv[++i]);
     else if (a == "--truth-tracks" && i + 2 < argc) {
       truthFrac = std::atof(argv[++i]);
       truthFracSeed = (unsigned)std::atoi(argv[++i]);
@@ -463,7 +486,7 @@ int runMapperPassTool(int argc, char** argv) {
       std::fprintf(stderr, "mapperpass: --drift-calib needs a truth pose for every keyframe\n");
       return 1;
     }
-    if (all && (truthAudit || truthObs >= 0 || !calibPath.empty())) {
+    if (all && (truthAudit || truthObs >= 0 || !calibPath.empty() || !slopesClassPath.empty())) {
       const sfm::Intrinsics& K = job0.K;
       auto project = [&](const sfm::Pose& P, const cv::Vec3d& X, cv::Point2d& uv) {
         const cv::Vec3d c = P.R * X + P.t;
@@ -512,6 +535,190 @@ int runMapperPassTool(int argc, char** argv) {
         Xt[j] = X;
         ok[j] = 1;
       }
+      std::vector<char> trueGeom(job0.X.size(), 0);
+      if (!truePtsPath.empty()) {
+        std::map<long, cv::Vec3d> tp;
+        std::ifstream f(truePtsPath);
+        std::string line;
+        while (std::getline(f, line)) {
+          if (line.empty() || line[0] == '#') continue;
+          std::istringstream is(line);
+          long idx;
+          cv::Vec3d X;
+          if (is >> idx >> X[0] >> X[1] >> X[2]) tp[idx] = X;
+        }
+        size_t n = 0;
+        for (size_t j = 0; j < job0.X.size(); j++) {
+          const auto it = tp.find(job0.pointId[j]);
+          if (it == tp.end()) continue;
+          Xt[j] = it->second;
+          ok[j] = 1;
+          trueGeom[j] = 1;
+          n++;
+        }
+        std::printf("true points: %zu in %s, %zu of %zu job tracks use them\n", tp.size(), truePtsPath.c_str(), n,
+                    job0.X.size());
+      }
+      // Per-track fits (ii).
+      struct TrackFit {
+        int j = -1, cls = -1, n = 0;
+        double len = 0, rms = 0, a0 = 0, sa = 0, seA = 0, c0 = 0, sc = 0, seC = 0;
+      };
+      std::vector<TrackFit> fits;
+      std::vector<double> rmsOf(job0.X.size(), -1);
+      // Local motion direction at observation i of a track (sorted by keyframe), true projections.
+      auto localMotion = [&](const std::vector<std::pair<int, cv::Point2f>>& ob, size_t i, const cv::Vec3d& X,
+                             const cv::Point2d& uv, cv::Vec2d& m) {
+        const size_t o = i + 1 < ob.size() ? i + 1 : i - 1;
+        cv::Point2d po;
+        if (!project(d.kfs[ob[o].first].truth, X, po)) return false;
+        m = cv::Vec2d(po.x - uv.x, po.y - uv.y);
+        if (o < i) m = -m;
+        const double nm = cv::norm(m);
+        if (nm < 1e-9) return false;
+        m *= 1 / nm;
+        return true;
+      };
+      if (!slopesClassPath.empty() || swapWorst >= 0 || injectSeed) {
+        std::vector<int> cls(d.pts.size(), -1);
+        if (!slopesClassPath.empty()) {
+          std::ifstream f(slopesClassPath);
+          std::string line;
+          while (std::getline(f, line)) {
+            std::istringstream is(line);
+            long idx;
+            std::vector<int> v;
+            int x;
+            if (!(is >> idx)) continue;
+            while (is >> x) v.push_back(x);
+            if (!v.empty() && idx >= 0 && idx < (long)cls.size()) cls[idx] = v.back();
+          }
+        }
+        for (size_t j = 0; j < job0.X.size(); j++) {
+          if (!ok[j] || (!truePtsPath.empty() && !trueGeom[j])) continue;
+          std::vector<std::pair<int, cv::Point2f>> ob = job0.obs[j];
+          std::sort(ob.begin(), ob.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+          if (ob.size() < 2) continue;
+          std::vector<double> df, al, ac;
+          double ss = 0;
+          for (size_t i = 0; i < ob.size(); i++) {
+            cv::Point2d uv;
+            cv::Vec2d m;
+            if (!project(d.kfs[ob[i].first].truth, Xt[j], uv) || !localMotion(ob, i, Xt[j], uv, m)) continue;
+            const cv::Vec2d r(ob[i].second.x - uv.x, ob[i].second.y - uv.y);
+            df.push_back(d.kfs[ob[i].first].frame - d.kfs[ob[0].first].frame);
+            al.push_back(r.dot(m));
+            ac.push_back(r[0] * -m[1] + r[1] * m[0]);
+            ss += r.dot(r);
+          }
+          TrackFit t;
+          t.j = (int)j;
+          t.cls = cls[job0.pointId[j]];
+          t.n = (int)df.size();
+          if (t.n == 0) continue;
+          t.len = df.back();
+          t.rms = std::sqrt(ss / t.n);
+          rmsOf[j] = t.rms;
+          if (t.n >= 3) {
+            double mx = 0;
+            for (double x : df) mx += x;
+            mx /= t.n;
+            double sxx = 0;
+            for (double x : df) sxx += (x - mx) * (x - mx);
+            auto fit = [&](const std::vector<double>& y, double& a0, double& sl, double& se) {
+              double my = 0, sxy = 0;
+              for (double v : y) my += v;
+              my /= t.n;
+              for (int i = 0; i < t.n; i++) sxy += (df[i] - mx) * (y[i] - my);
+              sl = sxx > 0 ? sxy / sxx : 0;
+              a0 = my - sl * mx;
+              double sr = 0;
+              for (int i = 0; i < t.n; i++) sr += std::pow(y[i] - a0 - sl * df[i], 2);
+              se = sxx > 0 ? std::sqrt(sr / (t.n - 2) / sxx) : 0;
+            };
+            if (sxx > 0) {
+              fit(al, t.a0, t.sa, t.seA);
+              fit(ac, t.c0, t.sc, t.seC);
+              fits.push_back(t);
+            }
+          }
+        }
+        auto group = [](const TrackFit& t) { return t.cls < 0 ? -1 : t.cls <= 1 ? 0 : t.cls <= 3 ? 1 : 2; };
+        const char* gname[] = {"one-surface", "crease/small jump", "narrow edge"};
+        auto summary = [&](const char* name, const std::function<bool(const TrackFit&)>& in) {
+          std::vector<double> A, C;
+          int bA = 0, bC = 0;
+          for (const auto& t : fits)
+            if (in(t)) {
+              A.push_back(t.sa);
+              C.push_back(t.sc);
+              bA += t.seA > 0 && std::abs(t.sa) > 3 * t.seA;
+              bC += t.seC > 0 && std::abs(t.sc) > 3 * t.seC;
+            }
+          if (A.empty()) return;
+          auto stats = [](std::vector<double> v, double* q) {
+            double m = 0, s2 = 0;
+            for (double x : v) m += x;
+            m /= v.size();
+            for (double x : v) s2 += (x - m) * (x - m);
+            std::sort(v.begin(), v.end());
+            const double qs[5] = {0.05, 0.25, 0.5, 0.75, 0.95};
+            for (int k = 0; k < 5; k++) q[k] = v[std::min(v.size() - 1, (size_t)(qs[k] * (v.size() - 1) + 0.5))];
+            q[5] = m;
+            q[6] = v.size() > 1 ? std::sqrt(s2 / (v.size() - 1)) : 0;
+          };
+          double qa[7], qc[7];
+          stats(A, qa);
+          stats(C, qc);
+          std::printf("  %-34s n %4zu | along mean %+.5f SD %.5f (SE of mean %.5f) q5/25/50/75/95 %+.4f %+.4f %+.4f %+.4f "
+                      "%+.4f, beyond 3 SE %.0f%% | across mean %+.5f SD %.5f q5/50/95 %+.4f %+.4f %+.4f, beyond 3 SE %.0f%%\n",
+                      name, A.size(), qa[5], qa[6], qa[6] / std::sqrt((double)A.size()), qa[0], qa[1], qa[2], qa[3], qa[4],
+                      100.0 * bA / A.size(), qc[5], qc[6], qc[0], qc[2], qc[4], 100.0 * bC / C.size());
+        };
+        if (!slopesClassPath.empty()) {
+          std::printf("track slopes (px per frame) against the %s point's projection, %zu tracks with 3+ observations:\n",
+                      truePtsPath.empty() ? "TRIANGULATED (true poses)" : "TRUE", fits.size());
+          summary("all", [](const TrackFit&) { return true; });
+          for (int g = 0; g < 3; g++) {
+            summary(gname[g], [&](const TrackFit& t) { return group(t) == g; });
+            const double lb[4] = {0, 50, 150, 1e9};
+            for (int l = 0; l < 3; l++) {
+              char nm[64];
+              std::snprintf(nm, sizeof nm, "  %s, %s frames", gname[g], l == 0 ? "< 50" : l == 1 ? "50-150" : "> 150");
+              summary(nm, [&](const TrackFit& t) { return group(t) == g && t.len >= lb[l] && t.len < lb[l + 1]; });
+            }
+          }
+          if (!slopesOutPath.empty()) {
+            FILE* f = std::fopen(slopesOutPath.c_str(), "w");
+            if (f) {
+              std::fprintf(f, "# point class n frames rms along_intercept along_slope along_slope_se across_intercept "
+                              "across_slope across_slope_se (px, px/frame; against the %s point)\n",
+                           truePtsPath.empty() ? "triangulated" : "true");
+              for (const auto& t : fits)
+                std::fprintf(f, "%d %d %d %.0f %.4f %.4f %.6f %.6f %.4f %.6f %.6f\n", job0.pointId[t.j], t.cls, t.n, t.len,
+                             t.rms, t.a0, t.sa, t.seA, t.c0, t.sc, t.seC);
+              std::fclose(f);
+              std::printf("  per-track table: %s\n", slopesOutPath.c_str());
+            }
+          }
+        }
+      }
+      // --swap-worst: the selection of tracks to replace.
+      std::vector<char> swapSel;
+      if (swapWorst >= 0) {
+        std::vector<std::pair<double, size_t>> r;
+        for (size_t j = 0; j < job0.X.size(); j++)
+          if (rmsOf[j] >= 0) r.push_back({rmsOf[j], j});
+        std::sort(r.rbegin(), r.rend());
+        swapSel.assign(job0.X.size(), 0);
+        const size_t k = (size_t)std::llround(swapWorst * r.size());
+        for (size_t i = 0; i < k && i < r.size(); i++) swapSel[r[i].second] = 1;
+        std::printf("swap worst: %zu of %zu tracks (RMS from %.3f px down to %.3f px) get true projections\n", k, r.size(),
+                    r.empty() ? 0.0 : r.front().first, k > 0 && k <= r.size() ? r[k - 1].first : 0.0);
+      }
+      std::vector<double> oneSurfSlopes;
+      for (const auto& t : fits)
+        if (t.cls >= 0 && t.cls <= 1) oneSurfSlopes.push_back(t.sa);
       if (!calibPath.empty()) {
         std::vector<char> lab(d.pts.size(), 0);
         readLabels(calibPath, lab);
@@ -657,7 +864,14 @@ int runMapperPassTool(int argc, char** argv) {
         double frames = 0;
         size_t tracks = 0;
         size_t keptReal = 0;
+        cv::RNG slopeRng(injectSeed * 31337u + 5u);
+        if (injectSeed && oneSurfSlopes.empty())
+          std::fprintf(stderr, "mapperpass: --inject-slopes needs --track-slopes with one-surface tracks\n");
         for (size_t j = 0; j < job0.X.size(); j++) {
+          if (!swapSel.empty() && !swapSel[j]) {
+            keptReal++;
+            continue;
+          }
           if (truthFrac < 1) {
             cv::RNG sel(truthFracSeed * 7919u + (unsigned)job0.pointId[j] * 2654435761u);
             if (sel.uniform(0.0, 1.0) >= truthFrac) {
@@ -665,6 +879,8 @@ int runMapperPassTool(int argc, char** argv) {
               continue;
             }
           }
+          const double trackSlope =
+              oneSurfSlopes.empty() ? 0.0 : oneSurfSlopes[(size_t)slopeRng.uniform(0, (int)oneSurfSlopes.size())];
           int f0 = 1 << 30, f1 = -1;
           for (const auto& o : job0.obs[j]) f0 = std::min(f0, d.kfs[o.first].frame), f1 = std::max(f1, d.kfs[o.first].frame);
           frames += f1 - f0 + 1;
@@ -732,6 +948,15 @@ int runMapperPassTool(int argc, char** argv) {
                   add += pr[b] * m;
                 }
               }
+            }
+            if (injectSeed && !oneSurfSlopes.empty() && ok[j]) {
+              std::vector<std::pair<int, cv::Point2f>> ob = job0.obs[j];
+              std::sort(ob.begin(), ob.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+              size_t i = 0;
+              while (i < ob.size() && ob[i].first != o.first) i++;
+              cv::Vec2d m;
+              if (ob.size() >= 2 && i < ob.size() && localMotion(ob, i, Xt[j], uv, m))
+                add += trackSlope * df * m;
             }
             o.second = cv::Point2f((float)(uv.x + add[0] + rng.gaussian(truthObs)),
                                    (float)(uv.y + add[1] + rng.gaussian(truthObs)));
