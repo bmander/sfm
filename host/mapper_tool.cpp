@@ -4,7 +4,7 @@
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //                            [--drift RATE SEED] [--split-points FILE K]
-//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR] [--drift-calib FILE] [--drift-cap CAP] [--drift-along SIGN]
+//                            [--start-scale E] [--tight] [--label-col N] [--gauge A|B|C|D] [--euroc-ref DIR] [--drift-calib FILE] [--drift-cap CAP] [--drift-along SIGN] [--drift-model]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -97,7 +97,13 @@ int runMapperPassTool(int argc, char** argv) {
   double driftCap = 1e30;
   // --drift-along SIGN: the drift points along (+1) or against (-1, a lag) the track's own image
   // motion (its first to last true projection) instead of a random direction (0, the default).
-  double driftAlong = 0;  // --drift-cap CAP: the drift stops growing at CAP px per axis RMS
+  double driftAlong = 0;
+  // --drift-model (with --drift-calib, --truth-obs and --drift 0 SEED): S2e, the measured drift
+  // injected: along each track's motion the measured mean along-motion curve, plus a random
+  // direction at the measured remainder RMS per axis, both by frames since the first observation
+  // (piecewise linear between the bins' mean frames, flat past the last).
+  bool driftModel = false;
+  std::vector<double> dmF, dmAlong, dmRem;  // --drift-cap CAP: the drift stops growing at CAP px per axis RMS
   int labelCol = 0;  // --label-col N: which label column of a label file (0: the last)
   // --gauge A|B|C|D: keyframe 0's velocity and biases. C (the default, MapperOptions'): velocity
   // free, biases under the window's prior; A: both held (the pre-ruling gauge); B: velocity free,
@@ -126,6 +132,7 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--drift-calib" && i + 1 < argc) calibPath = argv[++i];
     else if (a == "--drift-cap" && i + 1 < argc) driftCap = std::atof(argv[++i]);
     else if (a == "--drift-along" && i + 1 < argc) driftAlong = std::atof(argv[++i]);
+    else if (a == "--drift-model") driftModel = true;
     else if (a == "--gauge" && i + 1 < argc) {
       gauge = argv[++i][0];
       if (gauge < 'A' || gauge > 'D') {
@@ -514,6 +521,71 @@ int runMapperPassTool(int argc, char** argv) {
           }
         double m[nb] = {};
         for (const auto& q : obsDf) m[q.first] += std::pow(std::min(bR * q.second, bC), 2);
+        {
+          // S2e: signed along-motion mean (motion = the track's first to last true projection),
+          // across-motion mean, and the remainder RMS per axis after the along mean, by frames
+          // since the first observation; SE clustered by point.
+          const double edges[] = {0, 15, 30, 60, 120, 240, 1e9};
+          const int nf = 6;
+          std::vector<std::vector<double>> pa(nf), pc(nf);
+          std::vector<std::vector<std::pair<double, cv::Vec2d>>> raw(nf);  // (df, d in (along, across))
+          for (size_t j = 0; j < job0.X.size(); j++) {
+            if (!ok[j] || lab[job0.pointId[j]]) continue;
+            std::vector<std::pair<int, cv::Point2f>> ob = job0.obs[j];
+            std::sort(ob.begin(), ob.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            cv::Point2d u0, ua, ub;
+            if (ob.size() < 2 || !project(d.kfs[ob[0].first].truth, Xt[j], u0) ||
+                !project(d.kfs[ob.back().first].truth, Xt[j], ub))
+              continue;
+            cv::Vec2d m(ub.x - u0.x, ub.y - u0.y);
+            if (cv::norm(m) < 1e-9) continue;
+            m *= 1 / cv::norm(m);
+            const cv::Vec2d r0(ob[0].second.x - u0.x, ob[0].second.y - u0.y);
+            double sa[nf] = {}, sc[nf] = {};
+            int cn[nf] = {};
+            for (size_t i = 1; i < ob.size(); i++) {
+              if (!project(d.kfs[ob[i].first].truth, Xt[j], ua)) continue;
+              const cv::Vec2d r(ob[i].second.x - ua.x - r0[0], ob[i].second.y - ua.y - r0[1]);
+              const double df = d.kfs[ob[i].first].frame - d.kfs[ob[0].first].frame;
+              int b = 0;
+              while (b + 1 < nf && df >= edges[b + 1]) b++;
+              const double al = r.dot(m), ac = r[0] * -m[1] + r[1] * m[0];
+              sa[b] += al, sc[b] += ac, cn[b]++;
+              raw[b].push_back({df, cv::Vec2d(al, ac)});
+            }
+            for (int b = 0; b < nf; b++)
+              if (cn[b]) pa[b].push_back(sa[b] / cn[b]), pc[b].push_back(sc[b] / cn[b]);
+          }
+          auto ms = [](const std::vector<double>& v, double& mean, double& se) {
+            mean = 0;
+            for (double x : v) mean += x;
+            mean /= std::max<size_t>(1, v.size());
+            double q = 0;
+            for (double x : v) q += (x - mean) * (x - mean);
+            se = v.size() > 1 ? std::sqrt(q / (v.size() - 1) / v.size()) : 0;
+          };
+          std::printf("  S2e by frames since the first observation: bin [obs, points, mean frames] along mean (SE), across "
+                      "mean (SE), remainder RMS per axis\n");
+          dmF.clear(), dmAlong.clear(), dmRem.clear();
+          for (int b = 0; b < nf; b++) {
+            if (raw[b].empty()) continue;
+            double am, ase, cm, cse, mf = 0, ra = 0;
+            ms(pa[b], am, ase);
+            ms(pc[b], cm, cse);
+            // Observation-weighted along mean for the model and the remainder (both axes).
+            double aw = 0;
+            for (const auto& q : raw[b]) mf += q.first, aw += q.second[0];
+            mf /= raw[b].size();
+            aw /= raw[b].size();
+            for (const auto& q : raw[b]) ra += std::pow(q.second[0] - aw, 2) + std::pow(q.second[1], 2);
+            const double rem = std::sqrt(ra / (2.0 * raw[b].size()));
+            std::printf("    [%g, %g) [%zu, %zu, %.1f]: along %+.3f (%.3f, %+.1f SE), obs-weighted %+.3f; across %+.3f (%.3f, %+.1f SE); "
+                        "remainder %.3f\n",
+                        edges[b], edges[b + 1], raw[b].size(), pa[b].size(), mf, am, ase, ase > 0 ? am / ase : 0.0, aw, cm,
+                        cse, cse > 0 ? cm / cse : 0.0, rem);
+            dmF.push_back(mf), dmAlong.push_back(aw), dmRem.push_back(rem);
+          }
+        }
         std::printf("  capped fit: --drift %.4f SEED --drift-cap %.2f; per age", bR, bC);
         for (int b = 1; b < nb; b++)
           if (nn[b] >= 1) std::printf(" %s: %.3f (data %.3f)", ageName[b], std::sqrt(m[b] / (nn[b] / 2)), std::sqrt(msd[b]));
@@ -550,9 +622,29 @@ int runMapperPassTool(int argc, char** argv) {
               continue;
             }
             const double df = d.kfs[o.first].frame - f0;
-            const double dm = std::min(mag * df, driftCap * std::sqrt(2.0));
-            o.second = cv::Point2f((float)(uv.x + dm * u[0] + rng.gaussian(truthObs)),
-                                   (float)(uv.y + dm * u[1] + rng.gaussian(truthObs)));
+            double dm = std::min(mag * df, driftCap * std::sqrt(2.0));
+            cv::Vec2d add = dm * u;
+            if (driftModel && !dmF.empty()) {
+              // Interpolated measured curves (zero at df = 0).
+              auto at = [&](const std::vector<double>& y) {
+                if (df <= dmF[0]) return y[0] * df / std::max(1e-9, dmF[0]);
+                for (size_t b = 1; b < dmF.size(); b++)
+                  if (df <= dmF[b]) return y[b - 1] + (y[b] - y[b - 1]) * (df - dmF[b - 1]) / (dmF[b] - dmF[b - 1]);
+                return y.back();
+              };
+              int ka = 1 << 30, kb = -1;
+              for (const auto& q : job0.obs[j]) ka = std::min(ka, q.first), kb = std::max(kb, q.first);
+              cv::Point2d pa, pb;
+              cv::Vec2d m(0, 0);
+              if (ok[j] && project(d.kfs[ka].truth, Xt[j], pa) && project(d.kfs[kb].truth, Xt[j], pb)) {
+                m = cv::Vec2d(pb.x - pa.x, pb.y - pa.y);
+                if (cv::norm(m) > 1e-9) m *= 1 / cv::norm(m);
+              }
+              const cv::Vec2d ur(std::cos(ang), std::sin(ang));
+              add = at(dmAlong) * m + at(dmRem) * std::sqrt(2.0) * ur;
+            }
+            o.second = cv::Point2f((float)(uv.x + add[0] + rng.gaussian(truthObs)),
+                                   (float)(uv.y + add[1] + rng.gaussian(truthObs)));
             replaced++;
           }
         }

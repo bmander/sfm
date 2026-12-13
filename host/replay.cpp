@@ -292,7 +292,8 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   // SFM_REPLAY_DIAG=N (host diagnostic): the live level error of every Metric frame, the
   // keyframe poses as they stand when keyframe N exists (evaluated at the end on keyframes 0..N,
   // aligned on those alone, beside the final map on the same keyframes), and a bootstrap
-  // standard error over keyframes of the per-quarter figures.
+  // standard error over keyframes of the per-quarter figures. With SFM_DIAG_DUMP=PATH, also a
+  // map dump at that moment.
   const int diagKf = std::getenv("SFM_REPLAY_DIAG") ? std::atoi(std::getenv("SFM_REPLAY_DIAG")) : -1;
   std::vector<std::pair<int, sfm::Pose>> diagPoses;
   cv::Vec3d diagUp(0, 0, 1);
@@ -405,6 +406,17 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
       const auto sn = scanner.snapshot();
       diagUp = cv::Vec3d(sn->up[0], sn->up[1], sn->up[2]);
       std::printf("diag: keyframe poses captured at frame %zu (%d keyframes, metric %d)\n", j, st.keyframes, (int)sn->metric);
+      // SFM_DIAG_DUMP=PATH: the map as it stands then, as a map dump (mapperpass).
+      if (const char* dp = std::getenv("SFM_DIAG_DUMP")) {
+        const mapdump::Dump dd =
+            mapdump::fromScanner(scanner, cfg, q.K, q.size, q.name, q.imu.gyro, q.imu.accel, [&](int jj, sfm::Pose* P) {
+              const auto it = frameOf.find(jj);
+              if (it == frameOf.end() || q.hasTruth.empty() || !q.hasTruth[it->second]) return false;
+              *P = q.truth[it->second];
+              return true;
+            });
+        std::printf("diag: map dump %s: %s\n", dp, mapdump::save(dp, dd) ? "written" : "NOT written");
+      }
     }
     {
       if (seg.t0 < 0) seg.t0 = q.frameT[k];
