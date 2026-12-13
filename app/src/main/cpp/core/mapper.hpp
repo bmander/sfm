@@ -127,6 +127,7 @@ struct MapperGate {
   double costBefore = 0, costAfter = 0;
   double inlierBefore = 0, inlierAfter = 0;
   double scale = 1, tiltDeg = 0;
+  cv::Vec3d tiltAxis = cv::Vec3d(0, 0, 1);  // where the similarity takes the vertical (R z)
   double worstMoveM = 0, worstMoveLimitM = 0, worstTurnDeg = 0;
   int worstKf = -1;
   bool wide = false;

@@ -1,7 +1,7 @@
 // sfm_host mapperpass: the S4a global mapper's pass (core/mapper.hpp) on a map dump, offline.
 //
 //   sfm_host mapperpass DUMP [--iters N] [--passes N] [--full N] [--force]
-//                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S]
+//                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "imu_log.hpp"
+#include "eval.hpp"
 #include "mapdump.hpp"
 #include "mapper.hpp"
 
@@ -63,6 +64,7 @@ int runMapperPassTool(int argc, char** argv) {
   int iters = 8, passes = 5, full = 100;
   bool force = false, kernel = true;
   double readout = 0;  // --readout SECONDS: rolling-shutter readout (Config::readoutS)
+  double imuScale = 1;  // --imu-noise K: the IMU's noise and bias walk densities times K (a diagnostic)
   std::string mergedPath, pairsPath;
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
@@ -73,6 +75,7 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--force") force = true;
     else if (a == "--no-kernel") kernel = false;
     else if (a == "--readout" && i + 1 < argc) readout = std::atof(argv[++i]);
+    else if (a == "--imu-noise" && i + 1 < argc) imuScale = std::atof(argv[++i]);
     else if (a == "--merged" && i + 1 < argc) mergedPath = argv[++i];
     else if (a == "--pairs" && i + 1 < argc) pairsPath = argv[++i];
     else if (a[0] != '-' && path.empty()) path = a;
@@ -105,6 +108,10 @@ int runMapperPassTool(int argc, char** argv) {
   job0.imu.accelNoise = d.accelNoise;
   job0.imu.gyroBiasWalk = d.gyroBiasWalk;
   job0.imu.accelBiasWalk = d.accelBiasWalk;
+  job0.imu.gyroNoise *= imuScale;
+  job0.imu.accelNoise *= imuScale;
+  job0.imu.gyroBiasWalk *= imuScale;
+  job0.imu.accelBiasWalk *= imuScale;
   job0.imu.gravity = d.gravity;
   job0.gravity = cv::Vec3d(0, 0, -d.gravity);
   for (const auto& k : d.kfs) job0.kfs.push_back({k.t, k.pose, k.v, k.bg, k.ba, k.hasState});
@@ -143,6 +150,27 @@ int runMapperPassTool(int argc, char** argv) {
                 what, r.links, r.linksDropped, r.initialCost, r.finalCost, r.iterations,
                 r.iterations > 0 ? r.ms / r.iterations : 0.0, r.ms, 100 * r.inlierBefore, 100 * r.inlierAfter,
                 100 * (f.scale - 1), f.tiltDeg, tilt, g.pass ? "pass" : "REJECT: ", g.reason.c_str());
+    // Against the dump's truth poses, when every keyframe has one: the camera centres' median
+    // error after a similarity alignment (the suite's "cam" column), for the dump and the pass.
+    bool all = !d.kfs.empty();
+    for (const auto& k : d.kfs) all = all && k.hasTruth;
+    if (all) {
+      auto camMed = [&](const std::vector<sfm::Pose>& ps) {
+        std::vector<cv::Vec3d> e, t;
+        for (size_t i = 0; i < ps.size(); i++) {
+          e.push_back(ps[i].center());
+          t.push_back(d.kfs[i].truth.center());
+        }
+        const eval::Similarity S = eval::align(e, t, true);
+        std::vector<double> err;
+        for (size_t i = 0; i < e.size(); i++) err.push_back(cv::norm(S.apply(e[i]) - t[i]));
+        return 1000 * eval::pct(err, 0.5);
+      };
+      std::vector<sfm::Pose> dumpPoses;
+      for (const auto& k : d.kfs) dumpPoses.push_back(k.pose);
+      std::printf("  against truth: camera median after similarity: dump %.2f mm, pass %.2f mm\n", camMed(dumpPoses),
+                  camMed(r.poses));
+    }
   };
 
   // The full solve, from the dump.

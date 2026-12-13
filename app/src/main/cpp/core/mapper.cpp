@@ -398,6 +398,7 @@ MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wi
   g.scale = s;
   const cv::Vec3d z = R * cv::Vec3d(0, 0, 1);
   g.tiltDeg = std::acos(std::max(-1.0, std::min(1.0, z[2]))) * 180 / CV_PI;
+  g.tiltAxis = z;
   // Condition 4 on the result with the similarity removed.
   Sim3 inv;
   inv.s = 1 / s;

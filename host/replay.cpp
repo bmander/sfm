@@ -289,6 +289,13 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
 #endif
     return -1;
   };
+  // SFM_REPLAY_DIAG=N (host diagnostic): the live level error of every Metric frame, the
+  // keyframe poses as they stand when keyframe N exists (evaluated at the end on keyframes 0..N,
+  // aligned on those alone, beside the final map on the same keyframes), and a bootstrap
+  // standard error over keyframes of the per-quarter figures.
+  const int diagKf = std::getenv("SFM_REPLAY_DIAG") ? std::atoi(std::getenv("SFM_REPLAY_DIAG")) : -1;
+  std::vector<std::pair<int, sfm::Pose>> diagPoses;
+  cv::Vec3d diagUp(0, 0, 1);
   double levelErr[4][3] = {};
   int levelN[4] = {};
   for (size_t j = 0; j < idx.size(); j++) {
@@ -386,10 +393,19 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
           levelErr[qq][1] += ang(fp.pose.R * (-gw), upTrue);
           levelErr[qq][2] += ang(cv::Vec3d(0, 0, 1), -gw);
           levelN[qq]++;
+          if (diagKf >= 0)
+            std::printf("diag: live level frame %zu kf %d: %.3f deg\n", j, scanner.status().keyframes - 1,
+                        ang(fp.pose.R * cv::Vec3d(0, 0, 1), upTrue));
         }
       }
     }
     const sfm::Status st = scanner.status();
+    if (diagKf >= 0 && diagPoses.empty() && st.keyframes > diagKf) {
+      diagPoses = scanner.keyframePoses();
+      const auto sn = scanner.snapshot();
+      diagUp = cv::Vec3d(sn->up[0], sn->up[1], sn->up[2]);
+      std::printf("diag: keyframe poses captured at frame %zu (%d keyframes, metric %d)\n", j, st.keyframes, (int)sn->metric);
+    }
     {
       if (seg.t0 < 0) seg.t0 = q.frameT[k];
       seg.tracking += st.state == sfm::State::Tracking;
@@ -935,6 +951,62 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
           std::printf(" [%+.1f%% %.2f deg]", mq.scaleErrPct, mq.gravDeg);
         }
         std::printf("\n");
+        if (diagKf >= 0) {
+          // Truth-matched lists for a set of keyframe poses, keyframes 0..last only.
+          auto matched = [&](const std::vector<std::pair<int, sfm::Pose>>& ps, int last, std::vector<cv::Vec3d>& E,
+                             std::vector<cv::Vec3d>& G, std::vector<sfm::Pose>& P, std::vector<cv::Vec3d>& U) {
+            for (int i = 0; i < (int)ps.size() && i <= last; i++) {
+              const int k = frameOf[ps[i].first];
+              if (!q.hasTruth[k]) continue;
+              E.push_back(ps[i].second.center());
+              G.push_back(q.truth[k].center());
+              P.push_back(ps[i].second);
+              U.push_back(refUp ? q.refUpCam[k] : q.truth[k].R * cv::Vec3d(0, 0, 1));
+            }
+          };
+          if (!diagPoses.empty()) {
+            std::vector<cv::Vec3d> E, G, U, E2, G2, U2;
+            std::vector<sfm::Pose> P, P2;
+            matched(diagPoses, diagKf, E, G, P, U);
+            matched(kfs, diagKf, E2, G2, P2, U2);
+            const eval::MetricEval a = eval::evalMetric(E, G, P, diagUp, U), b = eval::evalMetric(E2, G2, P2, upModel, U2);
+            std::printf("diag: keyframes 0-%d (%zu with truth), aligned on those alone: map at kf %d: scale error %+.2f%%, "
+                        "gravity error %.2f deg, rigid RMSE %.1f mm; final map: %+.2f%%, %.2f deg, %.1f mm\n",
+                        diagKf, E.size(), diagKf, a.scaleErrPct, a.gravDeg, a.ateRmseMm, b.scaleErrPct, b.gravDeg, b.ateRmseMm);
+          }
+          // Bootstrap over keyframes (200 resamples with replacement, within each quarter).
+          cv::RNG rng(12345);
+          std::printf("diag: bootstrap SE over keyframes (200 resamples): whole");
+          for (int qa = -1; qa < 4; qa++) {
+            const size_t nq4 = est.size() / 4;
+            const size_t a = qa < 0 ? 0 : qa * nq4, b = qa < 0 || qa == 3 ? est.size() : a + nq4;
+            if (b - a < 3) continue;
+            std::vector<double> sc, gr;
+            for (int r = 0; r < 200; r++) {
+              std::vector<cv::Vec3d> e1, g1, u1;
+              std::vector<sfm::Pose> p1;
+              for (size_t i = a; i < b; i++) {
+                const size_t m = a + (size_t)rng.uniform(0, (int)(b - a));
+                e1.push_back(est[m]);
+                g1.push_back(gt[m]);
+                u1.push_back(upCam[m]);
+                p1.push_back(estPoses[m]);
+              }
+              const eval::MetricEval mq = eval::evalMetric(e1, g1, p1, upModel, u1);
+              sc.push_back(mq.scaleErrPct);
+              gr.push_back(mq.gravDeg);
+            }
+            auto sd = [](const std::vector<double>& v) {
+              double m = 0, s2 = 0;
+              for (double x : v) m += x;
+              m /= v.size();
+              for (double x : v) s2 += (x - m) * (x - m);
+              return std::sqrt(s2 / (v.size() - 1));
+            };
+            std::printf("%s [scale %.2f pts, gravity %.3f deg]", qa < 0 ? "" : qa == 0 ? "; quarters" : "", sd(sc), sd(gr));
+          }
+          std::printf("\n");
+        }
       }
     }
   }

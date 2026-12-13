@@ -1614,6 +1614,9 @@ struct Scanner::Impl {
     } else if (g.pass) {
       mapr.pending = false;
     }
+    if (say && std::getenv("SFM_MAPPER_TILT"))
+      std::printf(" [tilt vector: vertical -> (%+.4f, %+.4f) deg in x, y]", g.tiltAxis[0] * 180 / CV_PI,
+                  g.tiltAxis[1] * 180 / CV_PI);
     if (say)
       std::printf("; links %d (%d dropped); cost %.1f -> %.1f in %d it; inliers %.2f%% -> %.2f%%; centres: scale %+.3f%%, "
                   "tilt %.3f deg, worst neighbour move %.1f mm (limit %.1f) / %.3f deg; %zu outlier obs [%.0f ms] -> %s%s\n",
