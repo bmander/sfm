@@ -4,7 +4,8 @@
 //   sfm_vitime DUMP [--solver dense|sparse|both] [--iters N | --converge] [--prefix N]
 //                   [--window W] [--links valid|all] [--link-td final|built] [--no-gravity]
 //                   [--check] [--restart-check] [--write-tum PREFIX] [--rs SKEW_MS] [--lever X,Y,Z]
-//                   [--lever-free] [--td-add MS] [--accel-scale S] [--focal-scale S]
+//                   [--lever-free] [--td-add MS] [--accel-scale S] [--focal-scale S] [--ba-prior X,Y,Z]
+//                   [--residuals FILE]
 // Perturbations for sensitivity tests: --td-add shifts the IMU links' time offset, --accel-scale
 // multiplies the raw accelerometer samples, --focal-scale reinterprets the observations through
 // fx, fy times S.
@@ -62,9 +63,12 @@ struct Options {
   int prefix = -1, window = -1;
   bool allLinks = false, builtTd = false, gravity = true, check = false, restartCheck = false;
   std::string tumPrefix;
+  std::string residualsPath;  // --residuals FILE: every observation's reprojection residual after the solve
   bool rs = false;
   bool lever = false, leverFree = false;
   double tdAddMs = 0, accelScale = 1, focalScale = 1;  // --td-add, --accel-scale, --focal-scale
+  bool baPrior = false;
+  cv::Vec3d baValue = cv::Vec3d(0, 0, 0);  // --ba-prior X,Y,Z: every keyframe's ba held there (sigma 1e-4)
   cv::Vec3d leverArm = cv::Vec3d(0, 0, 0);  // --lever X,Y,Z: p_cam_imu (m) in place of the dump's
   double rsSkewMs = 0;  // --rs MS: rolling-shutter readout over the image rows (sparse solver)  // --write-tum: keyframe poses before/after, as replay's trajectory.txt
 };
@@ -180,6 +184,7 @@ TruthEval truthEval(const mapdump::Dump& d, const std::vector<int>& kfOf, const 
 struct Built {
   sfm::ViBAProblem p;
   std::vector<int> kfOf;  // problem keyframe -> dump keyframe
+  std::vector<int> ptOf;  // problem point -> dump point
   int links = 0, linksFailed = 0;
 };
 
@@ -295,6 +300,12 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
   }
   if (o.window > 0)
     p.priors.push_back(sfm::ViPrior::biases(first, p.kfs[first].bg, p.kfs[first].ba, 1e-3, 0.02));
+  if (o.baPrior)
+    for (int k = 0; k < (int)p.kfs.size(); k++) {
+      if (p.kfs[k].speedBiasFixed || !p.kfs[k].inertial) continue;
+      p.kfs[k].ba = o.baValue;
+      p.priors.push_back(sfm::ViPrior::biases(k, p.kfs[k].bg, o.baValue, 1.0, 1e-4));
+    }
   for (size_t i = 0; i < d.pts.size(); i++) {
     if (!usePt[i]) continue;
     const mapdump::Point& m = d.pts[i];
@@ -303,6 +314,7 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
     if (nObs < 2) continue;
     const int j = (int)p.pts.size();
     p.pts.push_back(m.X);
+    B.ptOf.push_back((int)i);
     for (size_t q = 0; q < m.kf.size(); q++) {
       const int k = m.kf[q];
       if (k < K && (o.window > 0 ? k >= oldest : true) && camOf[k] >= 0)
@@ -460,6 +472,7 @@ void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& afte
   std::printf("oracle: keyframe centres after / before, similarity scale %.5f (%+.3f%%); gravity tilt from the map's -z "
               "%.3f deg; largest keyframe move %.3f, rotation %.3f deg\n",
               simScale(a, b), 100 * (simScale(a, b) - 1), tilt, mv, rot);
+  std::printf("gravity after (%.6f %.6f %.6f) m/s^2 in the map\n", g[0], g[1], g[2]);
   // Against the truth, when the dump has it: before (the scanner's map, with the up its snapshot
   // reported, and with the problem's starting gravity, the map's -z) and after (up = -gravity).
   std::vector<sfm::Pose> pb, pa;
@@ -523,6 +536,22 @@ void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& afte
               "bg before (%.5f %.5f %.5f) after (%.5f %.5f %.5f) rad/s\n",
               ba0[0], ba0[1], ba0[2], ba1[0] / n1, ba1[1] / n1, ba1[2] / n1, bg0[0], bg0[1], bg0[2], bg1[0] / n1,
               bg1[1] / n1, bg1[2] / n1);
+  if (!o.residualsPath.empty()) {
+    const std::vector<cv::Vec2d> r = sfm::viReprojResiduals(after, gRs);
+    FILE* f = std::fopen(o.residualsPath.c_str(), "w");
+    if (f) {
+      std::fprintf(f, "# dump_point dump_kf frame u v ru rv (pixels, predicted - observed, after the solve)\n");
+      for (size_t i = 0; i < after.obs.size(); i++) {
+        const sfm::BAObs& ob = after.obs[i];
+        const int k = B.kfOf[ob.cam];
+        std::fprintf(f, "%d %d %d %.2f %.2f %.4f %.4f\n", B.ptOf[ob.pt], k, d.kfs[k].frame, ob.px.x, ob.px.y, r[i][0],
+                     r[i][1]);
+      }
+      std::fclose(f);
+    }
+    std::printf("%s %s (%zu observation residuals)\n", f ? "wrote" : "could not write", o.residualsPath.c_str(),
+                after.obs.size());
+  }
   if (!o.tumPrefix.empty()) {
     std::vector<double> t;
     for (size_t i = 0; i < after.kfs.size(); i++) t.push_back(d.kfs[B.kfOf[i]].t);
@@ -551,8 +580,11 @@ int main(int argc, char** argv) {
     else if (a == "--check") o.check = true;
     else if (a == "--restart-check") o.restartCheck = true;
     else if (a == "--write-tum") o.tumPrefix = next();
+    else if (a == "--residuals") o.residualsPath = next();
     else if (a == "--lever") {
       o.lever = std::sscanf(next().c_str(), "%lf,%lf,%lf", &o.leverArm[0], &o.leverArm[1], &o.leverArm[2]) == 3;
+    } else if (a == "--ba-prior") {
+      o.baPrior = std::sscanf(next().c_str(), "%lf,%lf,%lf", &o.baValue[0], &o.baValue[1], &o.baValue[2]) == 3;
     } else if (a == "--td-add") {
       o.tdAddMs = std::atof(next().c_str());
     } else if (a == "--accel-scale") {

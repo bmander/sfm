@@ -1632,21 +1632,28 @@ struct Scanner::Impl {
         }
       }
       denseJobs.pop_front();
-      densePending = (int)denseJobs.size();
-      std::lock_guard<std::mutex> lk(mapMu);
-      if (job->ok) {
-        cv::Mat xyz = job->xyz;
-        if (scaleTotal != job->scaleThen) xyz *= scaleTotal / job->scaleThen;  // rescaled meanwhile
-        integrateDense(job->id, xyz);
-      }
-      // Keyframes far enough behind are never paired again.
-      for (; imagesReleased < job->id - 8; imagesReleased++) {
-        kfs[imagesReleased].gray.release();
-        kfs[imagesReleased].colorHalf.release();
+      {
+        std::lock_guard<std::mutex> lk(mapMu);
+        if (job->ok) {
+          cv::Mat xyz = job->xyz;
+          if (scaleTotal != job->scaleThen) xyz *= scaleTotal / job->scaleThen;  // rescaled meanwhile
+          integrateDense(job->id, xyz);
+        }
+        // Keyframes far enough behind are never paired again.
+        for (; imagesReleased < job->id - 8; imagesReleased++) {
+          kfs[imagesReleased].gray.release();
+          kfs[imagesReleased].colorHalf.release();
+        }
       }
       any = true;
     }
+    // densePending drops only after the merge is in the map and the map is marked dirty: waitIdle
+    // reads densePending == 0 with the map clean as "nothing left to publish". Lowered at the
+    // pop, as it was, waitIdle could return between the pop and integrateDense, and the
+    // scenarios' snapshot then lacked the last dense keyframe in some runs (suite dense columns
+    // of gentle-land and gentle-wrong differing by 0.1 mm between two runs of one binary).
     if (any) markDirty(true);
+    densePending = (int)denseJobs.size();
   }
 
   // Must hold mapMu. Picks an earlier keyframe to pair with: sideways baseline, similar viewing
