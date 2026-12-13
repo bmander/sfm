@@ -85,6 +85,12 @@ struct RelocResult {
   std::vector<int> voteKfs;      // keyframes holding the most inliers (best first, up to 3)
   std::vector<int> voteKfDesc;   // ... their descriptor votes
   std::vector<double> voteKfT;   // ... their times
+  // Negative evidence (S2.5 review M1a), per image quadrant: map points of the keyframes holding
+  // the most inliers predicted visible at the pose, and how many of them the search found.
+  bool searched = false;         // the projection search ran (every solution with enough inliers)
+  int negN[4] = {0, 0, 0, 0}, negFound[4] = {0, 0, 0, 0};
+  int negQuads = 0;              // quadrants with at least kNegMinPredicted predicted points
+  double negMin = -1;            // the smallest found share over those quadrants (-1: none)
   double ms = 0;
 };
 
@@ -110,6 +116,12 @@ class GlobalReloc {
   // Frees what queries build (the descriptor index, the upright thumbnails): after a Lost episode.
   void releaseIndex();
 
+  // Diagnosis (S2.5 review M4): solves each keyframe with time in [b0, b1] from its own stored
+  // descriptors and observed pixels against the keyframes with time in [a0, a1] only, and prints
+  // that pose against the keyframe's own, plus the overlapping keyframe pairs between the two sets
+  // and their shared points. Waits for the worker.
+  void crossVisit(std::shared_ptr<const RelocMap> map, double a0, double a1, double b0, double b1);
+
   // Bytes held by the database (waits for the worker to be idle). Diagnostics.
   size_t bytes();
   int keyframes();
@@ -121,6 +133,10 @@ class GlobalReloc {
   static constexpr double kMinHullPct = 10;
   static constexpr double kMaxGravityDeg = 3;
   static constexpr double kMaxSearchMoveCm = 2, kMaxSearchMoveDeg = 1;
+  // Negative evidence: in every quadrant where the inlier-holding keyframes predict at least
+  // kNegMinPredicted of their points visible, the search must find at least kMinFoundShare of them.
+  static constexpr int kNegMinPredicted = 15;
+  static constexpr double kMinFoundShare = 0.0;  // calibrated (S2.5 review M1a)
 
  private:
   struct Kf {
@@ -130,7 +146,13 @@ class GlobalReloc {
     cv::Mat desc;   // n x 32 CV_8U
     std::vector<int> ids;
   };
+  struct Match {
+    int q, id, d;  // query descriptor, map point, Hamming distance
+  };
+  int solve(const RelocMap& map, const cv::Mat& qdesc, const std::vector<cv::Point2f>& qpx, const std::vector<int>& cand,
+            std::vector<Match>* m, std::vector<int>* pre, Pose* P, int* ransacInliers) const;
   void runQuery(const RelocQuery& q, RelocResult* r);
+  void runCrossVisit(const RelocMap& map, double a0, double a1, double b0, double b1);
   void buildIndex(int nkf);
   bool sameCorner(const RelocMap& map, int a, int b) const;
   void postJob(std::function<void()> job);
@@ -194,6 +216,9 @@ class RelocDriver {
   static constexpr double kUpWindowS = 1.0, kMaxForceErr = 0.3;
   static constexpr int kShadowEvery = 30;
   static constexpr double kShadowAgeS = 20;
+  // Dead reckoning (S2.5 review M1b): an attempt less than kDrWindowS after the last tracked frame
+  // must lie within kDrSigmas of the IMU's predicted position and kDrMaxDeg of its rotation.
+  static constexpr double kDrWindowS = 3, kDrSigmas = 3, kDrMaxDeg = 5;
 
   RelocDriver(const Intrinsics& K, cv::Size size, const Config& cfg, const cv::Mat& valid, Vio* vio);
   ~RelocDriver();
@@ -242,21 +267,44 @@ class RelocDriver {
   };
   // Motion between consecutive attempts against the IMU. *why: the failed test.
   bool agrees(const std::vector<Attempt>& c, std::string* why, double* rotDeg, double* posCm) const;
-  void handle(const RelocResult& r, const Frame& f, Accept* out, bool* accepted);
+  void handle(const RelocResult& r, const Frame& f, Accept* out, bool* accepted);  // a Lost-mode answer
+  void handleShadow(const RelocResult& r, const Frame& f);
 
   GlobalReloc q_;
   Vio* vio_;
   bool wait_ = true, debug_ = false, shadow_ = false;
   // In flight.
   bool shadowQuery_ = false;
-  int collectAt_ = 0, nextPost_ = 0;
+  int collectAt_ = 0;
   std::vector<cv::Mat> qPyr_;
   Pose qTracked_;  // shadow: the tracked pose of the query frame
   bool qRevisit_ = false;
+  cv::Vec3d qUp_ = cv::Vec3d(0, 0, 1);  // the query map's world up
   cv::Vec3d qUpSensor_ = cv::Vec3d(0, 0, 0);
   double qUpSensorDeg_ = -1;
   std::shared_ptr<RelocMap> episodeMap_;
+  // Lost mode: the episode's first frame (-1: not Lost), the next post, the run of passes.
+  int lostStart_ = -1, lostNext_ = 0;
   std::vector<Attempt> chain_;
+  // Shadow mode's own schedule and run.
+  int shNext_ = 0;
+  std::vector<Attempt> shChain_;
+  // The last Tracking frame's time (the dead-reckoning gate), and the tracked path since the last
+  // acceptance (diagnosis).
+  double lastTrackedT_ = -1, lastAcceptT_ = -1, pathSinceAccept_ = 0;
+  int lastAcceptFrame_ = -1;
+  cv::Vec3d lastC_;
+  bool haveLastC_ = false, xvDone_ = false;
+  // Shadow passes, for the jump / smooth split of the wrong ones (in the destructor).
+  struct ShadowPass {
+    int frame;
+    double t;
+    cv::Vec3d dC;
+    double yaw, tilt, cm, deg;
+    int cls;
+    bool confirmed;
+  };
+  std::vector<ShadowPass> shPasses_;
   // Probation.
   int probation_ = 0;
   double probT0_ = -1;
@@ -267,8 +315,10 @@ class RelocDriver {
       shRevisitConfirmed_ = 0;
   double shMs_ = 0;
   int shMsN_ = 0;
+  int shSearched_ = 0;
   // Lost-mode counts.
   int nAttempts_ = 0, nPass_ = 0, nAccepted_ = 0, nProbationFailed_ = 0, nProbationPassed_ = 0;
+  int nSearched_ = 0, nNegative_ = 0, nDrPos_ = 0, nDrRot_ = 0, nDrNone_ = 0;
   double msSum_ = 0, msMax_ = 0;
 };
 

@@ -121,6 +121,18 @@ std::vector<Key> roomKeys(Profile p) {
         sweep(k, 37, 18, c0, c1, t0, t1, 3.6);
       }
       break;
+    case Profile::Trap3Q:
+    case Profile::TwinShort:
+    case Profile::TwinLong: {
+      // Facing the x = -2 mural from 1 m, then the turned station: the same view of the twin wall.
+      // 24 s at the station, sweeping 0.6 m sideways (enough motion for Metric).
+      const double y = p == Profile::Trap3Q ? 0.0 : -1.5;
+      const double cross = p == Profile::Trap3Q ? 10 : p == Profile::TwinShort ? 2 : 6;
+      const cv::Vec3d c0(-1.2, y - 0.3, 1.15), c1(-0.85, y + 0.3, 1.4), t0(-2.0, y - 0.1, 1.2), t1(-2.0, y + 0.1, 1.3);
+      sweep(k, 0, 24, c0, c1, t0, t1, 3.0);
+      sweep(k, 24 + cross, 18, turned(c0), turned(c1), turned(t0), turned(t1), 3.0);
+      break;
+    }
     default:
       break;
   }
@@ -154,7 +166,10 @@ bool roomProfile(Profile p) {
     case Profile::BlankReturn:
     case Profile::BlankFar:
     case Profile::Trap:
-    case Profile::TrapBlinds: return true;
+    case Profile::TrapBlinds:
+    case Profile::Trap3Q:
+    case Profile::TwinShort:
+    case Profile::TwinLong: return true;
     default: return false;
   }
 }
@@ -184,6 +199,9 @@ const char* profileName(Profile p) {
     case Profile::BlankFar: return "blank-far";
     case Profile::Trap: return "trap";
     case Profile::TrapBlinds: return "trap-blinds";
+    case Profile::Trap3Q: return "trap-3q";
+    case Profile::TwinShort: return "twin-short";
+    case Profile::TwinLong: return "twin-long";
   }
   return "?";
 }
@@ -191,7 +209,8 @@ const char* profileName(Profile p) {
 bool parseProfile(const std::string& s, Profile& p) {
   for (Profile q : {Profile::Legacy, Profile::Gentle, Profile::Energetic, Profile::Walk,
                     Profile::RotateFirst, Profile::StillStart, Profile::RoomLoop, Profile::Excursion,
-                    Profile::Pans, Profile::BlankReturn, Profile::BlankFar, Profile::Trap, Profile::TrapBlinds})
+                    Profile::Pans, Profile::BlankReturn, Profile::BlankFar, Profile::Trap, Profile::TrapBlinds,
+                    Profile::Trap3Q, Profile::TwinShort, Profile::TwinLong})
     if (s == profileName(q)) {
       p = q;
       return true;
@@ -349,7 +368,9 @@ void Trajectory::camera(double s, cv::Matx33d& R_wc, cv::Vec3d& C) const {
     } else {
       static const std::vector<Key> keys[] = {roomKeys(Profile::Excursion), roomKeys(Profile::Pans),
                                               roomKeys(Profile::BlankReturn), roomKeys(Profile::BlankFar),
-                                              roomKeys(Profile::Trap), roomKeys(Profile::TrapBlinds)};
+                                              roomKeys(Profile::Trap), roomKeys(Profile::TrapBlinds),
+                                              roomKeys(Profile::Trap3Q), roomKeys(Profile::TwinShort),
+                                              roomKeys(Profile::TwinLong)};
       keyedCamera(keys[(int)p_.profile - (int)Profile::Excursion], s, C, target);
     }
     roll = 0.03 * std::sin(0.5 * s + 0.7);

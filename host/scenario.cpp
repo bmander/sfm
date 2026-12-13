@@ -280,7 +280,8 @@ const synth::Scene& sceneFor(int id) {
   static const synth::Scene room = synth::makeRoomScene(synth::kRoom, 7);
   static const synth::Scene blank = synth::makeRoomScene(synth::kRoomBlank, 7);
   static const synth::Scene trap = synth::makeRoomScene(synth::kRoomTrap, 7);
-  return id == synth::kRoomBlank ? blank : id == synth::kRoomTrap ? trap : room;
+  static const synth::Scene twin = synth::makeRoomScene(synth::kRoomTwin, 7);
+  return id == synth::kRoomBlank ? blank : id == synth::kRoomTrap ? trap : id == synth::kRoomTwin ? twin : room;
 }
 
 sfm::Intrinsics intrinsics(int width) {

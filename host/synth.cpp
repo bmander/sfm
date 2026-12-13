@@ -147,13 +147,28 @@ Scene makeRoomScene(int variant, unsigned seed) {
   s.faces.push_back({cv::Vec3d(-W, -L, H), cv::Vec3d(2 * W, 0, 0), cv::Vec3d(0, 2 * L, 0), big()});  // ceiling
   s.faces.push_back({cv::Vec3d(-W, -L, 0), cv::Vec3d(2 * W, 0, 0), cv::Vec3d(0, 0, H), big()});      // y = -L
   s.faces.push_back({cv::Vec3d(-W, L, 0), cv::Vec3d(2 * W, 0, 0), cv::Vec3d(0, 0, H), big()});       // y = +L
-  s.faces.push_back({cv::Vec3d(-W, -L, 0), cv::Vec3d(0, 2 * L, 0), cv::Vec3d(0, 0, H), big()});      // x = -W
-  s.faces.push_back({cv::Vec3d(W, -L, 0), cv::Vec3d(0, 2 * L, 0), cv::Vec3d(0, 0, H), big()});       // x = +W
+  if (variant == kRoomTwin) {
+    // One mural on both x walls, the x = +W one the x = -W one turned 180 degrees about the
+    // vertical axis: a camera at turned(P) sees what a camera at P sees.
+    const cv::Mat mural = big();
+    s.faces.push_back({cv::Vec3d(-W, -L, 0), cv::Vec3d(0, 2 * L, 0), cv::Vec3d(0, 0, H), mural});  // x = -W
+    s.faces.push_back({cv::Vec3d(W, L, 0), cv::Vec3d(0, -2 * L, 0), cv::Vec3d(0, 0, H), mural});   // x = +W
+  } else {
+    s.faces.push_back({cv::Vec3d(-W, -L, 0), cv::Vec3d(0, 2 * L, 0), cv::Vec3d(0, 0, H), big()});  // x = -W
+    s.faces.push_back({cv::Vec3d(W, -L, 0), cv::Vec3d(0, 2 * L, 0), cv::Vec3d(0, 0, H), big()});   // x = +W
+  }
   // Furniture.
-  if (variant != kRoomTrap) addBox(s, cv::Vec3d(0.0, 2.05, 0.4), cv::Vec3d(1.0, 0.4, 0.4), 0, rng);  // sofa
+  if (variant != kRoomTrap && variant != kRoomTwin) addBox(s, cv::Vec3d(0.0, 2.05, 0.4), cv::Vec3d(1.0, 0.4, 0.4), 0, rng);  // sofa
   addBox(s, cv::Vec3d(0.3, 0.0, 0.375), cv::Vec3d(0.6, 0.4, 0.375), 10, rng);   // table
-  addBox(s, cv::Vec3d(1.78, -1.0, 0.9), cv::Vec3d(0.2, 0.5, 0.9), 0, rng);      // shelf
-  addBox(s, cv::Vec3d(-1.76, 1.2, 0.5), cv::Vec3d(0.22, 0.4, 0.5), 0, rng);     // cabinet
+  if (variant != kRoomTwin) {
+    addBox(s, cv::Vec3d(1.78, -1.0, 0.9), cv::Vec3d(0.2, 0.5, 0.9), 0, rng);   // shelf
+    addBox(s, cv::Vec3d(-1.76, 1.2, 0.5), cv::Vec3d(0.22, 0.4, 0.5), 0, rng);  // cabinet
+  } else {
+    // A panel of its own texture 15 cm in front of the x = -W mural, at y in [-0.55, -0.02], z in
+    // [0.5, 1.22]: from station T3 (x = -1, facing -x) it covers one image quadrant. Its twin
+    // place on the x = +W wall is bare mural.
+    s.faces.push_back({cv::Vec3d(-W + 0.15, -0.02, 0.5), cv::Vec3d(0, -0.53, 0), cv::Vec3d(0, 0, 0.72), makeTexture(512, 48, rng)});
+  }
   if (variant != kRoomTrap) addBox(s, cv::Vec3d(-0.6, -1.6, 0.15), cv::Vec3d(0.2, 0.15, 0.15), 30, rng);
   const cv::Mat plain(64, 64, CV_8UC3, cv::Scalar(150, 152, 155));
   if (variant == kRoomBlank || variant == kRoomTrap)

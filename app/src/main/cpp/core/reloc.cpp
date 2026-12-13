@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/features2d.hpp>
@@ -351,6 +352,154 @@ void GlobalReloc::releaseIndex() {
   });
 }
 
+// Matches the query descriptors (pixels qpx) against the candidate keyframes' points, then P3P
+// RANSAC and a robust refinement. Returns 0 with too few matches, 1 when RANSAC fails, 2 when
+// solved: *P, and *pre the inliers among *mOut at it.
+int GlobalReloc::solve(const RelocMap& map, const cv::Mat& qdesc, const std::vector<cv::Point2f>& qpx,
+                       const std::vector<int>& cand, std::vector<Match>* mOut, std::vector<int>* preOut, Pose* Pout,
+                       int* ransacInliers) const {
+  const double s = s_;
+  mOut->clear();
+  preOut->clear();
+  *ransacInliers = 0;
+  // ---- descriptor matching: best and second best over distinct map points.
+  struct Ref {
+    const uchar* d;
+    int id;
+  };
+  std::vector<Ref> refs;
+  for (int i : cand) {
+    const Kf& k = db_[i];
+    for (int j = 0; j < k.desc.rows; j++) {
+      const int id = k.ids[j];
+      if (id < 0 || id >= (int)map.X.size() || map.bad[id]) continue;
+      refs.push_back({k.desc.ptr<uchar>(j), id});
+    }
+  }
+  // The map holds duplicates of one surface point (a corner re-detected after its track was lost
+  // becomes a new point), with near-identical descriptors, which would fail every twice-mapped
+  // corner in the ratio test. The second best counts as the best's own corner (and is skipped)
+  // when, in a keyframe that observes the best, it projects within kSameCornerPx of the best's
+  // observed pixel, or the two are observed there within that distance. Neighbouring blind slats
+  // (2.5 cm, ~11 px at 1 m) stay distinct.
+  std::vector<Match> raw;
+  constexpr int kTop = 6;
+  for (int a = 0; a < qdesc.rows; a++) {
+    const uchar* qd = qdesc.ptr<uchar>(a);
+    int td[kTop], ti[kTop], nt = 0;  // the closest distinct points, ascending
+    for (const Ref& f : refs) {
+      const int d = hamming(qd, f.d);
+      if (nt == kTop && d >= td[nt - 1]) continue;
+      int k = 0;
+      while (k < nt && ti[k] != f.id) k++;
+      if (k < nt) {
+        if (d >= td[k]) continue;
+        for (; k > 0 && td[k - 1] > d; k--) {
+          td[k] = td[k - 1];
+          ti[k] = ti[k - 1];
+        }
+        td[k] = d;
+        ti[k] = f.id;
+        continue;
+      }
+      k = nt < kTop ? nt++ : kTop - 1;
+      for (; k > 0 && td[k - 1] > d; k--) {
+        td[k] = td[k - 1];
+        ti[k] = ti[k - 1];
+      }
+      td[k] = d;
+      ti[k] = f.id;
+    }
+    if (nt == 0 || td[0] > kMaxHamming) continue;
+    int second = 256;
+    for (int k = 1; k < nt; k++)
+      if (!sameCorner(map, ti[0], ti[k])) {
+        second = td[k];
+        break;
+      }
+    if (td[0] < kRatio * second) raw.push_back({a, ti[0], td[0]});
+  }
+  // One query corner per map point: the closest.
+  std::stable_sort(raw.begin(), raw.end(), [](const Match& a, const Match& b) { return a.d < b.d; });
+  std::vector<Match>& m = *mOut;
+  {
+    std::vector<int> used;
+    for (const Match& x : raw) {
+      if (std::find(used.begin(), used.end(), x.id) != used.end()) continue;
+      used.push_back(x.id);
+      m.push_back(x);
+    }
+  }
+  // At most a quarter (or 8) of the matches from one cell of a 4x4 grid: one stripe pattern cannot
+  // carry the solution.
+  {
+    const int cap = std::max(8, (int)m.size() / 4);
+    int cnt[16] = {0};
+    std::vector<Match> kept;
+    for (const Match& x : m) {
+      const cv::Point2f p = qpx[x.q];
+      const int cx = std::min(3, std::max(0, (int)(4 * p.x / size_.width)));
+      const int cy = std::min(3, std::max(0, (int)(4 * p.y / size_.height)));
+      if (cnt[cy * 4 + cx]++ < cap) kept.push_back(x);
+    }
+    m.swap(kept);
+  }
+  if ((int)m.size() < kMinInliers) return 0;
+
+  // ---- P3P RANSAC, then a robust refinement on the inliers.
+  std::vector<cv::Point3f> obj;
+  std::vector<cv::Point2f> img;
+  for (const Match& x : m) {
+    const cv::Vec3d& X = map.X[x.id];
+    obj.emplace_back((float)X[0], (float)X[1], (float)X[2]);
+    img.push_back(qpx[x.q]);
+  }
+  cv::Mat rvec, tvec;
+  std::vector<int> inl;
+  bool ok = false;
+  try {
+    ok = cv::solvePnPRansac(obj, img, cv::Mat(K_.K()), cv::noArray(), rvec, tvec, false, 500, (float)(kRansacPx * s), 0.999,
+                            inl, cv::SOLVEPNP_AP3P);
+  } catch (const cv::Exception&) {
+    ok = false;
+  }
+  *ransacInliers = (int)inl.size();
+  if (!ok || (int)inl.size() < kMinInliers) return 1;
+  Pose& P = *Pout;
+  {
+    cv::Mat R;
+    cv::Rodrigues(rvec, R);
+    R.convertTo(R, CV_64F);
+    tvec.convertTo(tvec, CV_64F);
+    P.R = cv::Matx33d(R.ptr<double>());
+    P.t = cv::Vec3d(tvec.ptr<double>());
+  }
+  std::vector<cv::Vec3d> Xi;
+  std::vector<cv::Point2f> ui;
+  for (int k : inl) {
+    Xi.push_back(map.X[m[k].id]);
+    ui.push_back(qpx[m[k].q]);
+  }
+  P = refinePose(K_, P, Xi, ui, kHuberPx * s);
+  // Inliers at the refined pose, among all matches.
+  std::vector<int>& pre = *preOut;  // indices into m
+  for (size_t k = 0; k < m.size(); k++)
+    if (reprojErr(K_, P, map.X[m[k].id], qpx[m[k].q]) <= kRansacPx * s) pre.push_back((int)k);
+  if (pre.size() >= 6) {
+    Xi.clear();
+    ui.clear();
+    for (int k : pre) {
+      Xi.push_back(map.X[m[k].id]);
+      ui.push_back(qpx[m[k].q]);
+    }
+    P = refinePose(K_, P, Xi, ui, kHuberPx * s);
+    pre.clear();
+    for (size_t k = 0; k < m.size(); k++)
+      if (reprojErr(K_, P, map.X[m[k].id], qpx[m[k].q]) <= kRansacPx * s) pre.push_back((int)k);
+  }
+  return 2;
+}
+
 void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   r->frame = q.frame;
   r->t = q.t;
@@ -358,6 +507,14 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   if (!q.map || q.gray.empty()) return;
   const RelocMap& map = *q.map;
   const double s = s_;
+  // Keyframes a query may use: not newer than q.excludeAfter (shadow mode) and, for diagnosis,
+  // inside SFM_RELOC_KFWIN="t0:t1" (keyframe times, s).
+  static const std::pair<double, double> win = [] {
+    double a = -1e300, b = 1e300;
+    if (const char* e = std::getenv("SFM_RELOC_KFWIN")) std::sscanf(e, "%lf:%lf", &a, &b);
+    return std::make_pair(a, b);
+  }();
+  auto usable = [&](int i) { return db_[i].t <= q.excludeAfter && db_[i].t >= win.first && db_[i].t <= win.second; };
 
   // ---- corners and descriptors: the map's detector on the frame and on a half-size copy.
   std::vector<cv::Point2f> qpx;  // full-resolution pixel of each query descriptor
@@ -407,7 +564,7 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   const std::vector<float> qv = nccVector(qthumb, q.upCam);
   std::vector<std::pair<float, int>> score;  // (ncc, db index)
   for (int i = 0; i < nkf; i++) {
-    if (db_[i].t > q.excludeAfter || db_[i].desc.empty()) continue;
+    if (!usable(i) || db_[i].desc.empty()) continue;
     const std::vector<float>& v = thumbs_[i];
     if (v.size() != qv.size()) continue;
     float d = 0;
@@ -441,13 +598,13 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
   }
   std::vector<std::pair<int, int>> byVote;  // (votes, db index)
   for (int i = 0; i < nkf; i++)
-    if (db_[i].t <= q.excludeAfter && !db_[i].desc.empty() && votes[i] > 0) byVote.push_back({votes[i], i});
+    if (usable(i) && !db_[i].desc.empty() && votes[i] > 0) byVote.push_back({votes[i], i});
   std::stable_sort(byVote.begin(), byVote.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
   std::vector<int> cand;  // db indices: the top keyframes by votes and by thumbnail, and their neighbours
   std::vector<char> inCand(nkf, 0);
   auto addCand = [&](int i) {
     for (int j : {i, i - 1, i + 1})
-      if (j >= 0 && j < nkf && !inCand[j] && db_[j].t <= q.excludeAfter && !db_[j].desc.empty()) {
+      if (j >= 0 && j < nkf && !inCand[j] && usable(j) && !db_[j].desc.empty()) {
         inCand[j] = 1;
         cand.push_back(j);
       }
@@ -468,7 +625,7 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     std::vector<std::pair<int, int>> per;  // (matches, db index)
     for (int i = 0; i < nkf; i++) {
       const Kf& k = db_[i];
-      if (k.desc.empty() || k.t > q.excludeAfter) continue;
+      if (k.desc.empty() || !usable(i)) continue;
       int c = 0;
       for (int a = 0; a < qdesc.rows; a++) {
         int b1 = 256, b2 = 256;
@@ -495,150 +652,21 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     std::printf("\n");
   }
 
-  // ---- descriptor matching: best and second best over distinct map points.
-  struct Ref {
-    const uchar* d;
-    int id;
-  };
-  std::vector<Ref> refs;
-  for (int i : cand) {
-    const Kf& k = db_[i];
-    for (int j = 0; j < k.desc.rows; j++) {
-      const int id = k.ids[j];
-      if (id < 0 || id >= (int)map.X.size() || map.bad[id]) continue;
-      refs.push_back({k.desc.ptr<uchar>(j), id});
-    }
-  }
-  struct Match {
-    int q, id, d;
-  };
-  // The map holds duplicates of one surface point (a corner re-detected after its track was lost
-  // becomes a new point), with near-identical descriptors, which would fail every twice-mapped
-  // corner in the ratio test. The second best counts as the best's own corner (and is skipped)
-  // when, in a keyframe that observes the best, it projects within kSameCornerPx of the best's
-  // observed pixel, or the two are observed there within that distance. Neighbouring blind slats
-  // (2.5 cm, ~11 px at 1 m) stay distinct.
-  std::vector<Match> raw;
-  constexpr int kTop = 6;
-  for (int a = 0; a < qdesc.rows; a++) {
-    const uchar* qd = qdesc.ptr<uchar>(a);
-    int td[kTop], ti[kTop], nt = 0;  // the closest distinct points, ascending
-    for (const Ref& f : refs) {
-      const int d = hamming(qd, f.d);
-      if (nt == kTop && d >= td[nt - 1]) continue;
-      int k = 0;
-      while (k < nt && ti[k] != f.id) k++;
-      if (k < nt) {
-        if (d >= td[k]) continue;
-        for (; k > 0 && td[k - 1] > d; k--) {
-          td[k] = td[k - 1];
-          ti[k] = ti[k - 1];
-        }
-        td[k] = d;
-        ti[k] = f.id;
-        continue;
-      }
-      k = nt < kTop ? nt++ : kTop - 1;
-      for (; k > 0 && td[k - 1] > d; k--) {
-        td[k] = td[k - 1];
-        ti[k] = ti[k - 1];
-      }
-      td[k] = d;
-      ti[k] = f.id;
-    }
-    if (nt == 0 || td[0] > kMaxHamming) continue;
-    int second = 256;
-    for (int k = 1; k < nt; k++)
-      if (!sameCorner(map, ti[0], ti[k])) {
-        second = td[k];
-        break;
-      }
-    if (td[0] < kRatio * second) raw.push_back({a, ti[0], td[0]});
-  }
-  // One query corner per map point: the closest.
-  std::stable_sort(raw.begin(), raw.end(), [](const Match& a, const Match& b) { return a.d < b.d; });
+  // ---- descriptor matching, P3P RANSAC and a robust refinement (solve).
   std::vector<Match> m;
-  {
-    std::vector<int> used;
-    for (const Match& x : raw) {
-      if (std::find(used.begin(), used.end(), x.id) != used.end()) continue;
-      used.push_back(x.id);
-      m.push_back(x);
-    }
-  }
-  // At most a quarter (or 8) of the matches from one cell of a 4x4 grid: one stripe pattern cannot
-  // carry the solution.
-  {
-    const int cap = std::max(8, (int)m.size() / 4);
-    int cnt[16] = {0};
-    std::vector<Match> kept;
-    for (const Match& x : m) {
-      const cv::Point2f p = qpx[x.q];
-      const int cx = std::min(3, std::max(0, (int)(4 * p.x / size_.width)));
-      const int cy = std::min(3, std::max(0, (int)(4 * p.y / size_.height)));
-      if (cnt[cy * 4 + cx]++ < cap) kept.push_back(x);
-    }
-    m.swap(kept);
-  }
+  std::vector<int> pre;  // indices into m: the inliers at P
+  Pose P;
+  const int st = solve(map, qdesc, qpx, cand, &m, &pre, &P, &r->ransacInliers);
   r->matches = (int)m.size();
   r->why = "few matches";
-  if (r->matches < kMinInliers) return;
-
-  // ---- P3P RANSAC, then a robust refinement on the inliers.
-  std::vector<cv::Point3f> obj;
-  std::vector<cv::Point2f> img;
-  for (const Match& x : m) {
-    const cv::Vec3d& X = map.X[x.id];
-    obj.emplace_back((float)X[0], (float)X[1], (float)X[2]);
-    img.push_back(qpx[x.q]);
-  }
-  cv::Mat rvec, tvec;
-  std::vector<int> inl;
-  bool ok = false;
-  try {
-    ok = cv::solvePnPRansac(obj, img, cv::Mat(K_.K()), cv::noArray(), rvec, tvec, false, 500, (float)(kRansacPx * s), 0.999,
-                            inl, cv::SOLVEPNP_AP3P);
-  } catch (const cv::Exception&) {
-    ok = false;
-  }
-  r->ransacInliers = (int)inl.size();
+  if (st == 0) return;
   r->why = "ransac";
-  if (!ok || (int)inl.size() < kMinInliers) return;
-  Pose P;
-  {
-    cv::Mat R;
-    cv::Rodrigues(rvec, R);
-    R.convertTo(R, CV_64F);
-    tvec.convertTo(tvec, CV_64F);
-    P.R = cv::Matx33d(R.ptr<double>());
-    P.t = cv::Vec3d(tvec.ptr<double>());
-  }
-  std::vector<cv::Vec3d> Xi;
-  std::vector<cv::Point2f> ui;
-  for (int k : inl) {
-    Xi.push_back(map.X[m[k].id]);
-    ui.push_back(qpx[m[k].q]);
-  }
-  P = refinePose(K_, P, Xi, ui, kHuberPx * s);
-  // Inliers at the refined pose, among all matches.
-  std::vector<int> pre;  // indices into m
-  for (size_t k = 0; k < m.size(); k++)
-    if (reprojErr(K_, P, map.X[m[k].id], qpx[m[k].q]) <= kRansacPx * s) pre.push_back((int)k);
-  if (pre.size() >= 6) {
-    Xi.clear();
-    ui.clear();
-    for (int k : pre) {
-      Xi.push_back(map.X[m[k].id]);
-      ui.push_back(qpx[m[k].q]);
-    }
-    P = refinePose(K_, P, Xi, ui, kHuberPx * s);
-    pre.clear();
-    for (size_t k = 0; k < m.size(); k++)
-      if (reprojErr(K_, P, map.X[m[k].id], qpx[m[k].q]) <= kRansacPx * s) pre.push_back((int)k);
-  }
+  if (st == 1) return;
   r->P = P;
   r->inliers = (int)pre.size();
   r->inlierRatio = (double)pre.size() / std::max<size_t>(1, m.size());
+  std::vector<cv::Vec3d> Xi;
+  std::vector<cv::Point2f> ui;
 
   // ---- single-attempt checks, on the pre-search inliers.
   {
@@ -667,7 +695,7 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     // x0.5 to x2 of the candidate keyframes' median depths.
     cv::Vec3d lo(1e300, 1e300, 1e300), hi(-1e300, -1e300, -1e300);
     for (int i = 0; i < nkf; i++) {
-      if (db_[i].t > q.excludeAfter) continue;
+      if (!usable(i)) continue;
       const cv::Vec3d C = map.kfPose[db_[i].id].center();
       for (int a = 0; a < 3; a++) {
         lo[a] = std::min(lo[a], C[a]);
@@ -700,8 +728,8 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     r->plausible = inBox && depthOk;
   }
   // Keyframes holding the most inliers.
+  std::vector<std::pair<int, int>> held;  // (inliers held, db index)
   {
-    std::vector<std::pair<int, int>> held;  // (inliers held, db index)
     for (int i : cand) {
       const Kf& k = db_[i];
       int c = 0;
@@ -717,16 +745,13 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
         r->voteKfT.push_back(db_[held[i].second].t);
       }
   }
-  if (r->inliers < kMinInliers) r->why = "inliers";
-  else if (r->inlierRatio < kMinInlierRatio) r->why = "inlier ratio";
-  else if (r->quadrants < kMinQuadrants) r->why = "quadrants";
-  else if (r->hullPct < kMinHullPct) r->why = "hull";
-  else if (r->gravityDeg > kMaxGravityDeg) r->why = "gravity";
-  else if (!r->plausible) r->why = "implausible";
-  else r->why = "";
-  if (!r->why.empty()) return;
+  r->why = "inliers";
+  if (r->inliers < kMinInliers) return;
 
-  // ---- projection search over the candidate keyframes' points: more matches for tracking only.
+  // ---- projection search over the candidate keyframes' points: more matches for tracking, and
+  // the negative evidence below. It runs on every solution with enough inliers, before the other
+  // checks, so that rejected solutions (a twin's) are measured too.
+  r->searched = true;
   std::vector<std::pair<int, const uchar*>> pd;  // (point id, descriptor), sorted by id
   for (int i : cand) {
     const Kf& k = db_[i];
@@ -798,10 +823,64 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
       r->px.push_back(ui[i]);
     }
   r->guided = (int)r->ids.size();
-  if (r->searchMoveCm > kMaxSearchMoveCm || r->searchMoveDeg > kMaxSearchMoveDeg) {
-    r->why = "search moved the pose";
-    return;
+
+  // ---- negative evidence (S2.5 review M1a). A twin (a repeated object somewhere else) agrees
+  // with the map only where it repeats; the rest of what the keyframes that hold the inliers saw
+  // should be in view at this pose too, and found by the search. Per image quadrant where those
+  // keyframes predict at least kNegMinPredicted points visible (in front, inside the searched part
+  // of the image, depth within the keyframes' own range), the share found.
+  {
+    std::vector<int> hk;  // db indices of the keyframes holding the most inliers
+    for (size_t i = 0; i < held.size() && i < 3; i++)
+      if (held[i].first > 0) hk.push_back(held[i].second);
+    std::vector<double> z;
+    for (int i : hk) {
+      const Pose& Pk = map.kfPose[db_[i].id];
+      for (int id : db_[i].ids)
+        if (id >= 0 && id < (int)map.X.size() && !map.bad[id]) {
+          const double zz = Pk.apply(map.X[id])[2];
+          if (zz > 0) z.push_back(zz);
+        }
+    }
+    if (z.size() >= 10) {
+      std::sort(z.begin(), z.end());
+      const double zlo = 0.8 * z[z.size() / 20], zhi = 1.25 * z[z.size() - 1 - z.size() / 20];
+      std::vector<char> found(map.X.size(), 0), seen(map.X.size(), 0);
+      for (int id : r->ids) found[id] = 1;
+      for (int k : pre) found[m[k].id] = 1;
+      const double bd = 12 * s;
+      for (int i : hk)
+        for (int id : db_[i].ids) {
+          if (id < 0 || id >= (int)map.X.size() || map.bad[id] || seen[id]) continue;
+          seen[id] = 1;
+          const cv::Vec3d Xc = P.apply(map.X[id]);
+          if (Xc[2] < zlo || Xc[2] > zhi) continue;
+          cv::Point2d uv;
+          if (!project(K_, P, map.X[id], uv) || uv.x < bd || uv.y < bd || uv.x >= size_.width - bd || uv.y >= size_.height - bd)
+            continue;
+          if (!valid_.empty() && !valid_.at<uchar>((int)uv.y, (int)uv.x)) continue;
+          const int qd = (uv.x >= 0.5 * size_.width) + 2 * (uv.y >= 0.5 * size_.height);
+          r->negN[qd]++;
+          r->negFound[qd] += found[id];
+        }
+      for (int qd = 0; qd < 4; qd++)
+        if (r->negN[qd] >= kNegMinPredicted) {
+          r->negQuads++;
+          const double sh = (double)r->negFound[qd] / r->negN[qd];
+          r->negMin = r->negMin < 0 ? sh : std::min(r->negMin, sh);
+        }
+    }
   }
+
+  if (r->inlierRatio < kMinInlierRatio) r->why = "inlier ratio";
+  else if (r->quadrants < kMinQuadrants) r->why = "quadrants";
+  else if (r->hullPct < kMinHullPct) r->why = "hull";
+  else if (r->gravityDeg > kMaxGravityDeg) r->why = "gravity";
+  else if (!r->plausible) r->why = "implausible";
+  else if (r->negMin >= 0 && r->negMin < kMinFoundShare) r->why = "negative evidence";
+  else if (r->searchMoveCm > kMaxSearchMoveCm || r->searchMoveDeg > kMaxSearchMoveDeg) r->why = "search moved the pose";
+  else r->why = "";
+  if (!r->why.empty()) return;
   r->why = "pass";
   r->pass = true;
 }
@@ -825,12 +904,35 @@ RelocDriver::~RelocDriver() {
                  "query %.1f ms mean %.1f max; database %d kf, %.1f kB/kf\n",
                  nAttempts_, nPass_, nAccepted_, nProbationPassed_, nProbationFailed_, nAttempts_ ? msSum_ / nAttempts_ : 0.0,
                  msMax_, nkf, nkf ? b / 1024.0 / nkf : 0.0);
-  if (shadow_)
+  if (debug_ || nAttempts_ > 0)
     std::fprintf(stderr,
-                 "global reloc shadow: %d attempts [%.1f ms mean]; passed single checks: %d correct, %d wrong, %d between; "
+                 "global reloc: projection searches in %d of %d attempts; rejected by negative evidence %d; by dead reckoning: "
+                 "position %d, rotation %d, no prediction %d\n",
+                 nSearched_, nAttempts_, nNegative_, nDrPos_, nDrRot_, nDrNone_);
+  if (shadow_) {
+    std::fprintf(stderr,
+                 "global reloc shadow: %d attempts [%.1f ms mean], %d searched; passed single checks: %d correct, %d wrong, %d between; "
                  "confirmed (%d in a row + IMU): %d correct, %d wrong, %d between; revisits %d: %d passed, %d confirmed\n",
-                 shAttempts_, shMsN_ ? shMs_ / shMsN_ : 0.0, shPass_[0], shPass_[1], shPass_[2], kConfirm, shConfirmed_[0],
-                 shConfirmed_[1], shConfirmed_[2], shRevisit_, shRevisitPass_, shRevisitConfirmed_);
+                 shAttempts_, shMsN_ ? shMs_ / shMsN_ : 0.0, shSearched_, shPass_[0], shPass_[1], shPass_[2], kConfirm,
+                 shConfirmed_[0], shConfirmed_[1], shConfirmed_[2], shRevisit_, shRevisitPass_, shRevisitConfirmed_);
+    // A wrong pass is a smooth offset (map inconsistency or drift) when another pass within 2 s
+    // has the same offset (3 cm, 1 deg of yaw and of tilt) and it is under 50 cm and 10 deg;
+    // otherwise a jump (a false match).
+    int jump[2] = {0, 0}, smooth[2] = {0, 0};
+    for (const ShadowPass& a : shPasses_) {
+      if (a.cls != 1) continue;
+      bool sm = false;
+      for (const ShadowPass& b : shPasses_)
+        if (&a != &b && std::abs(a.t - b.t) <= 2 && cv::norm(a.dC - b.dC) <= 0.03 && std::abs(a.yaw - b.yaw) <= 1 &&
+            std::abs(a.tilt - b.tilt) <= 1)
+          sm = true;
+      sm = sm && a.cm <= 50 && a.deg <= 10;
+      (sm ? smooth : jump)[0]++;
+      if (a.confirmed) (sm ? smooth : jump)[1]++;
+    }
+    std::fprintf(stderr, "global reloc shadow wrong: passes %d smooth, %d jumps; confirmed %d smooth, %d jumps\n", smooth[0],
+                 jump[0], smooth[1], jump[1]);
+  }
 }
 
 bool RelocDriver::agrees(const std::vector<Attempt>& c, std::string* why, double* rotDeg, double* posCm) const {
@@ -884,32 +986,66 @@ bool RelocDriver::agrees(const std::vector<Attempt>& c, std::string* why, double
 bool RelocDriver::step(const Frame& f, const cv::Mat& gray, const std::vector<cv::Mat>& pyr,
                        const std::function<std::shared_ptr<RelocMap>()>& makeMap, Accept* out) {
   const bool lost = f.state == State::Lost && f.metric;
+  if (f.state == State::Tracking) {
+    lastTrackedT_ = f.t;
+    const cv::Vec3d C = f.pose.center();
+    if (haveLastC_) pathSinceAccept_ += cv::norm(C - lastC_);
+    lastC_ = C;
+    haveLastC_ = true;
+  }
+  // Lost episodes. The Lost schedule starts at an episode's first frame and depends on nothing
+  // shadow mode does (S2.5 review M3); each mode keeps its own chain of passes.
+  if (lost && lostStart_ < 0) {
+    lostStart_ = f.idx;
+    lostNext_ = f.idx;
+    chain_.clear();
+  } else if (!lost && lostStart_ >= 0) {
+    lostStart_ = -1;
+    chain_.clear();
+  }
   if (!lost && episodeMap_) {
     episodeMap_.reset();
     if (!shadow_) q_.releaseIndex();
   }
   bool accepted = false;
-  if (q_.busy() && f.idx >= collectAt_ && (wait_ || q_.ready())) {
-    const RelocResult r = q_.take();
-    handle(r, f, out, &accepted);
-    qPyr_.clear();
+  if (q_.busy()) {
+    // A shadow query still in flight when a loss begins is taken at once and dropped, so the Lost
+    // schedule never waits for it. On the host (wait mode) that is exact. In the app (never
+    // waiting) the first Lost post waits until the worker has finished it, which can delay that
+    // post by a few frames; acceptable because shadow mode is a diagnosis and stays off in the app.
+    const bool dropShadow = lost && shadowQuery_;
+    if ((f.idx >= collectAt_ || dropShadow) && (wait_ || q_.ready())) {
+      const RelocResult r = q_.take();
+      if (shadowQuery_) handleShadow(r, f);
+      else handle(r, f, out, &accepted);
+      qPyr_.clear();
+    }
   }
-  if (accepted || q_.busy() || f.idx < nextPost_ || probation_ > 0 || !f.canPost) return accepted;
-  const bool shadow = shadow_ && f.state == State::Tracking && f.metric;
-  if (!lost && !shadow) {
-    if (!lost) chain_.clear();
-    return false;
+  if (accepted || q_.busy() || probation_ > 0 || !f.canPost) return accepted;
+  // Diagnosis (S2.5 review M4): SFM_RELOC_XVISIT="frame:a0:a1:b0:b1", once, blocking.
+  static const std::vector<double> xv = [] {
+    std::vector<double> v(5);
+    const char* e = std::getenv("SFM_RELOC_XVISIT");
+    if (!e || std::sscanf(e, "%lf:%lf:%lf:%lf:%lf", &v[0], &v[1], &v[2], &v[3], &v[4]) != 5) v.clear();
+    return v;
+  }();
+  if (!xv.empty() && !xvDone_ && f.idx >= (int)xv[0]) {
+    xvDone_ = true;
+    q_.crossVisit(makeMap(), xv[1], xv[2], xv[3], xv[4]);
   }
-  if (shadow && f.idx % kShadowEvery != 0 && chain_.empty()) return false;
+  const bool shadow = !lost && shadow_ && f.state == State::Tracking && f.metric;
+  if (!lost && !shadow) return false;
+  if (lost && f.idx < lostNext_) return false;
+  if (shadow && (f.idx < shNext_ || (shChain_.empty() && f.idx % kShadowEvery != 0))) return false;
   RelocQuery q;
   q.frame = f.idx;
   q.t = f.t;
   double ferr = 1e9;
   if (f.t < 0 || !vio_->upInCamera(f.t, kUpWindowS, &q.upCam, &ferr) || ferr > kMaxForceErr) {
     if (debug_)
-      std::printf("greloc frame %d: no attempt, gravity from the accelerometer unreliable (force off by %.2f m/s2)\n", f.idx,
-                  ferr);
-    nextPost_ = f.idx + 1;
+      std::printf("greloc%s frame %d: no attempt, gravity from the accelerometer unreliable (force off by %.2f m/s2)\n",
+                  shadow ? " shadow" : "", f.idx, ferr);
+    (shadow ? shNext_ : lostNext_) = f.idx + 1;
     return false;
   }
   qUpSensorDeg_ = -1;
@@ -937,38 +1073,94 @@ bool RelocDriver::step(const Frame& f, const cv::Mat& gray, const std::vector<cv
     if (!episodeMap_) episodeMap_ = makeMap();
     q.map = episodeMap_;
   }
+  qUp_ = q.map->up;
   q.gray = gray;
   shadowQuery_ = shadow;
   qPyr_ = pyr;
   q_.post(std::move(q));
   collectAt_ = f.idx + kCollect;
-  nextPost_ = f.idx + (chain_.empty() ? (shadow ? 1 : kEvery) : kEveryConfirm);
-  if (shadow && chain_.empty()) nextPost_ = f.idx + kCollect;  // then the next multiple of kShadowEvery
+  if (shadow) shNext_ = f.idx + kCollect;  // then the next multiple of kShadowEvery, or the next attempt of a run
+  else lostNext_ = f.idx + (chain_.empty() ? kEvery : kEveryConfirm);
   return false;
 }
 
+namespace {
+
+// Pose a against pose b (world-to-camera): centre difference, and the rotation between them in
+// the world split into yaw about `up` (signed) and tilt.
+void worldOffset(const Pose& a, const Pose& b, const cv::Vec3d& up, cv::Vec3d* dC, double* yawDeg, double* tiltDeg) {
+  *dC = a.center() - b.center();
+  const cv::Matx33d E = a.R.t() * b.R;  // world to world
+  const cv::Vec3d u = up * (1 / cv::norm(up));
+  const cv::Vec3d Eu = E * u;
+  *tiltDeg = std::acos(std::min(1.0, std::max(-1.0, Eu.dot(u)))) * 180 / CV_PI;
+  cv::Vec3d h = std::abs(u[0]) < 0.9 ? cv::Vec3d(1, 0, 0) : cv::Vec3d(0, 1, 0);
+  h -= u * h.dot(u);
+  h *= 1 / cv::norm(h);
+  cv::Vec3d Eh = E * h;
+  Eh -= u * Eh.dot(u);
+  *yawDeg = std::atan2(u.dot(h.cross(Eh)), h.dot(Eh)) * 180 / CV_PI;
+}
+
+std::string attemptLine(const RelocResult& r) {
+  std::string top, votes, neg;
+  for (size_t i = 0; i < r.topKfs.size() && i < 4; i++)
+    top += (i ? "," : "") + std::to_string(r.topKfs[i]) + ":" + std::to_string(r.topVotes[i]);
+  for (size_t i = 0; i < r.voteKfs.size(); i++)
+    votes += (i ? "," : "") + std::to_string(r.voteKfs[i]) + ":" + std::to_string(r.voteKfDesc[i]);
+  for (int qd = 0; qd < 4; qd++) neg += (qd ? " " : "") + std::to_string(r.negFound[qd]) + "/" + std::to_string(r.negN[qd]);
+  char b[768];
+  std::snprintf(b, sizeof b,
+                "%d corners, %d kf [top %s], %d matches, ransac %d, inliers %d (%.2f), quadrants %d, hull %.0f%%, gravity %.2f deg, "
+                "%s, search %d (moved %.1f cm %.2f deg), found %s (min %.2f), votes [%s]",
+                r.corners, r.candidates, top.c_str(), r.matches, r.ransacInliers, r.inliers, r.inlierRatio, r.quadrants, r.hullPct,
+                r.gravityDeg, r.plausible ? "plausible" : "implausible", r.guided, r.searchMoveCm, r.searchMoveDeg, neg.c_str(),
+                r.negMin, votes.c_str());
+  return b;
+}
+
+}  // namespace
+
 void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool* accepted) {
-  const bool shadow = shadowQuery_;
   // A Lost-mode answer arriving after tracking resumed (the scanner's own relocalisation found the
-  // map) is dropped, and so is a shadow answer once tracking has failed.
-  const bool relevant = shadow ? f.state == State::Tracking : f.state == State::Lost && f.metric;
-  if (!relevant) {
+  // map) is dropped.
+  if (!(f.state == State::Lost && f.metric)) {
     chain_.clear();
     return;
   }
-  if (shadow) {
-    shAttempts_++;
-    shMs_ += r.ms;
-    shMsN_++;
-  } else {
-    nAttempts_++;
-    msSum_ += r.ms;
-    msMax_ = std::max(msMax_, r.ms);
-    nPass_ += r.pass;
+  nAttempts_++;
+  msSum_ += r.ms;
+  msMax_ = std::max(msMax_, r.ms);
+  nPass_ += r.pass;
+  nSearched_ += r.searched;
+  nNegative_ += r.why == "negative evidence";
+  // Dead reckoning (S2.5 review M1b): within kDrWindowS of the last tracked frame the IMU still
+  // knows where the camera is; a pose far from that is a twin, however well it matches.
+  std::string drWhy;
+  double drCm = -1, drSigCm = -1, drDeg = -1;
+  bool ok = r.pass;
+  if (ok && lastTrackedT_ >= 0 && r.t - lastTrackedT_ < kDrWindowS) {
+    Pose Pp;
+    double sig = 0;
+    if (!vio_->predict(r.t, &Pp, &sig)) {
+      drWhy = "dead reckoning unavailable";
+      nDrNone_++;
+    } else {
+      drCm = 100 * cv::norm(r.P.center() - Pp.center());
+      drSigCm = 100 * sig;
+      drDeg = rotAngleDeg(r.P.R * Pp.R.t());
+      if (drCm > kDrSigmas * drSigCm) {
+        drWhy = "dead reckoning position";
+        nDrPos_++;
+      } else if (drDeg > kDrMaxDeg) {
+        drWhy = "dead reckoning rotation";
+        nDrRot_++;
+      }
+    }
+    ok = drWhy.empty();
   }
   std::string mwhy;
   double rotDeg = 0, posCm = 0;
-  bool ok = r.pass;
   if (ok) {
     chain_.push_back({r.frame, r.t, r.P});
     if (!agrees(chain_, &mwhy, &rotDeg, &posCm)) {
@@ -979,48 +1171,22 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
     chain_.clear();
   }
   const bool confirmed = ok && (int)chain_.size() >= kConfirm;
-  // Shadow: against the tracked pose.
-  double eCm = -1, eDeg = -1;
-  int cls = -1;
-  bool revisit = false;
-  if (shadow) {
-    if (r.inliers > 0 || r.pass) {
-      eCm = 100 * cv::norm(r.P.center() - qTracked_.center());
-      eDeg = rotAngleDeg(r.P.R * qTracked_.R.t());
-      cls = eCm < 5 && eDeg < 2 ? 0 : (eCm > 10 || eDeg > 5) ? 1 : 2;
-    }
-    revisit = qRevisit_;
-    if (r.pass) shPass_[cls]++;
-    if (confirmed) shConfirmed_[cls]++;
-    if (revisit) {
-      shRevisit_++;
-      shRevisitPass_ += r.pass && cls == 0;
-      shRevisitConfirmed_ += confirmed && cls == 0;
-    }
-  }
-  if (debug_ || (shadow && r.pass)) {
-    std::string top, votes;
-    for (size_t i = 0; i < r.topKfs.size() && i < 4; i++)
-      top += (i ? "," : "") + std::to_string(r.topKfs[i]) + ":" + std::to_string(r.topVotes[i]);
-    for (size_t i = 0; i < r.voteKfs.size(); i++)
-      votes += (i ? "," : "") + std::to_string(r.voteKfs[i]) + ":" + std::to_string(r.voteKfDesc[i]);
-    std::printf("greloc%s frame %d (posted %d): %d corners, %d kf [top %s], %d matches, ransac %d, inliers %d (%.2f), "
-                "quadrants %d, hull %.0f%%, gravity %.2f deg%s, %s, search %d (moved %.1f cm %.2f deg), votes [%s]; "
-                "run %zu, imu rot %.2f deg pos %.1f cm; %s%s%s [%.1f ms]",
-                shadow ? " shadow" : "", f.idx, r.frame, r.corners, r.candidates, top.c_str(), r.matches, r.ransacInliers,
-                r.inliers, r.inlierRatio, r.quadrants, r.hullPct, r.gravityDeg,
-                qUpSensorDeg_ >= 0 ? (" (sensor-vs-imu up " + std::to_string(qUpSensorDeg_).substr(0, 4) + ")").c_str() : "",
-                r.plausible ? "plausible" : "implausible", r.guided, r.searchMoveCm, r.searchMoveDeg, votes.c_str(),
-                chain_.size(), rotDeg, posCm, confirmed ? "CONFIRMED" : r.pass ? (ok ? "pass" : "pass, ") : "reject: ",
-                r.pass ? mwhy.c_str() : r.why.c_str(), "", r.ms);
-    if (shadow && cls >= 0) std::printf("; vs tracked %.1f cm %.2f deg (%s)%s", eCm, eDeg, cls == 0 ? "correct" : cls == 1 ? "WRONG" : "between", revisit ? ", revisit" : "");
-    std::printf("\n");
+  if (debug_) {
+    char dr[160] = "";
+    if (drCm >= 0) std::snprintf(dr, sizeof dr, "; dead reckoning %.1f cm (sigma %.1f) %.2f deg", drCm, drSigCm, drDeg);
+    std::printf("greloc frame %d (posted %d): %s%s; run %zu, imu rot %.2f deg pos %.1f cm; %s%s [%.1f ms]\n", f.idx, r.frame,
+                attemptLine(r).c_str(), dr, chain_.size(), rotDeg, posCm,
+                confirmed ? "CONFIRMED" : ok ? "pass" : r.pass ? "pass, " : "reject: ",
+                !r.pass ? r.why.c_str() : !drWhy.empty() ? drWhy.c_str() : mwhy.c_str(), r.ms);
   }
   if (!confirmed) return;
   chain_.clear();
   static const bool noAct = std::getenv("SFM_RELOC_NOACT") != nullptr;  // diagnosis: attempts only
-  if (shadow || noAct) return;
+  if (noAct) return;
   nAccepted_++;
+  lastAcceptT_ = r.t;
+  lastAcceptFrame_ = f.idx;
+  pathSinceAccept_ = 0;
   out->frame = r.frame;
   out->t = r.t;
   out->P = r.P;
@@ -1034,13 +1200,78 @@ void RelocDriver::handle(const RelocResult& r, const Frame& f, Accept* out, bool
              std::to_string(r.voteKfDesc[i]) + " votes)";
   for (size_t i = 0; i < r.topKfs.size() && i < 3; i++)
     top += (i ? "," : "") + std::to_string(r.topKfs[i]) + ":" + std::to_string(r.topVotes[i]);
+  char dr[160] = "";
+  if (drCm >= 0) std::snprintf(dr, sizeof dr, "; dead reckoning %.1f cm (sigma %.1f) %.2f deg", drCm, drSigCm, drDeg);
   std::fprintf(stderr,
                "global reloc ACCEPTED at frame %d (query frame %d, t %.3f): %d inliers (%.2f), %d tracks after search, "
-               "quadrants %d, hull %.0f%%, gravity %.2f deg, imu rot %.2f deg pos %.1f cm; inliers held by keyframes %s; "
-               "most votes %s; centre %.3f %.3f %.3f\n",
-               f.idx, r.frame, r.t, r.inliers, r.inlierRatio, r.guided, r.quadrants, r.hullPct, r.gravityDeg, rotDeg, posCm,
-               votes.c_str(), top.c_str(), r.P.center()[0], r.P.center()[1], r.P.center()[2]);
+               "quadrants %d, hull %.0f%%, gravity %.2f deg, found min %.2f over %d quadrants%s, imu rot %.2f deg pos %.1f cm; "
+               "inliers held by keyframes %s; most votes %s; centre %.3f %.3f %.3f\n",
+               f.idx, r.frame, r.t, r.inliers, r.inlierRatio, r.guided, r.quadrants, r.hullPct, r.gravityDeg, r.negMin, r.negQuads,
+               dr, rotDeg, posCm, votes.c_str(), top.c_str(), r.P.center()[0], r.P.center()[1], r.P.center()[2]);
   *accepted = true;
+}
+
+void RelocDriver::handleShadow(const RelocResult& r, const Frame& f) {
+  // A shadow answer once tracking has failed is dropped.
+  if (!(f.state == State::Tracking && f.metric)) {
+    shChain_.clear();
+    return;
+  }
+  shAttempts_++;
+  shMs_ += r.ms;
+  shMsN_++;
+  shSearched_ += r.searched;
+  std::string mwhy;
+  double rotDeg = 0, posCm = 0;
+  bool ok = r.pass;
+  if (ok) {
+    shChain_.push_back({r.frame, r.t, r.P});
+    if (!agrees(shChain_, &mwhy, &rotDeg, &posCm)) {
+      ok = false;
+      shChain_.erase(shChain_.begin(), shChain_.end() - 1);
+    }
+  } else {
+    shChain_.clear();
+  }
+  const bool confirmed = ok && (int)shChain_.size() >= kConfirm;
+  if (confirmed) shChain_.clear();
+  // Against the tracked pose: correct (< 5 cm and 2 deg), wrong (> 10 cm or 5 deg), in between.
+  double eCm = -1, eDeg = -1, yaw = 0, tilt = 0;
+  cv::Vec3d dC(0, 0, 0);
+  int cls = -1;
+  if (r.inliers > 0 || r.pass) {
+    eCm = 100 * cv::norm(r.P.center() - qTracked_.center());
+    eDeg = rotAngleDeg(r.P.R * qTracked_.R.t());
+    worldOffset(r.P, qTracked_, qUp_, &dC, &yaw, &tilt);
+    cls = eCm < 5 && eDeg < 2 ? 0 : (eCm > 10 || eDeg > 5) ? 1 : 2;
+  }
+  const bool revisit = qRevisit_;
+  if (r.pass) {
+    shPass_[cls]++;
+    shPasses_.push_back({f.idx, r.t, dC, yaw, tilt, eCm, eDeg, cls, confirmed});
+  }
+  if (confirmed) shConfirmed_[cls]++;
+  if (revisit) {
+    shRevisit_++;
+    shRevisitPass_ += r.pass && cls == 0;
+    shRevisitConfirmed_ += confirmed && cls == 0;
+  }
+  if (debug_ || r.pass) {
+    std::printf("greloc shadow frame %d (posted %d): %s; run %zu, imu rot %.2f deg pos %.1f cm; %s%s [%.1f ms]", f.idx, r.frame,
+                attemptLine(r).c_str(), shChain_.size(), rotDeg, posCm,
+                confirmed ? "CONFIRMED" : ok ? "pass" : r.pass ? "pass, " : "reject: ", r.pass ? mwhy.c_str() : r.why.c_str(), r.ms);
+    if (cls >= 0) {
+      const cv::Vec3d u = qUp_ * (1 / cv::norm(qUp_));
+      const double v = dC.dot(u), hz = cv::norm(dC - v * u);
+      std::printf("; vs tracked %.1f cm %.2f deg (%s)%s; offset horizontal %.1f cm, vertical %+.1f cm, yaw %+.2f deg, tilt %.2f deg",
+                  eCm, eDeg, cls == 0 ? "correct" : cls == 1 ? "WRONG" : "between", revisit ? ", revisit" : "", 100 * hz, 100 * v, yaw,
+                  tilt);
+      if (lastAcceptT_ >= 0)
+        std::printf("; since the last acceptance (frame %d) %.1f s, %.2f m tracked", lastAcceptFrame_, r.t - lastAcceptT_,
+                    pathSinceAccept_);
+    }
+    std::printf("\n");
+  }
 }
 
 void RelocDriver::installFailed(int frame, size_t followed, size_t inliers) {
@@ -1076,6 +1307,129 @@ int RelocDriver::probationFrame(int frame, bool tracked, int mapped, int pnpN, i
   std::fprintf(stderr, "global reloc: probation passed at frame %d (%d mapped, PnP inliers %d/%d)%s\n", frame, mapped, pnpInliers, pnpN,
                re ? ", IMU re-anchored" : ", IMU not re-anchored");
   return 1;
+}
+
+// ---------------------------------------------------------------------------- diagnosis (M4)
+
+void GlobalReloc::crossVisit(std::shared_ptr<const RelocMap> map, double a0, double a1, double b0, double b1) {
+  postJob([this, map, a0, a1, b0, b1] { runCrossVisit(*map, a0, a1, b0, b1); });
+  waitIdle();
+}
+
+void GlobalReloc::runCrossVisit(const RelocMap& map, double a0, double a1, double b0, double b1) {
+  const int nkf = (int)std::min(db_.size(), map.kfPose.size());
+  std::vector<int> A, B;  // db indices
+  for (int i = 0; i < nkf; i++) {
+    if (db_[i].desc.empty()) continue;
+    if (db_[i].t >= a0 && db_[i].t <= a1) A.push_back(i);
+    if (db_[i].t >= b0 && db_[i].t <= b1) B.push_back(i);
+  }
+  std::printf("greloc xvisit: %zu keyframes in [%.1f, %.1f] s (visit A), %zu in [%.1f, %.1f] s (visit B)\n", A.size(), a0, a1,
+              B.size(), b0, b1);
+  // Points each keyframe observes now (the map's observations), and their depth range.
+  std::vector<std::vector<int>> seen(map.kfPose.size());
+  for (size_t id = 0; id + 1 < map.obsStart.size(); id++) {
+    if (map.bad[id]) continue;
+    for (uint32_t o = map.obsStart[id]; o < map.obsStart[id + 1]; o++)
+      if (map.obs[o].kf >= 0 && map.obs[o].kf < (int)seen.size()) seen[map.obs[o].kf].push_back((int)id);
+  }
+  auto depths = [&](int kf, double* med, double* lo, double* hi) {
+    std::vector<double> z;
+    for (int id : seen[kf]) {
+      const double zz = map.kfPose[kf].apply(map.X[id])[2];
+      if (zz > 0) z.push_back(zz);
+    }
+    if (z.size() < 10) return false;
+    std::sort(z.begin(), z.end());
+    *med = z[z.size() / 2];
+    *lo = z.front();
+    *hi = z.back();
+    return true;
+  };
+  auto overlap = [&](int i, int j) {  // share of i's points that j would see
+    double med, lo, hi;
+    if (!depths(j, &med, &lo, &hi) || seen[i].empty()) return 0.0;
+    int in = 0;
+    for (int id : seen[i]) {
+      const cv::Vec3d Xc = map.kfPose[j].apply(map.X[id]);
+      cv::Point2d uv;
+      if (Xc[2] >= lo && Xc[2] <= hi && project(K_, map.kfPose[j], map.X[id], uv) && uv.x >= 0 && uv.y >= 0 &&
+          uv.x < size_.width && uv.y < size_.height)
+        in++;
+    }
+    return (double)in / seen[i].size();
+  };
+  // Overlapping pairs between the visits (the 8.1 detector's tests).
+  struct Pair {
+    int a, b, shared;
+    double ov;
+  };
+  std::vector<Pair> pairs;
+  for (int ia : A)
+    for (int ib : B) {
+      const int ka = db_[ia].id, kb = db_[ib].id;
+      double ma, la, ha, mb, lb, hb;
+      if (!depths(ka, &ma, &la, &ha) || !depths(kb, &mb, &lb, &hb)) continue;
+      const Pose &Pa = map.kfPose[ka], &Pb = map.kfPose[kb];
+      if (cv::norm(Pa.center() - Pb.center()) > 0.5 * std::min(ma, mb)) continue;
+      const cv::Vec3d za(Pa.R(2, 0), Pa.R(2, 1), Pa.R(2, 2)), zb(Pb.R(2, 0), Pb.R(2, 1), Pb.R(2, 2));
+      if (za.dot(zb) < std::cos(40 * CV_PI / 180)) continue;
+      const double oab = overlap(ka, kb), oba = overlap(kb, ka);
+      if (oab < 0.25 || oba < 0.25) continue;
+      std::vector<int> sa = seen[ka], sb = seen[kb], common;
+      std::sort(sa.begin(), sa.end());
+      std::sort(sb.begin(), sb.end());
+      std::set_intersection(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(common));
+      pairs.push_back({ka, kb, (int)common.size(), std::min(oab, oba)});
+    }
+  int unassoc = 0;
+  for (const Pair& p : pairs) unassoc += p.shared < 15;
+  std::stable_sort(pairs.begin(), pairs.end(), [](const Pair& x, const Pair& y) { return x.shared < y.shared; });
+  std::printf("greloc xvisit: %zu overlapping pairs between the visits, %d unassociated (< 15 shared points)", pairs.size(), unassoc);
+  for (size_t i = 0; i < pairs.size() && i < 5; i++)
+    std::printf("%s kf %d-%d overlap %.2f shared %d", i ? ";" : ":", pairs[i].a, pairs[i].b, pairs[i].ov, pairs[i].shared);
+  std::printf("\n");
+  // Each B keyframe solved against visit A alone.
+  std::vector<double> offs;
+  for (int ib : B) {
+    const Kf& k = db_[ib];
+    cv::Mat qdesc;
+    std::vector<cv::Point2f> qpx;
+    for (int j = 0; j < k.desc.rows; j++) {
+      const int id = k.ids[j];
+      if (id < 0 || id + 1 >= (int)map.obsStart.size()) continue;
+      for (uint32_t o = map.obsStart[id]; o < map.obsStart[id + 1]; o++)
+        if (map.obs[o].kf == k.id) {
+          qpx.push_back(cv::Point2f(map.obs[o].x, map.obs[o].y));
+          qdesc.push_back(k.desc.row(j));
+          break;
+        }
+    }
+    std::vector<Match> m;
+    std::vector<int> pre;
+    Pose P;
+    int ransac = 0;
+    const int st = qpx.size() >= (size_t)kMinInliers ? solve(map, qdesc, qpx, A, &m, &pre, &P, &ransac) : 0;
+    if (st < 2 || (int)pre.size() < kMinInliers) {
+      std::printf("greloc xvisit kf %d (t %.1f): %zu corners, %zu matches, ransac %d: no solution against visit A\n", k.id, k.t,
+                  qpx.size(), m.size(), ransac);
+      continue;
+    }
+    cv::Vec3d dC;
+    double yaw, tilt;
+    worldOffset(P, map.kfPose[k.id], map.up, &dC, &yaw, &tilt);
+    const cv::Vec3d u = map.up * (1 / cv::norm(map.up));
+    const double v = dC.dot(u), hz = cv::norm(dC - v * u);
+    std::printf("greloc xvisit kf %d (t %.1f): %zu corners, %zu matches, %zu inliers; pose from visit A minus its own: %.1f cm "
+                "(horizontal %.1f, vertical %+.1f), yaw %+.2f deg, tilt %.2f deg\n",
+                k.id, k.t, qpx.size(), m.size(), pre.size(), 100 * cv::norm(dC), 100 * hz, 100 * v, yaw, tilt);
+    offs.push_back(100 * cv::norm(dC));
+  }
+  if (!offs.empty()) {
+    std::sort(offs.begin(), offs.end());
+    std::printf("greloc xvisit: %zu of %zu visit-B keyframes solved against visit A; offset median %.1f cm, range %.1f-%.1f\n",
+                offs.size(), B.size(), offs[offs.size() / 2], offs.front(), offs.back());
+  }
 }
 
 }  // namespace sfm

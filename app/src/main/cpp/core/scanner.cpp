@@ -1381,7 +1381,10 @@ struct Scanner::Impl {
   // the IMU pose projects the points; otherwise (or if that fails) from the global image shift
   // since the keyframe.
   void relocalize(const std::vector<cv::Mat>& pyr, const cv::Mat& gray) {
-    if (reloc.empty()) return;
+    // S2.5 diagnosis: SFM_NO_LOCAL_RELOC turns this re-acquisition off, so the twin scenes test the
+    // whole-map relocalisation alone.
+    static const bool off = std::getenv("SFM_NO_LOCAL_RELOC") != nullptr;
+    if (reloc.empty() || off) return;
     cv::Mat small, smallF;
     cv::resize(gray, small, cv::Size(160, 120), 0, 0, cv::INTER_AREA);
     small.convertTo(smallF, CV_32F);
@@ -1471,6 +1474,7 @@ struct Scanner::Impl {
     f.up = in.up;
     auto makeMap = [&] {
       auto m = std::make_shared<RelocMap>();
+      m->up = up;  // the map's world up (S2.5 review M2)
       m->X.resize(pts.size());
       m->bad.resize(pts.size());
       for (size_t i = 0; i < pts.size(); i++) {

@@ -228,6 +228,14 @@ std::vector<Entry> roomScenarios() {
   room("blank-far", Profile::BlankFar, 120, synth::kRoomBlank, "A, far side 60 s, plain panel 10 s, back to A (> 60 s old)");
   room("trap", Profile::Trap, 55, synth::kRoomTrap, "station 1, plain panel, then only its identical twin");
   room("trap-blinds", Profile::TrapBlinds, 55, synth::kRoomTrap, "station 1, plain panel, then the twin's blinds alone");
+  // Twins for S2.5's second defence (review M1): the crossing to the turned station is blacked out.
+  auto blackout = [](Spec* s, double a, double b) {
+    s->blackA = (int)std::lround(a * s->fps);
+    s->blackB = (int)std::lround(b * s->fps);
+  };
+  blackout(room("trap-3q", Profile::Trap3Q, 52, synth::kRoomTwin, "twin mural in three quadrants, after a 10 s blackout"), 24, 34);
+  blackout(room("twin-short", Profile::TwinShort, 44, synth::kRoomTwin, "full-view twin mural, after a 2 s blackout"), 24, 26);
+  blackout(room("twin-long", Profile::TwinLong, 48, synth::kRoomTwin, "full-view twin mural, after a 6 s blackout"), 24, 30);
   return v;
 }
 
