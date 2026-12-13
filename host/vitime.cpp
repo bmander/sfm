@@ -3,7 +3,7 @@
 //
 //   sfm_vitime DUMP [--solver dense|sparse|both] [--iters N | --converge] [--prefix N]
 //                   [--window W] [--links valid|all] [--link-td final|built] [--no-gravity]
-//                   [--check] [--restart-check] [--write-tum PREFIX]
+//                   [--check] [--restart-check] [--write-tum PREFIX] [--rs SKEW_MS] [--lever X,Y,Z]
 //
 // Problem (default "full"): every keyframe of the dump (or the first N with --prefix), the first
 // one's pose fixed (the gauge), gravity's direction estimated (--no-gravity: fixed at -z), all
@@ -28,6 +28,9 @@
 // at the end of a call with the cost a fresh call computes on the same state, by term.
 // --write-tum PREFIX writes the keyframe poses before and after as PREFIX_before.txt and
 // PREFIX_after.txt (replay's trajectory.txt format), for `sfm_host measure --poses`.
+// --rs SKEW_MS adds a rolling-shutter model to the sparse solver (vi_ba_sparse.hpp,
+// ViRollingShutter): rows read top to bottom over SKEW_MS, the frame time at mid-readout; a
+// negative value reads bottom to top. --rs 0 is exactly the plain solve.
 //
 // Times depend on the machine's load: the 1-minute load average is printed with them.
 #include <algorithm>
@@ -54,7 +57,11 @@ struct Options {
   bool converge = false;
   int prefix = -1, window = -1;
   bool allLinks = false, builtTd = false, gravity = true, check = false, restartCheck = false;
-  std::string tumPrefix;  // --write-tum: keyframe poses before/after, as replay's trajectory.txt
+  std::string tumPrefix;
+  bool rs = false;
+  bool lever = false;
+  cv::Vec3d leverArm = cv::Vec3d(0, 0, 0);  // --lever X,Y,Z: p_cam_imu (m) in place of the dump's
+  double rsSkewMs = 0;  // --rs MS: rolling-shutter readout over the image rows (sparse solver)  // --write-tum: keyframe poses before/after, as replay's trajectory.txt
 };
 
 double load1() {
@@ -177,7 +184,7 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
   p.K = d.K;
   p.imu.enabled = true;
   p.imu.R_cam_imu = d.R_cam_imu;
-  p.imu.p_cam_imu = d.p_cam_imu;
+  p.imu.p_cam_imu = o.lever ? o.leverArm : d.p_cam_imu;
   p.imu.gyroNoise = d.gyroNoise;
   p.imu.accelNoise = d.accelNoise;
   p.imu.gyroBiasWalk = d.gyroBiasWalk;
@@ -298,6 +305,29 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
 }
 
 typedef sfm::ViBAResult (*Solver)(sfm::ViBAProblem&, int);
+
+const sfm::ViRollingShutter* gRs = nullptr;  // --rs
+sfm::ViBAResult sparseSolve(sfm::ViBAProblem& p, int it) { return sfm::viBundleAdjustSparse(p, it, gRs); }
+
+// --rs: each observation's time after its keyframe, (row / rows - 1/2) x skew (the frame time
+// is mid-readout), and each keyframe's body angular rate, the mean gyro over +-10 ms of its
+// time on the IMU clock less the keyframe's gyro bias.
+sfm::ViRollingShutter rollingShutter(const mapdump::Dump& d, const Built& B, double skewS) {
+  sfm::ViRollingShutter rs;
+  for (const sfm::BAObs& ob : B.p.obs) rs.obsDt.push_back((ob.px.y / d.height - 0.5) * skewS);
+  for (size_t i = 0; i < B.p.kfs.size(); i++) {
+    const double t = d.kfs[B.kfOf[i]].t + d.td;
+    cv::Vec3d w(0, 0, 0);
+    int n = 0;
+    for (const mapdump::Sample& g : d.gyro)
+      if (std::abs(g.t - t) <= 0.01) {
+        w += g.v;
+        n++;
+      }
+    rs.omega.push_back(n ? w * (1.0 / n) - B.p.kfs[i].bg : cv::Vec3d(0, 0, 0));
+  }
+  return rs;
+}
 
 struct RunOut {
   sfm::ViBAProfile prof;
@@ -428,12 +458,12 @@ void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& afte
     pb.push_back(d.kfs[B.kfOf[i]].pose);
     pa.push_back(after.kfs[i].pose);
   }
-  const TruthEval e0 = truthEval(d, B.kfOf, pb, d.up), e0z = truthEval(d, B.kfOf, pb, cv::Vec3d(0, 0, 1)),
+  const TruthEval e0 = truthEval(d, B.kfOf, pb, cv::norm(d.up) > 0 ? d.up : cv::Vec3d(0, 0, 1)), e0z = truthEval(d, B.kfOf, pb, cv::Vec3d(0, 0, 1)),
                   e1 = truthEval(d, B.kfOf, pa, -g);
   if (e0.n >= 3) {
     std::printf("truth (%d keyframes): before: scale error %+.2f%%, gravity error %.2f deg (snapshot up%s; %.2f deg with "
                 "the map's +z), rigid ATE %.1f mm, similarity RMSE %.1f mm\n",
-                e0.n, e0.scaleErrPct, e0.gravDeg, cv::norm(d.up) > 0 ? "" : " not in the dump", e0z.gravDeg, e0.ateMm,
+                e0.n, e0.scaleErrPct, e0.gravDeg, cv::norm(d.up) > 0 ? "" : " not in the dump: +z", e0z.gravDeg, e0.ateMm,
                 e0.simMm);
     std::printf("truth: after:  scale error %+.2f%%, gravity error %.2f deg (up = -estimated gravity), rigid ATE %.1f mm, "
                 "similarity RMSE %.1f mm\n",
@@ -455,7 +485,8 @@ void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& afte
       }
       if (!any) break;
       if (idx.size() < 3) continue;
-      const TruthEval gb = truthEval(d, idx, sb, d.up), ga = truthEval(d, idx, sa, -g);
+      const TruthEval gb = truthEval(d, idx, sb, cv::norm(d.up) > 0 ? d.up : cv::Vec3d(0, 0, 1)),
+                      ga = truthEval(d, idx, sa, -g);
       std::printf(" [%.0f-%.0f s: %.2f -> %.2f deg]", a, a + 30, gb.gravDeg, ga.gravDeg);
     }
     std::printf("\n");
@@ -511,6 +542,12 @@ int main(int argc, char** argv) {
     else if (a == "--check") o.check = true;
     else if (a == "--restart-check") o.restartCheck = true;
     else if (a == "--write-tum") o.tumPrefix = next();
+    else if (a == "--lever") {
+      o.lever = std::sscanf(next().c_str(), "%lf,%lf,%lf", &o.leverArm[0], &o.leverArm[1], &o.leverArm[2]) == 3;
+    } else if (a == "--rs") {
+      o.rs = true;
+      o.rsSkewMs = std::atof(next().c_str());
+    }
     else if (a[0] != '-' && path.empty()) path = a;
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -534,6 +571,20 @@ int main(int argc, char** argv) {
               d.name.c_str(), o.window > 0 ? "window" : "full", B.p.kfs.size(),
               o.prefix > 0 ? ("first " + std::to_string(o.prefix)).c_str() : "all", B.p.pts.size(), B.p.obs.size(),
               B.links, B.linksFailed, 1e3 * d.td, o.builtTd ? "as each link was built" : "final", o.gravity ? "estimated" : "fixed");
+  sfm::ViRollingShutter rsModel;
+  if (o.rs) {
+    if (o.solver != "sparse") {
+      std::fprintf(stderr, "--rs needs --solver sparse\n");
+      return 2;
+    }
+    rsModel = rollingShutter(d, B, o.rsSkewMs * 1e-3);
+    gRs = &rsModel;
+    double wmax = 0;
+    for (const cv::Vec3d& w : rsModel.omega) wmax = std::max(wmax, cv::norm(w));
+    std::printf("rolling shutter: readout %.3f ms over %d rows (observation shift %+.2f .. %+.2f ms), keyframe "
+                "angular rate up to %.2f rad/s\n",
+                o.rsSkewMs, d.height, -0.5 * o.rsSkewMs, 0.5 * o.rsSkewMs, wmax);
+  }
   if (o.check) {
     for (int its : {1, 5}) {
       sfm::ViBAProblem pd = B.p, ps = B.p;
@@ -576,7 +627,7 @@ int main(int argc, char** argv) {
     if (o.solver != which && o.solver != "both") continue;
     sfm::ViBAProblem p = B.p;
     const double l0 = load1();
-    const RunOut r = solve(std::string(which) == "dense" ? &sfm::viBundleAdjust : &sfm::viBundleAdjustSparse, p, o);
+    const RunOut r = solve(std::string(which) == "dense" ? &sfm::viBundleAdjust : &sparseSolve, p, o);
     report(which, r, p, l0);
     if (o.window <= 0) oracle(d, B, p, o);
   }

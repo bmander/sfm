@@ -47,7 +47,11 @@ for d in (2, 4, 6):
     k = os.path.join(out, "desk_d%d.log" % d)
     desk = grab(k, r"scale error of this map, weighted over its .*? lengths: ([-+0-9.]+)%")
     dlost = grab(k, r"lost frames (\d+) of \d+", int)
-    worst = grab(k, r"MEASURE (?:PASS|FAIL)[^\n]*")
+    worst = grab(k, r"MEASURE (?:PASS|FAIL)[^\n]*", str)
+    try:
+        passes = re.findall(r"SCALE ERROR ([-+0-9.]+)%", open(k, errors="replace").read())
+    except OSError:
+        passes = []
     for path in (e, k):
         try:
             t = open(path, errors="replace").read()
@@ -59,7 +63,8 @@ for d in (2, 4, 6):
     rows.append(dict(d=d, rigid=met[2] if met else None, sim=sim, scale=met[0] if met else None,
                      grav=met[1] if met else None, lost=lost, desk=desk, dlost=dlost))
     lines.append("delay %d: V1_01 rigid RMSE %s mm (similarity %s), scale %s%%, gravity %s deg, lost %s | desk 174437 "
-                 "scale %s%%, lost %s" % (d, rows[-1]["rigid"], sim, rows[-1]["scale"], rows[-1]["grav"], lost, desk, dlost))
+                 "scale %s%% (per pass %s), lost %s" % (d, rows[-1]["rigid"], sim, rows[-1]["scale"], rows[-1]["grav"], lost,
+                                                       desk, "/".join(passes) or "-", dlost))
 def stat(key, f=lambda x: x):
     v = [f(r[key]) for r in rows if r[key] is not None]
     if len(v) < 3:
@@ -95,5 +100,5 @@ for d in 2 4 6; do
   cmds+=("cd '$out' && SFM_BACKEND_FRAMES=$d '$bin' measure '$data/phone2/174437' '$picks' --max-err 3 > desk_d$d.log 2>&1")
 done
 printf '%s\0' "${cmds[@]}" | xargs -0 -n 1 -P "$jobs" bash -c
-{ echo "binary $bin"; echo "commit $(git -C "$here" rev-parse --short HEAD 2>/dev/null)"; date; uptime; } > "$out/triplet_meta.txt"
+{ echo "binary $bin"; echo "script at commit $(git -C "$here" rev-parse --short HEAD 2>/dev/null) (the binary may be another build)"; date; uptime; } > "$out/triplet_meta.txt"
 summary "$out"

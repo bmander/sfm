@@ -117,6 +117,7 @@ struct Result {
   int lateSamples = 0;
   eval::RotCheck rot;  // gyro vs visual keyframe rotations
   cv::Vec3d trueGyroBias = cv::Vec3d(0, 0, 0);  // mid-run, for comparison with rot.gyroBias
+  cv::Vec3d trueAccelBias = cv::Vec3d(0, 0, 0);  // mid-run (printed only with an injected bias)
   RoomResult room;
 };
 

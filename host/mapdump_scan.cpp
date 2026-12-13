@@ -29,6 +29,9 @@ Dump fromScanner(const sfm::Scanner& sc, const sfm::Config& cfg, const sfm::Intr
   d.td = ist.td;
   d.metric = ist.state == sfm::InertialState::Metric;
   d.windowGravity = ist.windowGravity;
+  // The scanner's model at the end: a lever arm fitted at initialisation replaces the configured
+  // (zero) one in its VI-BA, so the dump carries that one.
+  if (ist.leverArmFitted) d.p_cam_imu = ist.leverArm;
   if (auto snap = sc.snapshot()) {
     d.sparseShown = snap->numSparse;
     d.dense = snap->numDense;

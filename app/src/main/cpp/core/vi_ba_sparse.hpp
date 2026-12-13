@@ -14,6 +14,16 @@
 
 namespace sfm {
 
-ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations);
+// Optional rolling-shutter model (host diagnostics only): observation i was taken obsDt[i]
+// seconds after its keyframe's time (row-dependent readout), when the body was at
+// R Exp(omega[k] dt), p + v dt (omega: body angular rate, rad/s, from the gyro; v: the
+// keyframe's velocity state). Costs are exact; the Jacobians are those at the shifted pose and
+// leave out d/dv (the readout shift is milliseconds), so the steps are approximate near it.
+struct ViRollingShutter {
+  std::vector<double> obsDt;      // per p.obs
+  std::vector<cv::Vec3d> omega;   // per p.kfs
+};
+
+ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs = nullptr);
 
 }  // namespace sfm

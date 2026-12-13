@@ -755,6 +755,7 @@ Result run(const Spec& s, const Options& o) {
   if (s.imu) {
     r.rot = eval::gyroVsVisual(kfTimed, imu.gyro, cfg.imu.R_cam_imu, cfg.imu.timeOffset);
     r.trueGyroBias = imu.gyroBias[imu.gyroBias.size() / 2];
+    if (!imu.accelBias.empty()) r.trueAccelBias = imu.accelBias[imu.accelBias.size() / 2];
   }
 
   if (!o.outDir.empty()) {
@@ -854,6 +855,10 @@ void print(const Spec& s, const Result& r) {
       std::printf("; fitted R_cam_imu %.2f deg from given%s", r.rot.extrinsicDeg, r.rot.extrinsicWeak ? " (weak)" : "");
     std::printf("\n  (true gyro bias mid-run (%.4f %.4f %.4f) rad/s)", r.trueGyroBias[0], r.trueGyroBias[1],
                 r.trueGyroBias[2]);
+    if (s.accelBiasExtra != cv::Vec3d(0, 0, 0))  // only then, so other runs print as before
+      std::printf("\n  (true accel bias mid-run (%.4f %.4f %.4f) m/s^2, of which injected (%.3f %.3f %.3f))",
+                  r.trueAccelBias[0], r.trueAccelBias[1], r.trueAccelBias[2], s.accelBiasExtra[0], s.accelBiasExtra[1],
+                  s.accelBiasExtra[2]);
     std::printf("\nlate IMU samples (arrived after the frame they precede): %d\n", r.lateSamples);
   }
   if (s.scene != 0) printRoom(s, r);

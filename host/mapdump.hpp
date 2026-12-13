@@ -10,6 +10,7 @@
 //   name NAME...
 //   camera W H fx fy cx cy
 //   imu R_cam_imu(9, row-major) p_cam_imu(3) gyroNoise accelNoise gyroBiasWalk accelBiasWalk gravity
+//                                    (p_cam_imu: the lever arm the scanner adopted, if it fitted one)
 //   ba huberPx pixelSigma            the scanner's settings at this image size
 //   td TD                            final time offset (t_imu = t_cam + td)
 //   metric 0|1

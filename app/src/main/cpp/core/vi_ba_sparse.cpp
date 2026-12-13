@@ -46,17 +46,31 @@ struct Costs {
   double total() const { return reproj + imu + bias + prior; }
 };
 
+// The camera of observation i: its keyframe's, or with a rolling-shutter model and a non-zero
+// readout shift the camera at the shifted body pose.
+inline const BodyCamera& obsCamera(const ViRollingShutter* rs, const Factors& f, const std::vector<NavState>& X,
+                                   const std::vector<BodyCamera>& cams, const BAObs& o, size_t i, BodyCamera* tmp) {
+  if (!rs || rs->obsDt[i] == 0) return cams[o.cam];
+  const double dt = rs->obsDt[i];
+  const NavState& x = X[o.cam];
+  const cv::Vec3d& w = rs->omega[o.cam];
+  *tmp = bodyCamera(f.R_cb, f.p_cb, x.R * imu_math::expSO3(Vec3(w[0], w[1], w[2]) * dt), x.p + x.v * dt);
+  return *tmp;
+}
+
 Costs evalCost(const ViBAProblem& p, const Factors& f, const std::vector<NavState>& X,
-               const Mat3& R_wg, const std::vector<cv::Vec3d>& pts) {
+               const Mat3& R_wg, const std::vector<cv::Vec3d>& pts, const ViRollingShutter* rs) {
   Costs c;
   // A point behind a camera costs as much as a 10 x Huber-width miss (as in ba.cpp).
   const double behind = rho(100 * f.h * f.h, f.h);
   const double is2 = 1.0 / (f.sigma * f.sigma);
   std::vector<BodyCamera> cams(X.size());
   for (size_t k = 0; k < X.size(); k++) cams[k] = bodyCamera(f.R_cb, f.p_cb, X[k].R, X[k].p);
-  for (const BAObs& o : p.obs) {
+  BodyCamera tmp;
+  for (size_t i = 0; i < p.obs.size(); i++) {
+    const BAObs& o = p.obs[i];
     Vec2 r;
-    if (!reprojFactor(p.K, cams[o.cam], toE(pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth, &r,
+    if (!reprojFactor(p.K, obsCamera(rs, f, X, cams, o, i, &tmp), toE(pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth, &r,
                       nullptr, nullptr)) {
       c.reproj += behind;
       continue;
@@ -122,7 +136,7 @@ void addFactorBlocks(BlockSystem& H, Eigen::VectorXd& b, const std::vector<SegV>
 
 }  // namespace
 
-ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations) {
+ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs) {
   VIBA_CLOCK(tSetup0);
   ViBAResult res;
   const int nK = (int)p.kfs.size(), nP = (int)p.pts.size(), nO = (int)p.obs.size();
@@ -288,7 +302,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations) {
   std::vector<int> list, listPos;
   std::vector<Eigen::Matrix<double, 6, 3>> Y;
 
-  Costs cur = evalCost(p, f, X, R_wg, p.pts);
+  Costs cur = evalCost(p, f, X, R_wg, p.pts, rs);
   res.initialCost = cur.total();
   double lambda = 1e-3;
   Eigen::VectorXd b(n), gv(n), dx(n);
@@ -363,7 +377,8 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations) {
       Vec2 r;
       Mat2x6 Jc;
       Mat2x3 Jp;
-      if (!reprojFactor(p.K, cams[o.cam], toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
+      BodyCamera tmp;
+      if (!reprojFactor(p.K, obsCamera(rs, f, X, cams, o, i, &tmp), toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
                         &r, off >= 0 ? &Jc : nullptr, &Jp))
         continue;
       r *= is;
@@ -497,7 +512,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations) {
 
       VIBA_CLOCK(tA3);
       VIBA_PROF(prof_->it.back().msUpdate += VIBA_MS(tA2, tA3));
-      const Costs next = evalCost(p, f, candX, candRwg, candPts);
+      const Costs next = evalCost(p, f, candX, candRwg, candPts, rs);
       VIBA_PROF(prof_->it.back().msCost += VIBA_MS(tA3, std::chrono::steady_clock::now()));
       if (next.total() < cur.total()) {
         gain = (cur.total() - next.total()) / std::max(cur.total(), 1e-12);
