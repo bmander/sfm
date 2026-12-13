@@ -2,7 +2,7 @@
 //
 //   sfm_host mapperpass DUMP [--iters N] [--passes N] [--full N] [--force]
 //                            [--no-kernel] [--merged FILE] [--pairs FILE] [--readout S] [--imu-noise K]
-//                            [--truth-audit] [--truth-obs SIGMA]
+//                            [--truth-audit] [--truth-obs SIGMA] [--drop-points FILE] [--drop-random N SEED]
 //
 // Runs --passes (5) capped passes of --iters (8) iterations each, every one warm-started from the
 // previous one's result (as the scanner's next pass starts from the map the last one left), and
@@ -71,6 +71,11 @@ int runMapperPassTool(int argc, char** argv) {
   // point's first) and image region; --truth-obs SIGMA replaces every observation by that
   // point's true projection plus iid Gaussian noise of SIGMA px (0: none) before the solves.
   bool truthAudit = false;
+  // --drop-points FILE: lines "<dump point index> <0|1>", points labelled 1 are left out of the
+  // job; --drop-random N SEED: N points chosen at random are left out (the control).
+  std::string dropPath;
+  int dropRandom = 0;
+  unsigned dropSeed = 1;
   double truthObs = -1;  // --imu-noise K: the IMU's noise and bias walk densities times K (a diagnostic)
   std::string mergedPath, pairsPath;
   for (int i = 2; i < argc; i++) {
@@ -84,6 +89,11 @@ int runMapperPassTool(int argc, char** argv) {
     else if (a == "--readout" && i + 1 < argc) readout = std::atof(argv[++i]);
     else if (a == "--imu-noise" && i + 1 < argc) imuScale = std::atof(argv[++i]);
     else if (a == "--truth-audit") truthAudit = true;
+    else if (a == "--drop-points" && i + 1 < argc) dropPath = argv[++i];
+    else if (a == "--drop-random" && i + 2 < argc) {
+      dropRandom = std::atoi(argv[++i]);
+      dropSeed = (unsigned)std::atoi(argv[++i]);
+    }
     else if (a == "--truth-obs" && i + 1 < argc) truthObs = std::atof(argv[++i]);
     else if (a == "--merged" && i + 1 < argc) mergedPath = argv[++i];
     else if (a == "--pairs" && i + 1 < argc) pairsPath = argv[++i];
@@ -124,7 +134,33 @@ int runMapperPassTool(int argc, char** argv) {
   job0.imu.gravity = d.gravity;
   job0.gravity = cv::Vec3d(0, 0, -d.gravity);
   for (const auto& k : d.kfs) job0.kfs.push_back({k.t, k.pose, k.v, k.bg, k.ba, k.hasState});
+  std::vector<char> drop(d.pts.size(), 0);
+  if (!dropPath.empty()) {
+    std::ifstream f(dropPath);
+    long idx;
+    int lab;
+    while (f >> idx >> lab)
+      if (idx >= 0 && idx < (long)drop.size() && lab) drop[idx] = 1;
+  }
+  if (dropRandom > 0) {
+    cv::RNG rng(dropSeed);
+    std::vector<size_t> cand;
+    for (size_t m = 0; m < d.pts.size(); m++)
+      if (!drop[m]) cand.push_back(m);
+    for (int n = 0; n < dropRandom && !cand.empty(); n++) {
+      const size_t c = (size_t)rng.uniform(0, (int)cand.size());
+      drop[cand[c]] = 1;
+      cand[c] = cand.back();
+      cand.pop_back();
+    }
+  }
+  size_t droppedPts = 0, droppedObs = 0, keptObs = 0;
   for (size_t m = 0; m < d.pts.size(); m++) {
+    if (drop[m]) {
+      droppedPts++;
+      for (int k : d.pts[m].kf) droppedObs += k >= 0 && k <= job0.ks;
+      continue;
+    }
     std::vector<std::pair<int, cv::Point2f>> ob;
     for (size_t i = 0; i < d.pts[m].kf.size(); i++)
       if (d.pts[m].kf[i] >= 0 && d.pts[m].kf[i] <= job0.ks) ob.push_back({d.pts[m].kf[i], d.pts[m].px[i]});
@@ -133,6 +169,10 @@ int runMapperPassTool(int argc, char** argv) {
     job0.X.push_back(d.pts[m].X);
     job0.obs.push_back(ob);
   }
+  for (const auto& ob : job0.obs) keptObs += ob.size();
+  if (droppedPts)
+    std::printf("dropped: %zu of %zu dump points (%.1f%%), %zu observations (%.1f%% of those within the job)\n", droppedPts,
+                d.pts.size(), 100.0 * droppedPts / d.pts.size(), droppedObs, 100.0 * droppedObs / (droppedObs + keptObs));
   sfm::MapperOptions o;  // the scanner's defaults: outlier 3 px, Huber 1.5 px, pixel sigma 1 (640 px)
   o.huberPx = d.huberPx * 640.0 / d.width;
   o.pixelSigma = d.pixelSigma * 640.0 / d.width;
