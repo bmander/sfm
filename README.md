@@ -146,6 +146,7 @@ Environment variables, read once. None changes what the app does: the app never 
 | `SFM_REPLAY_REALTIME=1`, `SFM_REPLAY_EVERY=N` | replay: feed at recorded times; status every N frames. |
 | `SFM_REPLAY_PLANECHECK="A B x0,y0,x1,y1 ..."` | replay: a plane fitted to the map's points inside the box in keyframe A; the homography it induces warps A onto B, and the remaining image shifts (phase correlation) show where the map disagrees with the images. |
 | `SFM_REPLAY_PLANEVIEW=PREFIX` | replay, with PLANECHECK: a 1 mm/px top-down view of that plane from keyframe A, `PREFIX_kfA.png`. |
+| `SFM_REPLAY_REVISIT=1` | replay: keyframe pairs at least 20 s apart that the map puts within 0.5 m and 25 deg; the map's relative pose scored against ORB matches (rotation, translation direction, epipolar distance). |
 | `SFM_HARNESS_PRETEND_METRIC=1` | scenarios: score the visual result as Metric (tests the harness). |
 
 The dumped frames can be replayed through the app on a device:

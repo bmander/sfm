@@ -929,7 +929,7 @@ bool loadPhone(const std::string& dir, Sequence& q) {
   //  1. calib.txt written from the per-frame calibration (intrinsics_source per_frame_calibration):
   //     used as written, with its distortion_opencv for raw frames.
   //  2. frame_meta.csv's per-frame LENS_INTRINSIC_CALIBRATION / LENS_DISTORTION columns: the
-  //     median over the frames with the lens at rest (focus locked), mapped to the stream.
+  //     median over the first 5 frames with the lens at rest (as the app does), mapped to the stream.
   //  3. phone2 recordings, which predate those columns: fx extrapolated from the static value with
   //     the focus slope the phone reports (below), labelled as such.
   //  4. camera_info.txt's static calibration (the Pixel's is not the one that applies at our
@@ -954,8 +954,12 @@ bool loadPhone(const std::string& dir, Sequence& q) {
     sfm::Intrinsics K;
     K.fx = fx * sc;
     K.fy = fy * sc;
-    K.cx = (cx - pre[0] + 0.5) * sc - 0.5;
-    K.cy = (cy - pre[1] - cropY + 0.5) * sc - 0.5;
+    // Android's calibration coordinates have their origin at the top-left corner of the array
+    // (pixel (x, y)'s centre is at x + 0.5, y + 0.5: LENS_INTRINSIC_CALIBRATION's documentation),
+    // ours at the centre of the top-left pixel: scale corner to corner, then subtract 0.5. The app
+    // maps them the same way (MainActivity), so replay and live scans get identical K.
+    K.cx = (cx - pre[0]) * sc - 0.5;
+    K.cy = (cy - pre[1] - cropY) * sc - 0.5;
     return K;
   };
   // frame_meta.csv: focus distance, lens state and (newer recordings) the per-frame calibration.
@@ -1024,7 +1028,10 @@ bool loadPhone(const std::string& dir, Sequence& q) {
   } else if (intrinsicsSourceKey == "per_frame_calibration") {
     q.intrinsicsSource = "calib.txt (per-frame calibration)";
   } else if (pre.size() == 4 && (!perFrame[1].empty() || !perFrame[0].empty())) {
-    const auto& rows = perFrame[1].empty() ? perFrame[0] : perFrame[1];
+    // As the app does at scan start: the element-wise median of the first 5 results with the
+    // lens at rest (the per-capture fx drifts about 0.04% over a locked scan).
+    std::vector<std::vector<double>> rows = perFrame[1].empty() ? perFrame[0] : perFrame[1];
+    if (rows.size() > 5) rows.resize(5);
     std::vector<double> m(9);
     for (int i = 0; i < 9; i++) {
       std::vector<double> c;
@@ -1033,8 +1040,8 @@ bool loadPhone(const std::string& dir, Sequence& q) {
     }
     q.K = toStream(m[0], m[1], m[2], m[3]);
     char buf[160];
-    std::snprintf(buf, sizeof buf, "frame_meta per-frame calibration (median of %zu frames%s)", rows.size(),
-                  perFrame[1].empty() ? ", lens never at rest" : " with the lens at rest");
+    std::snprintf(buf, sizeof buf, "frame_meta per-frame calibration (median of the first %zu frames%s)",
+                  rows.size(), perFrame[1].empty() ? ", lens never at rest" : " with the lens at rest");
     q.intrinsicsSource = buf;
     if (q.frameGeometry == "raw") {
       // Android's order is k1 k2 k3 p1 p2; OpenCV's k1 k2 p1 p2 k3.

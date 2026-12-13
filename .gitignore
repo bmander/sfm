@@ -18,3 +18,6 @@ parallax/
 /euroc-out/
 /replay-out/
 /sfm-out/
+
+# Agent worktrees and local tool state.
+.claude/
