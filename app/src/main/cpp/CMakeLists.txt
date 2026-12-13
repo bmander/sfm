@@ -17,6 +17,7 @@ add_library(sfmscan SHARED
     core/vi_time_offset.cpp
     core/vi_ba.cpp
     core/vio.cpp
+    core/imu_log.cpp
     jni.cpp)
 
 target_include_directories(sfmscan PRIVATE core)

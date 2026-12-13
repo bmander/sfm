@@ -16,7 +16,8 @@ endif()
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs video calib3d)
 
 set(CORE ${CMAKE_CURRENT_LIST_DIR}/../app/src/main/cpp/core)
-add_library(sfm_core STATIC ${CORE}/ba.cpp ${CORE}/dense.cpp ${CORE}/scanner.cpp ${CORE}/vio.cpp ${CORE}/revisit.cpp)
+add_library(sfm_core STATIC ${CORE}/ba.cpp ${CORE}/dense.cpp ${CORE}/scanner.cpp ${CORE}/vio.cpp ${CORE}/revisit.cpp
+            ${CORE}/imu_log.cpp)
 target_include_directories(sfm_core PUBLIC ${CORE})
 target_link_libraries(sfm_core PUBLIC sfm_inertial ${OpenCV_LIBS})
 target_compile_options(sfm_core PRIVATE -Wall -Wextra)
