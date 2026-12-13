@@ -93,6 +93,7 @@ struct RelocResult {
   int negQuads = 0;              // quadrants with at least kNegMinPredicted predicted points
   int negNx[4] = {0, 0, 0, 0}, negFoundX[4] = {0, 0, 0, 0};  // the same without the pre-search inliers
   double negMinX = -1;
+  std::string thumbTop;          // diagnosis: database size and the best thumbnail scores
   double negMin = -1;            // the smallest found share over those quadrants (-1: none)
   double ms = 0;
 };
@@ -139,7 +140,9 @@ class GlobalReloc {
   // Negative evidence: in every quadrant where the inlier-holding keyframes predict at least
   // kNegMinPredicted of their points visible, the search must find at least kMinFoundShare of them.
   static constexpr int kNegMinPredicted = 15;
-  static constexpr double kMinFoundShare = 0.0;  // calibrated (S2.5 review M1a)
+  // Calibrated (S2.5 review M1a): on real recordings the search finds 2-11% in a genuine pose's
+  // worst quadrant (40 passes on 215133, 174437, 214941); a twin's missing part 0 of 300.
+  static constexpr double kMinFoundShare = 0.01;
 
  private:
   struct Kf {

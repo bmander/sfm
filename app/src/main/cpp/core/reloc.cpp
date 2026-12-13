@@ -615,6 +615,14 @@ void GlobalReloc::runQuery(const RelocQuery& q, RelocResult* r) {
     addCand(byVote[k].second);
   }
   for (int k = 0; k < (int)score.size() && k < kTopThumbKfs; k++) addCand(score[k].second);
+  {
+    char tb[160];
+    int n = std::snprintf(tb, sizeof tb, "nkf %d/%zu/%zu up %.3f %.3f %.3f:", nkf, db_.size(), map.kfPose.size(), q.upCam[0],
+                          q.upCam[1], q.upCam[2]);
+    for (int k = 0; k < (int)score.size() && k < 3 && n < (int)sizeof tb - 20; k++)
+      n += std::snprintf(tb + n, sizeof tb - n, " %d:%.4f", db_[score[k].second].id, score[k].first);
+    r->thumbTop = tb;
+  }
   r->candidates = (int)cand.size();
   static const bool oracle = std::getenv("SFM_RELOC_ORACLE") != nullptr;
   if (oracle) {
@@ -1270,10 +1278,10 @@ std::string attemptLine(const RelocResult& r) {
   char b[1024];
   std::snprintf(b, sizeof b,
                 "%d corners, %d kf [top %s], %d matches, ransac %d, inliers %d (%.2f), quadrants %d, hull %.0f%%, gravity %.2f deg, "
-                "%s, search %d (moved %.1f cm %.2f deg), found %s (min %.2f), without inliers %s (min %.2f), votes [%s]",
+                "%s, search %d (moved %.1f cm %.2f deg), found %s (min %.2f), without inliers %s (min %.2f), votes [%s] {%s}",
                 r.corners, r.candidates, top.c_str(), r.matches, r.ransacInliers, r.inliers, r.inlierRatio, r.quadrants, r.hullPct,
                 r.gravityDeg, r.plausible ? "plausible" : "implausible", r.guided, r.searchMoveCm, r.searchMoveDeg, neg.c_str(),
-                r.negMin, negx.c_str(), r.negMinX, votes.c_str());
+                r.negMin, negx.c_str(), r.negMinX, votes.c_str(), r.thumbTop.c_str());
   return b;
 }
 
