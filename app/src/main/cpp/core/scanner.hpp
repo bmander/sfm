@@ -19,7 +19,10 @@
 //    change, the whole map (keyframes, sparse and dense points, the live pose) is transformed
 //    again by a small similarity of the same kind, so it stays consistent with itself.
 //    Geometry already handed out (an older Snapshot, an earlier framePose()) is not changed:
-//    re-read it. Snapshot::pointsVersion changes whenever the points are transformed.
+//    re-read it. Snapshot::pointsVersion changes whenever the sparse points do, and
+//    Snapshot::mapEpoch with every such transform. Dense points are never rewritten by a
+//    transform: they stay in their keyframe's coordinates and only the chunk's model matrix
+//    changes (see DenseChunk).
 #pragma once
 
 #include <cstdint>
@@ -40,11 +43,38 @@ struct Vertex {  // 16 bytes, uploaded to GL as is
   uint8_t r, g, b, a;
 };
 
+// One keyframe's dense points, in that keyframe's camera coordinates as they were when its stereo
+// was merged; a (Vertex::a) is the support: how many later keyframes' stereo agreed, at least 1
+// here. A keyframe's points can still change while it is one of the two newest dense
+// keyframes (later stereo adds support); after that its vector is frozen, shared by every
+// snapshot from then on and never rewritten, not even by a transform of the map: only `model`
+// follows the keyframe's pose and scale. The viewer uploads a chunk when `version` changes and
+// otherwise only updates its matrix.
+struct DenseChunk {
+  int keyframe = -1;      // index into keyframePoses()
+  uint64_t version = 0;   // changes when (and only when) the vertices do
+  // World from chunk coordinates, column-major (OpenGL): camera-to-world of the keyframe with
+  // the scale applied to the map since the chunk was merged (dscale) folded in, so
+  // world = model * (x, y, z, 1). In float: within about 1e-6 of the exact world point.
+  float model[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  std::shared_ptr<const std::vector<Vertex>> v;
+  // The same transform in double: world = pose^-1 (dscale * x), as worldPoints() and savePly()
+  // compute it.
+  Pose pose;         // the keyframe's world-to-camera pose
+  double dscale = 1; // f_k / f0_k: the keyframe's scale now over its scale when merged
+  uint64_t epoch = 0;  // the mapEpoch `pose` and `dscale` belong to (always the snapshot's)
+};
+
 struct Snapshot {
   uint64_t version = 0;        // changes with every publish
   uint64_t pointsVersion = 0;  // changes only when `points` does
-  // Sparse map points first, then dense points. Shared between snapshots until it changes.
+  // Sparse map points, world coordinates. Shared between snapshots until it changes.
   std::shared_ptr<const std::vector<Vertex>> points;
+  // Dense points, one chunk per keyframe that has any, in keyframe order. worldPoints() gives
+  // sparse and dense together in world coordinates, as savePly() writes them.
+  std::vector<DenseChunk> dense;
+  uint64_t posesVersion = 0;  // changes when any chunk's model does
+  uint64_t mapEpoch = 0;      // counts the transforms of the whole map (see the top of this file), S4a mapper passes included
   std::vector<Vertex> lines;   // segment list: camera path and the current camera frustum
   int numSparse = 0, numDense = 0, numKeyframes = 0;
   float center[3] = {0, 0, 0};  // robust centre of the model
@@ -54,10 +84,11 @@ struct Snapshot {
   // Coordinates are metres, z is up and `up` comes from the estimated gravity (see the top of
   // this file). Before that, `up` is the FrameInput::up of the bootstrap frame, if given.
   bool metric = false;
-  // S4a: global mapper passes applied to the map so far. Coordinates from different epochs
-  // differ by the corrections applied in between (re-read rather than compare).
-  uint64_t mapEpoch = 0;
 };
+
+// Sparse points, then every dense chunk's points in world coordinates (a = 255), in that order:
+// exactly the cloud savePly() writes. Copies everything; for evaluation and export.
+std::vector<Vertex> worldPoints(const Snapshot& snap);
 
 // Initializing: no map yet. Tracking: the camera pose comes from the map. Coasting (only with
 // an IMU, once Metric): the map is not tracked in the current frame (blur, blocked view) and
@@ -288,7 +319,21 @@ class Scanner {
   // The pose of the last processed frame. Any thread.
   FramePose framePose() const;
   std::shared_ptr<const Snapshot> snapshot() const;
+  // The latest snapshot's worldPoints(), binary PLY (xyz float, rgb uchar).
   bool savePly(const std::string& path) const;
+  // TEST ONLY (host selfcheck): never call from the app. Transforms the whole map by
+  // X' = s R X, as a refinement of the inertial alignment does, so the selfcheck can check what
+  // a transform does to snapshots. Needs an IMU; call after finish() and waitIdle(). Returns once
+  // the new snapshot is published.
+  void testTransform(double s, const cv::Matx33d& R);
+  // TEST ONLY (host selfcheck): applies a global mapper result that is the map up to the
+  // keyframe before the newest moved by X' = s R X + t, through the mapper's own apply (as
+  // applyMapperResult and the scanner do it, without a solve or the result gate). Needs an IMU;
+  // call after finish() and waitIdle().
+  bool testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t);
+  // One line on what the map snapshots cost a viewer so far (bytes to upload, map lock hold,
+  // vertices copied under it); memoryReport() has it too.
+  std::string viewerFeedSummary() const;
 
   // The inertial side's state and what it is waiting for (Off without an IMU). Any thread.
   InertialStatus inertialStatus() const;

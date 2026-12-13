@@ -796,6 +796,7 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   std::printf("\nkeyframes %zu, sparse %d, dense %d, lost frames %d of %zu; tracking %.1f ms/frame, run %.0f s\n",
               kfs.size(), snap->numSparse, snap->numDense, lost, idx.size(), trackMs / idx.size(),
               std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count());
+  std::printf("%s", scanner.viewerFeedSummary().c_str());
   auto pct = [](std::vector<double> v, const char* what) {
     if (v.empty()) return;
     std::sort(v.begin(), v.end());

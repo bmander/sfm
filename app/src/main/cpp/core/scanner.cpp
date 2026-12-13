@@ -101,22 +101,28 @@ class Worker {
   std::thread t_;
 };
 
-struct DensePt {  // in the coordinates of the keyframe that owns it
-  float x, y, z;
-  uint8_t b, g, r;
-  uint8_t support;  // later keyframes whose stereo agreed with this point
-};
-
 struct Keyframe {
   int id = 0, frameIdx = 0;
   Pose pose;
   cv::Mat gray, colorHalf;  // released once dense stereo no longer needs them
   std::vector<int> mps;     // map points observed here (may include bad ones)
   // Dense stereo result. zgrid/idx are half-resolution maps of this keyframe's raw depth and of
-  // the entry in dpts each cell produced; they are dropped once two newer keyframes have used
-  // them for cross-checking.
+  // the entry in `open` each cell produced; they are dropped once two newer keyframes have used
+  // them for cross-checking (the keyframe leaves denseRecent).
+  //  - open: the points while the keyframe is in denseRecent, in its camera coordinates as they
+  //    were at the merge, support in Vertex::a. Later keyframes' stereo raises the support.
+  //  - frozen: on leaving denseRecent the points without support are dropped and the rest are
+  //    frozen here, shared with every snapshot and never written again (see DenseChunk).
+  // Neither is rescaled when the map is: f is the keyframe's cumulative scale (1 at creation,
+  // multiplied by every transformMap's s), f0 its value at the merge, so a stored point x is at
+  // f / f0 * x in the keyframe's camera now. zgrid alone is rescaled in place: it is compared
+  // with later keyframes' depths in integrateDense, in current units, and is never handed out.
   cv::Mat zgrid, idx;
-  std::vector<DensePt> dpts;
+  std::vector<Vertex> open;
+  std::shared_ptr<const std::vector<Vertex>> frozen;
+  uint64_t denseVersion = 0;  // changes with the points (0: none yet)
+  double f = 1, f0 = 1;
+  bool hasDense() const { return frozen || !open.empty(); }
 };
 
 template <class T>
@@ -280,6 +286,8 @@ struct Scanner::Impl {
   std::vector<double> denseF;
   double scaleTotal = 1;   // product of every rescale so far (dense results computed before
                            // one are scaled to match)
+  uint64_t mapEpoch = 0;       // transformMap count
+  uint64_t denseVersions = 0;  // last Keyframe::denseVersion handed out
   bool metricMap = false;  // coordinates are metres, z up
 
   mutable std::mutex liveMu;
@@ -319,6 +327,33 @@ struct Scanner::Impl {
   std::shared_ptr<const Snapshot> current;
   uint64_t version = 0;
   std::thread pubThread;
+  // What the map snapshots cost, for memoryReport(): the map lock's hold in buildSnapshot, the
+  // vertices copied under it, and the bytes a viewer that took every snapshot would upload (new
+  // or changed chunks, plus the sparse points when they changed).
+  struct FeedBuild {
+    double holdMs = 0;
+    size_t copied = 0, bytes = 0, sparseBytes = 0;
+    bool epochChanged = false;
+  };
+  struct Feed {
+    size_t builds = 0, bytes = 0, sparseBytes = 0, copiedMax = 0, epochBuilds = 0, epochDenseBytes = 0,
+           epochDenseMax = 0;
+    std::vector<float> holdMs;
+    void add(const FeedBuild& b) {
+      builds++;
+      bytes += b.bytes;
+      sparseBytes += b.sparseBytes;
+      copiedMax = std::max(copiedMax, b.copied);
+      if (b.epochChanged) {
+        epochBuilds++;
+        epochDenseBytes += b.bytes - b.sparseBytes;
+        epochDenseMax = std::max(epochDenseMax, b.bytes - b.sparseBytes);
+      }
+      holdMs.push_back((float)b.holdMs);
+    }
+  };
+  mutable std::mutex feedMu;
+  Feed feed;
 
   // ---- keyframe back end (tracking thread; see startBackend) ----
   // A keyframe's bundle adjustment in flight: its problem (built from the map on the tracking
@@ -364,7 +399,6 @@ struct Scanner::Impl {
     std::mt19937 rng;
     int collectAfter = 5, skipped = 0, fuzzCollects = 0;
     bool relocSinceApply = false;  // a relocalisation since the last applied pass (wide gate)
-    uint64_t mapEpoch = 0;     // applied passes so far
   } mapr;
   Worker mapWorker;  // after `mapr`, which its job writes: destroyed (joined) first
   static constexpr int kMapperMinNewKfs = 10, kMapperCollectAfter = 5;
@@ -1205,9 +1239,9 @@ struct Scanner::Impl {
   }
 
   // Applies X' = s R X to every world coordinate the scanner holds (see scanner.hpp): keyframe
-  // poses, map points, dense points and depth grids (keyframe-relative, so only scaled), the
-  // live pose and the IMU states. A dense result being computed meanwhile is scaled when it is
-  // stored (scaleTotal).
+  // poses and scales (dense points are keyframe-relative, so only Keyframe::f changes), map
+  // points, the depth grids, the live pose and the IMU states. A dense result being computed
+  // meanwhile is scaled when it is stored (scaleTotal).
   void transformMap(const Vio::Transform& T) {
     const cv::Matx33d Rt = T.R.t();
     auto move = [&](Pose& P) {
@@ -1216,21 +1250,17 @@ struct Scanner::Impl {
     };
     vio->transform(T);
     const cv::Vec3d g = vio->gravity();
-    const float sf = (float)T.s;
     {
       std::lock_guard<std::mutex> lk(mapMu);
       for (Keyframe& kf : kfs) {
         move(kf.pose);
-        for (DensePt& dp : kf.dpts) {
-          dp.x *= sf;
-          dp.y *= sf;
-          dp.z *= sf;
-        }
+        kf.f *= T.s;  // dense points themselves are left alone (see Keyframe)
         if (!kf.zgrid.empty()) kf.zgrid *= T.s;
       }
       for (MapPoint& mp : pts) mp.X = T.s * (T.R * mp.X);
       scaleTotal *= T.s;
       for (double& f : denseF) f *= T.s;
+      mapEpoch++;
       metricMap = true;
       up = -g * (1.0 / cv::norm(g));
       // Within mapMu (lock order mapMu, then liveMu, as in buildSnapshot): a snapshot never
@@ -1408,11 +1438,30 @@ struct Scanner::Impl {
   // Copies keyframes 0..ks and every point with 2+ observations among them, and starts a pass.
   // ks is the keyframe before the newest: the newest one's own back end is still in flight.
   void postMapper(int ks) {
+    copyJob(ks);
+    mapr.opt.outlierPx = cfg.outlierPx;
+    mapr.opt.huberPx = cfg.baHuberPx;
+    mapr.opt.pixelSigma = kViPixelSigma;
+    mapr.opt.readoutS = cfg.readoutS;
+    mapr.lastKs = ks;
+    mapr.insertionsSince = 0;
+    if (mapr.fuzz) mapr.collectAfter = 1 + (int)(mapr.rng() % 10);
+    mapr.running = true;
+    mapr.done = false;
+    mapr.passes++;
+    mapWorker.post([this] {
+      mapr.res = runMapperPass(mapr.job, *imuLog, mapr.opt);
+      mapr.done = true;
+    });
+  }
+
+  // The mapper's job: keyframes 0..ks and the points with 2+ observations among them.
+  void copyJob(int ks) {
     const Vio& V = *vio;
     MapperJob& j = mapr.job;
     j = MapperJob();
     j.ks = ks;
-    j.mapEpoch = mapr.mapEpoch;
+    j.mapEpoch = mapEpoch;
     j.td = V.td();
     j.K = K;
     j.size = size;
@@ -1441,20 +1490,6 @@ struct Scanner::Impl {
       j.X.push_back(mp.X);
       j.obs.push_back(ob);
     }
-    mapr.opt.outlierPx = cfg.outlierPx;
-    mapr.opt.huberPx = cfg.baHuberPx;
-    mapr.opt.pixelSigma = kViPixelSigma;
-    mapr.opt.readoutS = cfg.readoutS;
-    mapr.lastKs = ks;
-    mapr.insertionsSince = 0;
-    if (mapr.fuzz) mapr.collectAfter = 1 + (int)(mapr.rng() % 10);
-    mapr.running = true;
-    mapr.done = false;
-    mapr.passes++;
-    mapWorker.post([this] {
-      mapr.res = runMapperPass(mapr.job, *imuLog, mapr.opt);
-      mapr.done = true;
-    });
   }
 
   void fuzzCollect() {
@@ -1471,7 +1506,7 @@ struct Scanner::Impl {
     s->mapperRefused = mapr.refused;
     s->mapperRejected = mapr.rejected;
     s->mapperHold = mapr.lastHold;
-    s->mapEpoch = mapr.mapEpoch;
+    s->mapEpoch = mapEpoch;
   }
 
   // Collects the pass in flight (waiting for it), puts it through the result gate (s4a3) and
@@ -1555,14 +1590,11 @@ struct Scanner::Impl {
       std::lock_guard<std::mutex> lk(mapMu);
       for (int k = 0; k < n; k++) {
         kfs[k].pose = m.poses[k];
+        // Dense points stay as merged (in the keyframe's coordinates): the keyframe's scale f
+        // carries the change into its chunk's model matrix, as transformMap does.
         const double f = a.denseScale[k];
         if (f != 1.0) {
-          const float sf = (float)f;
-          for (DensePt& dp : kfs[k].dpts) {
-            dp.x *= sf;
-            dp.y *= sf;
-            dp.z *= sf;
-          }
+          kfs[k].f *= f;
           if (!kfs[k].zgrid.empty()) kfs[k].zgrid *= f;
           denseF[k] *= f;
         }
@@ -1607,7 +1639,7 @@ struct Scanner::Impl {
           if (t.mp == pid && t.kf >= newest) t.mp = nid;
         mapr.unmerged++;
       }
-      mapr.mapEpoch++;
+      mapEpoch++;  // the map's transform count (Snapshot::mapEpoch), once per applied pass
       mapr.relocSinceApply = false;
       metricMap = true;
       up = -r.gravity * (1.0 / cv::norm(r.gravity));
@@ -1640,7 +1672,7 @@ struct Scanner::Impl {
                   "%d mapper / %d delta / %d kept / %d moved; %d cross-visit obs on %d points, %zu un-merged; %d outlier "
                   "obs removed (%d points now bad); live pose "
                   "relative to the newest keyframe moved %.2g / %.2g rad beyond Delta_ks's scale\n",
-                  j.ks, (unsigned long long)mapr.mapEpoch, a.kfMapper, a.kfDelta, a.kfKept, a.kfAfter, a.ptMapper,
+                  j.ks, (unsigned long long)mapEpoch, a.kfMapper, a.kfDelta, a.kfKept, a.kfAfter, a.ptMapper,
                   a.ptDelta, a.ptKept, a.ptMoved, r.crossVisitObs, r.crossVisitPoints, r.splits.size(), removed, nowBad,
                   dT, dR);
   }
@@ -1898,6 +1930,7 @@ struct Scanner::Impl {
       cv::Vec3d t;
       std::vector<int> target;  // per cell of this keyframe: matching cell in kf, or -1
       std::vector<int> hits;    // per cell of kf: how many of this keyframe's cells match it
+      bool supported = false;   // some support of kf's points was raised
     };
     std::vector<Rel> rel;
     for (int r : denseRecent) {
@@ -1941,24 +1974,35 @@ struct Scanner::Impl {
           seen = true;
           if (e.hits[tgt] < 3) finer = false;
           const int k = e.kf->idx.at<int>(tgt / gw, tgt % gw);
-          if (k >= 0 && e.kf->dpts[k].support < 255) e.kf->dpts[k].support++;
+          if (k >= 0 && e.kf->open[k].a < 255) {
+            e.kf->open[k].a++;
+            e.supported = true;
+          }
         }
         if (seen && !finer) continue;
         const cv::Vec3b c = kf.colorHalf.at<cv::Vec3b>(y, x);
-        kf.idx.at<int>(y, x) = (int)kf.dpts.size();
-        kf.dpts.push_back({row[x][0], row[x][1], row[x][2], c[0], c[1], c[2], (uint8_t)(seen ? 1 : 0)});
+        kf.idx.at<int>(y, x) = (int)kf.open.size();
+        kf.open.push_back({row[x][0], row[x][1], row[x][2], c[2], c[1], c[0], (uint8_t)(seen ? 1 : 0)});
       }
     }
+    // xyz is in the map's current units (see collectDense), so it is merged at the current scale.
+    kf.f0 = kf.f;
+    kf.denseVersion = ++denseVersions;
+    for (const Rel& e : rel)
+      if (e.supported) e.kf->denseVersion = ++denseVersions;
     denseRecent.push_back(id);
     while (denseRecent.size() > 2) {
       Keyframe& old = kfs[denseRecent.front()];
       denseRecent.pop_front();
       old.zgrid.release();
       old.idx.release();
-      old.dpts.erase(std::remove_if(old.dpts.begin(), old.dpts.end(),
-                                    [](const DensePt& d) { return d.support == 0; }),
-                     old.dpts.end());
-      old.dpts.shrink_to_fit();
+      old.open.erase(std::remove_if(old.open.begin(), old.open.end(), [](const Vertex& v) { return v.a == 0; }),
+                     old.open.end());
+      // The same points a snapshot shows of an open chunk (support > 0, in order), so the
+      // version stays: a viewer holding them uploads nothing.
+      old.open.shrink_to_fit();
+      if (!old.open.empty()) old.frozen = std::make_shared<const std::vector<Vertex>>(std::move(old.open));
+      old.open = std::vector<Vertex>();
     }
   }
 
@@ -2009,12 +2053,13 @@ struct Scanner::Impl {
     if (map) {
       auto out = std::make_shared<std::vector<Vertex>>();
       std::vector<float> xs, ys, zs;
+      std::vector<DenseChunk> dense;
+      FeedBuild fb;
       {
         std::lock_guard<std::mutex> lk(mapMu);
+        const auto tLocked = std::chrono::steady_clock::now();
         const size_t minObs = kfs.size() >= 4 ? 3 : 2;
-        size_t nd = 0;
-        for (const Keyframe& kf : kfs) nd += kf.dpts.size();
-        out->reserve(pts.size() + nd);
+        out->reserve(pts.size());
         const double cosMin = std::cos(cfg.minDisplayParallaxDeg * CV_PI / 180.0);
         for (const MapPoint& mp : pts) {
           if (mp.bad || mp.obs.size() < minObs) continue;
@@ -2025,22 +2070,79 @@ struct Scanner::Impl {
           out->push_back(vertex(mp.X, mp.bgr[2], mp.bgr[1], mp.bgr[0]));
         }
         snap->numSparse = (int)out->size();
-        for (const Keyframe& kf : kfs) {
+        // Dense: the chunk list. Frozen chunks are shared as they are; an open chunk's visible
+        // points (support > 0) are copied, unless the previous snapshot already holds them.
+        // Matrices are made after the lock is released.
+        size_t pi = 0;  // walks prev.dense, also in keyframe order
+        for (size_t k = 0; k < kfs.size(); k++) {
+          const Keyframe& kf = kfs[k];
           centers.push_back(kf.pose.center());
-          if (kf.dpts.empty()) continue;
-          const cv::Matx33d Rt = kf.pose.R.t();
-          const cv::Vec3d C = kf.pose.center();
-          for (const DensePt& dp : kf.dpts) {
-            if (!dp.support) continue;
-            out->push_back(vertex(Rt * cv::Vec3d(dp.x, dp.y, dp.z) + C, dp.r, dp.g, dp.b));
+          if (!kf.hasDense()) continue;
+          DenseChunk c;
+          c.keyframe = (int)k;
+          c.version = kf.denseVersion;
+          c.pose = kf.pose;
+          c.dscale = kf.f / kf.f0;
+          c.epoch = mapEpoch;
+          while (pi < prev.dense.size() && prev.dense[pi].keyframe < (int)k) pi++;
+          const bool same = pi < prev.dense.size() && prev.dense[pi].keyframe == (int)k && prev.dense[pi].version == c.version;
+          if (kf.frozen) {
+            c.v = kf.frozen;
+          } else if (same) {
+            c.v = prev.dense[pi].v;
+          } else {
+            auto v = std::make_shared<std::vector<Vertex>>();
+            size_t n = 0;
+            for (const Vertex& p : kf.open) n += p.a != 0;
+            v->reserve(n);
+            for (const Vertex& p : kf.open)
+              if (p.a) v->push_back(p);
+            fb.copied += n;
+            c.v = std::move(v);
           }
+          dense.push_back(std::move(c));
         }
-        snap->numDense = (int)out->size() - snap->numSparse;
         snap->numKeyframes = (int)kfs.size();
         for (int a = 0; a < 3; a++) snap->up[a] = (float)up[a];
         snap->metric = metricMap;
-        snap->mapEpoch = mapr.mapEpoch;
+        snap->mapEpoch = mapEpoch;
         readLive(&live, &have);
+        fb.holdMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tLocked).count();
+      }
+      // Sparse: unchanged points keep the previous vector and version (no upload for a viewer).
+      if (prev.points && prev.points->size() == out->size() &&
+          std::memcmp(prev.points->data(), out->data(), out->size() * sizeof(Vertex)) == 0) {
+        out = std::const_pointer_cast<std::vector<Vertex>>(prev.points);
+      } else {
+        snap->pointsVersion = prev.pointsVersion + 1;
+        fb.bytes += out->size() * sizeof(Vertex);
+        fb.sparseBytes = out->size() * sizeof(Vertex);
+      }
+      int nd = 0;
+      bool moved = false;
+      size_t pi = 0;
+      for (DenseChunk& c : dense) {
+        const cv::Matx33d Rt = c.pose.R.t();
+        const cv::Vec3d C = c.pose.center();
+        for (int j = 0; j < 3; j++) {
+          for (int i = 0; i < 3; i++) c.model[4 * j + i] = (float)(c.dscale * Rt(i, j));
+          c.model[4 * j + 3] = 0;
+          c.model[12 + j] = (float)C[j];
+        }
+        c.model[15] = 1;
+        nd += (int)c.v->size();
+        while (pi < prev.dense.size() && prev.dense[pi].keyframe < c.keyframe) pi++;
+        const DenseChunk* old = pi < prev.dense.size() && prev.dense[pi].keyframe == c.keyframe ? &prev.dense[pi] : nullptr;
+        if (old && std::memcmp(old->model, c.model, sizeof c.model) != 0) moved = true;
+        if (!old || old->version != c.version) fb.bytes += c.v->size() * sizeof(Vertex);
+      }
+      snap->dense = std::move(dense);
+      snap->numDense = nd;
+      if (moved) snap->posesVersion = prev.posesVersion + 1;
+      fb.epochChanged = snap->mapEpoch != prev.mapEpoch;
+      {
+        std::lock_guard<std::mutex> lk(feedMu);
+        feed.add(fb);
       }
       // Robust centre and extent from the sparse points.
       const int ns = snap->numSparse;
@@ -2070,7 +2172,6 @@ struct Scanner::Impl {
         snap->pointSpacing = (float)(2.0 * cv::norm(centers.back() - c) / K.fx);
       }
       snap->points = out;
-      snap->pointsVersion = prev.pointsVersion + 1;
       aSparse = snap->numSparse;
       aDense = snap->numDense;
     } else {
@@ -2189,7 +2290,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
                                                       : PoseSource::None;
     if (m.haveLive) f.pose = m.livePose;
     f.metric = m.vio && m.vio->metric();
-    f.mapEpoch = m.mapr.mapEpoch;
+    f.mapEpoch = m.mapEpoch;
     if (m.vio) {
       m.istat = m.vio->status();
       m.istat.state = m.vio->state();
@@ -2240,7 +2341,7 @@ void Scanner::finish() {
       }
       std::lock_guard<std::mutex> lk2(d->liveMu);
       d->mapperStatus(&d->istat);
-      d->lastFrame.mapEpoch = d->mapr.mapEpoch;
+      d->lastFrame.mapEpoch = d->mapEpoch;
       if (d->vio && std::getenv("SFM_MAPPER_DEBUG"))
         std::printf("mapper: %d passes, %d applied, %d rejected, %d refused; live pose against the newest keyframe moved "
                     "at most %.2g / %.2g rad by an apply; %d un-merged points; fuzz: %d skipped, %d collected at random frames\n",
@@ -2375,11 +2476,24 @@ std::shared_ptr<const Snapshot> Scanner::snapshot() const {
   return d->current;
 }
 
+std::vector<Vertex> worldPoints(const Snapshot& snap) {
+  std::vector<Vertex> out;
+  out.reserve((snap.points ? snap.points->size() : 0) + (size_t)snap.numDense);
+  if (snap.points) out = *snap.points;
+  for (const DenseChunk& c : snap.dense) {
+    // The stored point scaled to the map's current units, then into the world, all in double.
+    const cv::Matx33d Rt = c.pose.R.t();
+    const cv::Vec3d C = c.pose.center();
+    for (const Vertex& p : *c.v) out.push_back(vertex(Rt * (c.dscale * cv::Vec3d(p.x, p.y, p.z)) + C, p.r, p.g, p.b));
+  }
+  return out;
+}
+
 bool Scanner::savePly(const std::string& path) const {
   std::shared_ptr<const Snapshot> snap = snapshot();
   std::ofstream f(path, std::ios::binary);
   if (!f) return false;
-  const std::vector<Vertex>& v = *snap->points;
+  const std::vector<Vertex> v = worldPoints(*snap);
   f << "ply\nformat binary_little_endian 1.0\nelement vertex " << v.size()
     << "\nproperty float x\nproperty float y\nproperty float z\n"
        "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
@@ -2396,6 +2510,47 @@ bool Scanner::savePly(const std::string& path) const {
   return (bool)f;
 }
 
+void Scanner::testTransform(double s, const cv::Matx33d& R) {
+  if (!d->vio) return;
+  {
+    std::lock_guard<std::mutex> lk(d->trackMu);
+    Vio::Transform T;
+    T.s = s;
+    T.R = R;
+    d->transformMap(T);
+  }
+  waitIdle();
+}
+
+bool Scanner::testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t) {
+  if (!d->vio || d->kfs.size() < 3) return false;
+  {
+    std::lock_guard<std::mutex> lk(d->trackMu);
+    Impl& m = *d;
+    m.collectMapper();
+    m.copyJob((int)m.kfs.size() - 2);
+    Sim3 S;
+    S.identity = false;
+    S.s = s;
+    S.R = R;
+    S.t = t;
+    MapperResult& r = m.mapr.res;
+    r = MapperResult();
+    r.solved = true;
+    for (const MapperJob::Kf& f : m.mapr.job.kfs) {
+      r.poses.push_back(S.apply(f.pose));
+      r.v.push_back(S.turn(f.v));
+      r.bg.push_back(f.bg);
+      r.ba.push_back(f.ba);
+    }
+    for (const cv::Vec3d& X : m.mapr.job.X) r.X.push_back(S.apply(X));
+    r.gravity = R * m.vio->gravity();
+    m.applyMapper(false);
+  }
+  waitIdle();
+  return true;
+}
+
 std::vector<Scanner::MapObservation> Scanner::mapObservations() const {
   std::lock_guard<std::mutex> lk(d->mapMu);
   std::vector<MapObservation> out;
@@ -2407,6 +2562,24 @@ std::vector<Scanner::MapObservation> Scanner::mapObservations() const {
     out.push_back(std::move(m));
   }
   return out;
+}
+
+std::string Scanner::viewerFeedSummary() const {
+  std::lock_guard<std::mutex> lk(d->feedMu);
+  const Impl::Feed& f = d->feed;
+  std::vector<float> h = f.holdMs;
+  const double p50 = h.empty() ? 0.0 : percentile(h, 0.5), p90 = h.empty() ? 0.0 : percentile(h, 0.9);
+  const double hmax = h.empty() ? 0.0 : *std::max_element(h.begin(), h.end());
+  const size_t nk = std::max<size_t>(1, (size_t)d->aKfs.load());
+  char buf[400];
+  std::snprintf(buf, sizeof buf,
+                "viewer feed: %zu map snapshots, %.1f MB to upload in all (%.1f MB of it sparse), %.2f MB/kf over %zu kf; "
+                "%zu after a map transform, dense %.3f MB mean %.3f MB max; map lock in buildSnapshot %.2f ms p50 %.2f p90 "
+                "%.2f max, at most %zu dense vertices copied under it\n",
+                f.builds, f.bytes / 1048576.0, f.sparseBytes / 1048576.0, f.bytes / 1048576.0 / nk, nk, f.epochBuilds,
+                f.epochBuilds ? f.epochDenseBytes / 1048576.0 / f.epochBuilds : 0.0, f.epochDenseMax / 1048576.0, p50, p90,
+                hmax, f.copiedMax);
+  return buf;
 }
 
 std::string Scanner::memoryReport() const {
@@ -2424,8 +2597,8 @@ std::string Scanner::memoryReport() const {
       kfImg += mat(kf.gray);
       kfColor += mat(kf.colorHalf);
       kfGrid += mat(kf.zgrid) + mat(kf.idx);
-      kfDense += kf.dpts.capacity() * sizeof(DensePt);
-      nDense += kf.dpts.size();
+      kfDense += kf.open.capacity() * sizeof(Vertex) + (kf.frozen ? kf.frozen->capacity() * sizeof(Vertex) : 0);
+      nDense += kf.open.size() + (kf.frozen ? kf.frozen->size() : 0);
       kfMps += kf.mps.capacity() * sizeof(int);
       kfHeld += !kf.gray.empty() || !kf.colorHalf.empty();
     }
@@ -2437,10 +2610,17 @@ std::string Scanner::memoryReport() const {
     relocB += pyr(d->prevPyr) + mat(d->refGray) + mat(d->refColor);
     if (d->vio) vioB = d->vio->memoryBytes();
   }
-  if (const auto sn = snapshot()) snapB = (sn->points ? sn->points->capacity() * sizeof(Vertex) : 0) + sn->lines.capacity() * sizeof(Vertex);
+  if (const auto sn = snapshot()) {
+    snapB = (sn->points ? sn->points->capacity() * sizeof(Vertex) : 0) + sn->lines.capacity() * sizeof(Vertex) +
+            sn->dense.capacity() * sizeof(DenseChunk);
+    // Its own copies of open chunks; frozen ones are the map's (counted above).
+    std::lock_guard<std::mutex> lk(d->mapMu);
+    for (const DenseChunk& c : sn->dense)
+      if (c.keyframe >= (int)d->kfs.size() || c.v != d->kfs[c.keyframe].frozen) snapB += c.v->capacity() * sizeof(Vertex);
+  }
   const size_t nk = std::max<size_t>(1, d->kfs.size());
   std::string out;
-  char buf[160];
+  char buf[320];
   auto line = [&](const char* what, size_t b, bool perPoint) {
     std::snprintf(buf, sizeof buf, "  %-34s %8.1f MB  %8.1f kB/kf%s", what, b / 1048576.0, b / 1024.0 / nk, perPoint ? "" : "\n");
     out += buf;
@@ -2462,6 +2642,7 @@ std::string Scanner::memoryReport() const {
   line("published snapshot (points, lines)", snapB, true);
   line("inertial (records, samples, buffer)", vioB, false);
   line("total accounted", kfImg + kfColor + kfGrid + kfDense + kfMps + ptsB + obsB + tracksB + relocB + snapB + vioB, true);
+  out += viewerFeedSummary();
   return out;
 }
 

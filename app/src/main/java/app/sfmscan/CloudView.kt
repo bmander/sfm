@@ -11,6 +11,7 @@ import android.opengl.Matrix
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
+import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
@@ -47,11 +48,31 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
     private var program = 0
     private var uMvp = 0
     private var uPointScale = 0
-    private var vboPoints = 0
     private var vboLines = 0
-    private var pointCount = 0
     private var lineCount = 0
     private var lastId = Long.MIN_VALUE
+
+    /**
+     * One point set of the model on the GPU: the sparse points (key -1) or one keyframe's dense
+     * points. Its vertices are uploaded only when [version] changes; [model] (world from the
+     * set's coordinates) is refreshed with every snapshot, so a rescale of the map costs 64
+     * bytes per set, not a re-upload.
+     */
+    private class Chunk(val vbo: Int) {
+        var version = Long.MIN_VALUE
+        var count = 0
+        var seen = 0
+        val model = FloatArray(16)
+    }
+    private val chunks = HashMap<Int, Chunk>()
+    private val drawList = ArrayList<Chunk>()  // in chunk-table order
+    private var tableGeneration = 0
+    private val chunkMvp = FloatArray(16)
+
+    // Frame-time log (see logFrameTime).
+    private val frameMs = FloatArray(FRAME_LOG_EVERY)
+    private var frameN = 0
+    private var uploadedBytes = 0L
     @Volatile private var viewW = 1
     @Volatile private var viewH = 1
     private val meta = FloatArray(Native.META_SIZE)
@@ -83,13 +104,14 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         program = link(VERTEX_SHADER, FRAGMENT_SHADER)
         uMvp = GLES30.glGetUniformLocation(program, "uMvp")
         uPointScale = GLES30.glGetUniformLocation(program, "uPointScale")
-        val ids = IntArray(2)
-        GLES30.glGenBuffers(2, ids, 0)
-        vboPoints = ids[0]
-        vboLines = ids[1]
-        pointCount = 0
+        val ids = IntArray(1)
+        GLES30.glGenBuffers(1, ids, 0)
+        vboLines = ids[0]
         lineCount = 0
         lastId = Long.MIN_VALUE
+        // A new GL context: the old buffer names are gone with the old one.
+        chunks.clear()
+        drawList.clear()
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glClearColor(0.055f, 0.06f, 0.075f, 1f)
     }
@@ -101,18 +123,14 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        val t0 = System.nanoTime()
         val id = Native.acquireSnapshot(meta)
-        val n = meta[0].toInt()
         val nLines = meta[1].toInt()
         val newScan = (id ushr 32) != (lastId ushr 32)
+        if (newScan) dropChunks()
         if (id != lastId) {
             lastId = id
-            val buf = Native.pointsBuffer()
-            pointCount = if (buf == null) 0 else n
-            if (buf != null) {
-                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboPoints)
-                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, n * VERTEX_BYTES, buf, GLES30.GL_DYNAMIC_DRAW)
-            }
+            syncChunks()
         }
         val lines = Native.linesBuffer()
         lineCount = if (lines == null) 0 else nLines
@@ -122,6 +140,7 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         }
 
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+        val pointCount = drawList.sumOf { it.count }
         if (pointCount == 0 && lineCount == 0) {
             radius = 0f
             scaleBar?.update(0f)
@@ -187,11 +206,86 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         GLES30.glUniform1f(uPointScale, spacing * 1.5f * focalPx)
         // A metre at the orbit target's depth spans focalPx / dist pixels.
         scaleBar?.update(if (meta[10] > 0.5f) focalPx / dist else 0f)
-        if (pointCount > 0) draw(vboPoints, GLES30.GL_POINTS, pointCount)
+        // Each point set with its own model matrix; the point size needs nothing per set, since
+        // gl_Position.w is the eye depth whatever the model matrix scales.
+        for (c in drawList) {
+            if (c.count == 0) continue
+            Matrix.multiplyMM(chunkMvp, 0, mvp, 0, c.model, 0)
+            GLES30.glUniformMatrix4fv(uMvp, 1, false, chunkMvp, 0)
+            draw(c.vbo, GLES30.GL_POINTS, c.count)
+        }
         if (lineCount > 0) {
+            GLES30.glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
             GLES30.glLineWidth(3f)
             draw(vboLines, GLES30.GL_LINES, lineCount)
         }
+        logFrameTime(t0, pointCount)
+    }
+
+    /**
+     * Brings the GPU copies in line with the pinned snapshot's chunk table: uploads sets that are
+     * new or have a new version, takes every set's model matrix, deletes sets that are gone.
+     */
+    private fun syncChunks() {
+        drawList.clear()
+        val table = Native.chunkTable()?.order(ByteOrder.nativeOrder())
+        val n = if (table == null) 0 else table.capacity() / Native.CHUNK_RECORD_BYTES
+        val gen = ++tableGeneration
+        for (i in 0 until n) {
+            val base = i * Native.CHUNK_RECORD_BYTES
+            val key = table!!.getInt(base)
+            val count = table.getInt(base + 4)
+            val version = table.getLong(base + 8)
+            val c = chunks.getOrPut(key) {
+                val ids = IntArray(1)
+                GLES30.glGenBuffers(1, ids, 0)
+                Chunk(ids[0])
+            }
+            if (c.version != version || c.count != count) {
+                val buf = if (count > 0) Native.chunkBuffer(i) else null
+                c.count = if (buf == null) 0 else count
+                if (buf != null) {
+                    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, c.vbo)
+                    GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, count * VERTEX_BYTES, buf, GLES30.GL_STATIC_DRAW)
+                    uploadedBytes += count.toLong() * VERTEX_BYTES
+                }
+                c.version = version
+            }
+            for (j in 0 until 16) c.model[j] = table.getFloat(base + 16 + 4 * j)
+            c.seen = gen
+            drawList.add(c)
+        }
+        val gone = chunks.entries.filter { it.value.seen != gen }
+        for (e in gone) {
+            GLES30.glDeleteBuffers(1, intArrayOf(e.value.vbo), 0)
+            chunks.remove(e.key)
+        }
+    }
+
+    private fun dropChunks() {
+        if (chunks.isNotEmpty()) GLES30.glDeleteBuffers(chunks.size, chunks.values.map { it.vbo }.toIntArray(), 0)
+        chunks.clear()
+        drawList.clear()
+    }
+
+    /**
+     * Every [FRAME_LOG_EVERY] drawn frames, logs the CPU time of onDrawFrame (p50/p90; GL calls
+     * are queued, so GPU time is not in it), the number of point sets and points, and the bytes
+     * uploaded since the last line.
+     */
+    private fun logFrameTime(t0: Long, points: Int) {
+        frameMs[frameN++] = (System.nanoTime() - t0) / 1e6f
+        if (frameN < FRAME_LOG_EVERY) return
+        frameN = 0
+        val sorted = frameMs.sortedArray()
+        Log.i(
+            TAG,
+            "cloud view: onDrawFrame p50 %.2f ms p90 %.2f ms over %d frames; %d point sets, %d points; uploaded %.1f MB".format(
+                sorted[FRAME_LOG_EVERY / 2], sorted[FRAME_LOG_EVERY * 9 / 10], FRAME_LOG_EVERY, drawList.size, points,
+                uploadedBytes / 1048576.0,
+            ),
+        )
+        uploadedBytes = 0
     }
 
     /** Eye distance, in model radii, at which the model fits the narrower side of the view. */
@@ -286,6 +380,7 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         const val EASE = 0.15f
         const val DEFAULT_PITCH = 0.5f
         const val ORBIT_RATE = 0.007f
+        const val FRAME_LOG_EVERY = 300
 
         const val VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec3 aPos;
@@ -303,7 +398,7 @@ void main() {
 precision mediump float;
 in vec4 vCol;
 out vec4 color;
-void main() { color = vCol; }
+void main() { color = vec4(vCol.rgb, 1.0); }  // dense points carry their support count in alpha
 """
 
         fun length(v: FloatArray) = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
