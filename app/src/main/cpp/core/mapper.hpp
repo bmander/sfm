@@ -116,8 +116,8 @@ RevisitInput revisitInput(const MapperJob& job);
 //  3. the similarity between the keyframe centres before and after changes scale by at most
 //     `scaleBound` (the caller's max(3%, 3 sigma_claim), sigma_claim = sqrt(sigma_model^2 + 2%^2);
 //     reviewer's amendment) and tilts the vertical by <= 1 deg (<= 50% and 5 deg with `wide`: a
-//     relocalisation or merge since the last applied pass, or an active contradiction in the
-//     inertial monitor). A change over 3% passes only as `needsConfirm`: the caller applies it
+//     relocalisation or merge since the last applied pass; an open contradiction in the inertial
+//     monitor does not widen it, reviewer (d)). A change over 3% passes only as `needsConfirm`: the caller applies it
 //     only when the next pass, from the same map, agrees on scale within 1%;
 //  4. with that similarity removed, no keyframe moves relative to its temporal neighbour by more
 //     than 2 cm + 2% of their baseline or 0.5 deg.

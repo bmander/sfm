@@ -1231,6 +1231,11 @@ struct Scanner::Impl {
       Vio::Transform T;
       const bool claimed = V.finishSolve(&T);
       if (wasMetric && !V.metric() && mapr.enabled) mapperClaimWithdrawn();
+      // A contradiction beyond the mapper's scale bound is one it can never legally correct: a
+      // refusal at once (reviewer (d)); Vio withdraws and re-aligns as with the mapper off.
+      if (mapr.enabled && mapr.ownerMapper && V.metric() && V.contradictions() > 0 &&
+          std::abs(V.contradictionLog()) > mapperScaleBound())
+        setOwner(false, "gross contradiction");
       if (claimed) {
         transformMap(T);
         if (V.debug())
@@ -1446,6 +1451,13 @@ struct Scanner::Impl {
 
   // ------------------------------------------------------------------ global mapper (S4a)
 
+  // Condition 3's scale bound: max(3%, 3 sigma_claim), sigma_claim = sqrt(sigma_model^2 + 2%^2)
+  // (the 2% is S3.5's sigma_vis floor).
+  double mapperScaleBound() const {
+    const double sm = vio->scaleSigma() > 0 && vio->scaleSigma() < 1 ? vio->scaleSigma() : 0.0;
+    return std::max(0.03, 3 * std::sqrt(sm * sm + 0.02 * 0.02));
+  }
+
   // Vio withdrew its Metric claim (reviewer R8, 5): a pending first-of-pair is discarded and so is
   // a pass running now (collectMapper); passes resume once Vio claims Metric again and are judged
   // against that claim.
@@ -1563,11 +1575,9 @@ struct Scanner::Impl {
       return;
     }
     mapr.lastHold = 0;
-    // Condition 3's scale bound: max(3%, 3 sigma_claim), sigma_claim = sqrt(sigma_model^2 + 2%^2)
-    // (the 2% is S3.5's sigma_vis floor).
-    const double sm = vio->scaleSigma() > 0 && vio->scaleSigma() < 1 ? vio->scaleSigma() : 0.0;
-    const double bound = std::max(0.03, 3 * std::sqrt(sm * sm + 0.02 * 0.02));
-    MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply || (vio && vio->contradictions() > 0), bound);
+    // Under an open contradiction the bound is the ordinary one (reviewer (d)): a gross change
+    // is rejected, which returns ownership to Vio.
+    MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply, mapperScaleBound());
     // A change over 3% needs the next pass (more keyframes, same map) to agree within 1%.
     std::string confirm;
     bool disagree = false;

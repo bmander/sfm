@@ -875,7 +875,8 @@ bool Vio::useRefinement(Transform* T) {
       contradictions_ = 1;
       contradictFirstB_ = b;
       contradictLog_ = ls;
-    } else if (b - contradictFirstB_ >= 4 && !mapperOwns_) {
+      contradictApplied_ = mapperApplied_;
+    } else if (b - contradictFirstB_ >= 4 && (!mapperOwns_ || mapperApplied_ - contradictApplied_ >= 2)) {
       char buf[160];
       std::snprintf(buf, sizeof buf, "Metric withdrawn: the IMU says the map's scale is x%.3f (sigma %.1f%%), twice",
                     r.scale, 100 * sS);
@@ -942,6 +943,7 @@ void Vio::transform(const Transform& T) {
 }
 
 void Vio::mapperApplied(double s, const cv::Matx33d& R, const cv::Vec3d& t, const cv::Vec3d& g) {
+  mapperApplied_++;
   const cv::Matx33d sR = R * s;
   g_ = g;
   gNav_ = R * gNav_;

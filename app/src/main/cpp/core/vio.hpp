@@ -171,6 +171,8 @@ class Vio {
   bool mapperOwns() const { return mapperOwns_; }
   // Refinements that currently contradict the Metric claim (0 or 1; see useRefinement).
   int contradictions() const { return contradictions_; }
+  // The log scale ratio of the open contradiction (the first refinement that raised it).
+  double contradictionLog() const { return contradictLog_; }
 
   // Whether the images rotate with the body closely enough for the visual-inertial bundle
   // adjustment, which ties every keyframe's camera orientation to the gyro at ~0.01 degree. A
@@ -245,9 +247,11 @@ class Vio {
   // S4a (reviewer R8): the global mapper owns the map's scale and gravity from an applied pass
   // until a pass is refused (the scanner's setOwner). While it does, a refinement only monitors:
   // it neither transforms the map nor withdraws the Metric claim (a contradiction stays counted
-  // and withdraws at the first refinement after ownership returns). While Vio owns, refinement
-  // and withdrawal are the mapper-off code path.
+  // and withdraws once the mapper has applied two further passes, or at the first refinement after
+  // ownership returns; the scanner returns it at once for a contradiction beyond the mapper's
+  // scale bound). While Vio owns, refinement and withdrawal are the mapper-off code path.
   bool mapperOwns_ = false;
+  int mapperApplied_ = 0, contradictApplied_ = 0;  // applied passes so far; and when the contradiction was raised
   double contradictLog_ = 0;
   bool testErrorUsed_ = false;  // ImuConfig::testScaleError applied
 
