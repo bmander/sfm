@@ -259,6 +259,7 @@ class LossGuard {
  public:
   static constexpr double kPosWindowS = 3, kPosSigmas = 3;
   static constexpr double kRot0Deg = 0.2, kRotMaxDeg = 60, kRotMinDeg = 5, kRotSigmas = 3, kScaleFactor = 0.005;
+  static constexpr double kEarlyRefS = 1;
   static constexpr double kBiasSpanS = 10, kBiasMinSpanS = 2, kBiasFloor = 0.0005, kBiasDefault = 0.003, kGapS = 0.5;
 
   LossGuard(Vio* vio, double gyroNoise, double gyroBiasWalk) : vio_(vio), gn_(gyroNoise), gw_(gyroBiasWalk) {}
@@ -274,6 +275,7 @@ class LossGuard {
     double posCm = -1, posSigCm = -1;     // < 0: the position check did not run
     double rotDeg = -1, rotSigDeg = -1;   // < 0: the rotation check did not run
     double rotSigAltDeg = -1;             // sigma with the other s_bg measurement
+    double rotEarlyDeg = -1;              // diagnosis: the rotation against R0early_
     double turnedDeg = 0;                 // gyro rotation since the loss
     const char* rotState = "";            // why it did not: "horizon", "gyro gap", "no gyro", ...
   };
@@ -299,6 +301,8 @@ class LossGuard {
   bool haveRef_ = false, inLoss_ = false, valid_ = false, useB_ = false;
   double t0_ = -1, sbgA_ = 0, sbgB_ = 0;
   cv::Matx33d R0_;
+  cv::Matx33d R0early_;      // diagnosis: the attitude at t0 from the tracked frame ~kEarlyRefS before it
+  bool haveEarly_ = false;
   std::deque<std::pair<double, cv::Matx33d>> hist_;  // tracked frames, last ~kBiasSpanS + 3 s
   std::vector<Carried> prop_;                         // the loss so far: carried attitude per frame
   bool off_ = false;  // SFM_RELOC_NO_DR

@@ -1011,6 +1011,18 @@ void LossGuard::beginLoss(double t) {
   valid_ = true;
   prop_.clear();
   prop_.push_back({t0_, R0_, 0});
+  // Diagnosis (the reference itself may be failing at a loss): the attitude at t0 carried by the
+  // gyro from the last tracked frame at least kEarlyRefS before it.
+  haveEarly_ = false;
+  for (auto it = hist_.rbegin(); it != hist_.rend(); ++it)
+    if (it->first <= t0_ - kEarlyRefS + 1e-6) {
+      cv::Matx33d Rg;
+      if (vio_->cameraRotation(it->first, t0_, &Rg)) {
+        R0early_ = Rg * it->second;
+        haveEarly_ = true;
+      }
+      break;
+    }
   double spanA = 0, spanB = 0;
   sbgA_ = measureBias(t0_ - kBiasSpanS, t0_, &spanA);
   sbgB_ = measureBias(t0_ - kBiasSpanS - 1, t0_ - 1, &spanB);
@@ -1141,6 +1153,7 @@ LossGuard::Verdict LossGuard::check(double t, const Pose& P) {
     const double sd = sigmaDeg(dt, c.turned, useB_ ? sbgB_ : sbgA_);
     v.turnedDeg = c.turned * 180 / CV_PI;
     v.rotDeg = rotAngleDeg(P.R * c.R.t());
+    if (haveEarly_) v.rotEarlyDeg = rotAngleDeg(P.R * (c.R * R0_.t() * R0early_).t());
     v.rotSigDeg = sd;
     v.rotSigAltDeg = sigmaDeg(dt, c.turned, useB_ ? sbgA_ : sbgB_);
     if (kRotSigmas * sd >= kRotMaxDeg) {
@@ -1158,8 +1171,8 @@ std::string LossGuard::describe(const Verdict& v) const {
   int n = std::snprintf(b, sizeof b, "dead reckoning: loss %.2f s", v.lossS);
   if (v.posCm >= 0) n += std::snprintf(b + n, sizeof b - n, ", position %.1f cm (sigma %.1f)", v.posCm, v.posSigCm);
   if (v.rotDeg >= 0)
-    std::snprintf(b + n, sizeof b - n, ", rotation %.2f deg (sigma %.2f %s, %.2f %s; turned %.0f deg)%s", v.rotDeg, v.rotSigDeg,
-                  useB_ ? "B" : "A", v.rotSigAltDeg, useB_ ? "A" : "B", v.turnedDeg,
+    std::snprintf(b + n, sizeof b - n, ", rotation %.2f deg (sigma %.2f %s, %.2f %s; turned %.0f deg; from 1 s earlier %.2f deg)%s",
+                  v.rotDeg, v.rotSigDeg, useB_ ? "B" : "A", v.rotSigAltDeg, useB_ ? "A" : "B", v.turnedDeg, v.rotEarlyDeg,
                   v.rotState[0] ? " unchecked (horizon)" : "");
   else
     std::snprintf(b + n, sizeof b - n, ", rotation unchecked (%s)", v.rotState);
