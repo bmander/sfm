@@ -24,6 +24,16 @@ struct ViRollingShutter {
   std::vector<cv::Vec3d> omega;   // per p.kfs
 };
 
-ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs = nullptr);
+// Optional free lever arm (host diagnostics only): p.imu.p_cam_imu becomes one more unknown,
+// a 3-vector for the whole problem with a Gaussian prior (camera axes, metres); on return
+// p.imu.p_cam_imu holds the estimate and `sigma` its marginal standard deviations (from the
+// last, slightly damped, factorisation; in the units the pixel sigma implies).
+struct ViLeverArm {
+  cv::Vec3d priorMean = cv::Vec3d(0, 0, 0), priorSigma = cv::Vec3d(0.05, 0.05, 0.005);
+  cv::Vec3d sigma = cv::Vec3d(-1, -1, -1);  // out
+};
+
+ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs = nullptr,
+                                ViLeverArm* lever = nullptr);
 
 }  // namespace sfm

@@ -30,6 +30,8 @@ inline double rho(double e2, double h) {
 struct Factors {
   Mat3 R_cb;
   Vec3 p_cb;
+  bool leverFree = false;  // p_cb is an unknown with this prior (diagonal information)
+  Vec3 leverMean = Vec3::Zero(), leverInfo = Vec3::Zero();
   double G = 9.81;
   double sigma = 1, h = 2;  // pixel sigma, Huber threshold in sigmas
   std::vector<char> imuUse;
@@ -93,6 +95,10 @@ Costs evalCost(const ViBAProblem& p, const Factors& f, const std::vector<NavStat
     Vec15 r = priorFactor(f.priorMean[q], X[f.priorKf[q]], nullptr);
     c.prior += 0.5 * r.dot(f.priorInfo[q] * r);
   }
+  if (f.leverFree) {
+    const Vec3 r = f.p_cb - f.leverMean;
+    c.prior += 0.5 * r.dot(f.leverInfo.cwiseProduct(r));
+  }
   return c;
 }
 
@@ -136,7 +142,7 @@ void addFactorBlocks(BlockSystem& H, Eigen::VectorXd& b, const std::vector<SegV>
 
 }  // namespace
 
-ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs) {
+ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs, ViLeverArm* lever) {
   VIBA_CLOCK(tSetup0);
   ViBAResult res;
   const int nK = (int)p.kfs.size(), nP = (int)p.pts.size(), nO = (int)p.obs.size();
@@ -158,6 +164,11 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
   if (!(f.G > 0)) f.G = p.imu.gravity;
   f.sigma = p.pixelSigma > 0 ? p.pixelSigma : 1.0;
   f.h = p.huber / f.sigma;
+  if (lever) {
+    f.leverFree = true;
+    f.leverMean = toE(lever->priorMean);
+    for (int a = 0; a < 3; a++) f.leverInfo[a] = 1.0 / (lever->priorSigma[a] * lever->priorSigma[a]);
+  }
 
   std::vector<NavState> X(nK);
   for (int k = 0; k < nK; k++) {
@@ -225,6 +236,8 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
   }
   const int gOff = p.refineGravity ? n : -1;
   if (p.refineGravity) n += 2;
+  const int lOff = f.leverFree ? n : -1;  // the free lever arm: last, after gravity
+  if (f.leverFree) n += 3;
 
   // Observations grouped by point and, within a point, ordered by keyframe (two stable
   // counting sorts). Since block offsets grow with the keyframe index, a point's later
@@ -264,6 +277,14 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
     Hs.off.push_back(gOff);
     Hs.size.push_back(2);
   }
+  int lVar = -1;
+  if (lOff >= 0) {
+    lVar = (int)Hs.off.size();
+    Hs.off.push_back(lOff);
+    Hs.size.push_back(3);
+  }
+  std::vector<Mat3> Hlp(f.leverFree ? nP : 0);                 // lever-point, per point
+  std::vector<Eigen::Matrix<double, 3, 6>> Slc(f.leverFree ? nK : 0);  // Schur lever-pose, per attempt
   // Pose-pose blocks of the Schur complement ("slots"), one per pair of free poses that share a
   // point, both orders folded onto (newer, older); and for each point, the slot of each pair of
   // its observations (by its keyframe-ordered list), -1 where a pose is fixed.
@@ -319,7 +340,10 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
     prof_->msSetup += VIBA_MS(tSetup0, std::chrono::steady_clock::now());
   });
 
-  for (int it = 0; it < maxIterations; it++) {
+  // With a free lever arm, one more pass after the last iteration linearises at the solution and
+  // factorises undamped for its covariance (no step).
+  bool covPass = false, covDone = false;
+  for (int it = 0; it < maxIterations || covPass; it++) {
     VIBA_CLOCK(tIt0);
     for (Eigen::MatrixXd& B : Hs.blocks) B.setZero();
     b.setZero();
@@ -370,6 +394,14 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
     for (int k = 0; k < nK; k++) cams[k] = bodyCamera(f.R_cb, f.p_cb, X[k].R, X[k].p);
     std::vector<Eigen::Matrix<double, 6, 6>> Hcc(nK, Eigen::Matrix<double, 6, 6>::Zero());
     std::vector<Vec6> bc(nK, Vec6::Zero());
+    std::vector<Eigen::Matrix<double, 3, 6>> Hlc(f.leverFree ? nK : 0, Eigen::Matrix<double, 3, 6>::Zero());
+    Mat3 Hll = Mat3::Zero();
+    Vec3 bl = Vec3::Zero();
+    if (f.leverFree) {
+      std::fill(Hlp.begin(), Hlp.end(), Mat3::Zero());
+      Hll = f.leverInfo.asDiagonal();
+      bl = f.leverInfo.cwiseProduct(f.p_cb - f.leverMean);
+    }
     for (int i = 0; i < nO; i++) {
       const BAObs& o = p.obs[i];
       const int off = poseOff[o.cam];
@@ -378,7 +410,8 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       Mat2x6 Jc;
       Mat2x3 Jp;
       BodyCamera tmp;
-      if (!reprojFactor(p.K, obsCamera(rs, f, X, cams, o, i, &tmp), toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
+      const BodyCamera& cam = obsCamera(rs, f, X, cams, o, i, &tmp);
+      if (!reprojFactor(p.K, cam, toE(p.pts[o.pt]), Vec2(o.px.x, o.px.y), kMinDepth,
                         &r, off >= 0 ? &Jc : nullptr, &Jp))
         continue;
       r *= is;
@@ -387,6 +420,15 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       const double w = e <= f.h ? 1.0 : f.h / e;
       Hpp[o.pt].noalias() += w * Jp.transpose() * Jp;
       bp[o.pt].noalias() += w * Jp.transpose() * r;
+      if (f.leverFree) {
+        // X_c = R_cw X + t_cw with t_cw carrying + p_cb: d r / d p_cb = d proj / d X_c, and
+        // Jp = d proj / d X_c * R_cw.
+        const Mat2x3 Jl = Jp * cam.R_cw.transpose();
+        Hll.noalias() += w * Jl.transpose() * Jl;
+        bl.noalias() += w * Jl.transpose() * r;
+        Hlp[o.pt].noalias() += w * Jl.transpose() * Jp;
+        if (off >= 0) Hlc[o.cam].noalias() += w * Jl.transpose() * (Jc * is);
+      }
       if (off < 0) continue;
       Jc *= is;
       Hcc[o.cam].noalias() += w * Jc.transpose() * Jc;
@@ -398,6 +440,11 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       if (poseOff[k] < 0) continue;
       Hs.at(poseVar[k], poseVar[k]) += Hcc[k];
       b.segment<6>(poseOff[k]) += bc[k];
+      if (f.leverFree) Hs.at(lVar, poseVar[k]) += Hlc[k];
+    }
+    if (f.leverFree) {
+      Hs.at(lVar, lVar) += Hll;
+      b.segment<3>(lOff) += bl;
     }
     VIBA_PROF({
       prof_->it.emplace_back();
@@ -410,11 +457,23 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       VIBA_CLOCK(tA0);
       for (auto& B : slot) B.setZero();
       gv = b;
+      Mat3 Sll = Mat3::Zero();
+      if (f.leverFree) std::fill(Slc.begin(), Slc.end(), Eigen::Matrix<double, 3, 6>::Zero());
       for (int j = 0; j < nP; j++) {
         Mat3 Hd = Hpp[j];
-        for (int a = 0; a < 3; a++) Hd(a, a) = Hd(a, a) * (1.0 + lambda) + 1e-9;
+        const double lam = covPass ? 0.0 : lambda;
+        for (int a = 0; a < 3; a++) Hd(a, a) = Hd(a, a) * (1.0 + lam) + 1e-9;
         Hinv[j] = Hd.inverse();
         if (n == 0) continue;
+        if (f.leverFree) {
+          const Mat3 Yl = Hlp[j] * Hinv[j];
+          Sll.noalias() -= Yl * Hlp[j].transpose();
+          gv.segment<3>(lOff) -= Yl * bp[j];
+          for (int ia = start[j]; ia < start[j + 1]; ia++) {
+            const int oi = ord[ia];
+            if (camOff[oi] >= 0) Slc[p.obs[oi].cam].noalias() -= Yl * Hcp[oi].transpose();
+          }
+        }
         list.clear();
         listPos.clear();
         for (int ia = start[j]; ia < start[j + 1]; ia++)
@@ -446,13 +505,18 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       };
       for (size_t q = 0; q < Hs.blocks.size(); q++) put(Hs.blockRC[q].first, Hs.blockRC[q].second, Hs.blocks[q]);
       for (size_t q = 0; q < slot.size(); q++) put(slotRC[q].first, slotRC[q].second, slot[q]);
+      if (f.leverFree) {
+        put(lVar, lVar, Sll);
+        for (int k = 0; k < nK; k++)
+          if (poseVar[k] >= 0) put(lVar, poseVar[k], Slc[k]);
+      }
       // Damping: vi_ba sets S(d, d) = H(d, d) * (1 + lambda) + 1e-9, i.e. adds H(d, d) * lambda
       // + 1e-9 to the Schur-reduced diagonal; H's diagonal lives in the general blocks.
       for (size_t q = 0; q < Hs.blocks.size(); q++) {
         const int r = Hs.blockRC[q].first;
         if (r != Hs.blockRC[q].second) continue;
         for (int d = 0; d < Hs.size[r]; d++)
-          trip.emplace_back(Hs.off[r] + d, Hs.off[r] + d, Hs.blocks[q](d, d) * lambda + 1e-9);
+          trip.emplace_back(Hs.off[r] + d, Hs.off[r] + d, Hs.blocks[q](d, d) * (covPass ? 0.0 : lambda) + 1e-9);
       }
       Ssp.setFromTriplets(trip.begin(), trip.end());
       VIBA_CLOCK(tA1);
@@ -466,6 +530,16 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
           analysed = true;
         }
         llt.factorize(Ssp);
+        if (covPass) {
+          if (llt.info() == Eigen::Success)
+            for (int a = 0; a < 3; a++) {
+              Eigen::VectorXd e = Eigen::VectorXd::Zero(n);
+              e[lOff + a] = 1;
+              lever->sigma[a] = std::sqrt(std::max(0.0, llt.solve(e)[lOff + a]));
+            }
+          covDone = true;
+          break;
+        }
         if (llt.info() != Eigen::Success) {
           lambda *= 10;
           continue;
@@ -507,12 +581,20 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
           const int oi = ord[ia];
           if (camOff[oi] >= 0) v += Hcp[oi].transpose() * dx.segment<6>(camOff[oi]);
         }
+        if (f.leverFree) v += Hlp[j].transpose() * dx.segment<3>(lOff);
         candPts[j] -= toCv(Vec3(Hinv[j] * v));
+      }
+      Factors fc;
+      const Factors* fe = &f;
+      if (f.leverFree) {
+        fc = f;
+        fc.p_cb = f.p_cb + dx.segment<3>(lOff);
+        fe = &fc;
       }
 
       VIBA_CLOCK(tA3);
       VIBA_PROF(prof_->it.back().msUpdate += VIBA_MS(tA2, tA3));
-      const Costs next = evalCost(p, f, candX, candRwg, candPts, rs);
+      const Costs next = evalCost(p, *fe, candX, candRwg, candPts, rs);
       VIBA_PROF(prof_->it.back().msCost += VIBA_MS(tA3, std::chrono::steady_clock::now()));
       if (next.total() < cur.total()) {
         gain = (cur.total() - next.total()) / std::max(cur.total(), 1e-12);
@@ -520,20 +602,34 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
         X.swap(candX);
         p.pts.swap(candPts);
         R_wg = candRwg;
+        if (f.leverFree) f.p_cb = fc.p_cb;
         lambda = std::max(lambda / 5.0, 1e-9);
         accepted = true;
       } else {
         lambda *= 5.0;
       }
     }
+    if (covPass) {
+      VIBA_PROF(prof_->it.pop_back());
+      break;
+    }
+    (void)covDone;
     res.iterations = it + 1;
     VIBA_PROF(prof_->it.back().cost = cur.total());
     // Stricter than ba.cpp's 1e-4: the inertial cost is orders of magnitude smaller than the
     // reprojection cost, so a relative test that loose can stop before the IMU terms settle.
+    const bool stop = !accepted || gain < 1e-5 || it + 1 >= maxIterations;
+    if (stop && f.leverFree && n > 0) {
+      covPass = true;
+      continue;
+    }
     if (!accepted || gain < 1e-5) break;
   }
 
   VIBA_CLOCK(tF0);
+  if (f.leverFree) {
+    p.imu.p_cam_imu = toCv(f.p_cb);  // the camera poses below use the estimated lever arm
+  }
   for (int k = 0; k < nK; k++) {
     ViKeyframe& kf = p.kfs[k];
     kf.pose = cameraPoseFromBody(toCv(X[k].R), toCv(X[k].p), p.imu);

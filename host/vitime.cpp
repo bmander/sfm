@@ -4,6 +4,7 @@
 //   sfm_vitime DUMP [--solver dense|sparse|both] [--iters N | --converge] [--prefix N]
 //                   [--window W] [--links valid|all] [--link-td final|built] [--no-gravity]
 //                   [--check] [--restart-check] [--write-tum PREFIX] [--rs SKEW_MS] [--lever X,Y,Z]
+//                   [--lever-free]
 //
 // Problem (default "full"): every keyframe of the dump (or the first N with --prefix), the first
 // one's pose fixed (the gauge), gravity's direction estimated (--no-gravity: fixed at -z), all
@@ -59,7 +60,7 @@ struct Options {
   bool allLinks = false, builtTd = false, gravity = true, check = false, restartCheck = false;
   std::string tumPrefix;
   bool rs = false;
-  bool lever = false;
+  bool lever = false, leverFree = false;
   cv::Vec3d leverArm = cv::Vec3d(0, 0, 0);  // --lever X,Y,Z: p_cam_imu (m) in place of the dump's
   double rsSkewMs = 0;  // --rs MS: rolling-shutter readout over the image rows (sparse solver)  // --write-tum: keyframe poses before/after, as replay's trajectory.txt
 };
@@ -307,7 +308,8 @@ bool build(const mapdump::Dump& d, const Options& o, Built& B) {
 typedef sfm::ViBAResult (*Solver)(sfm::ViBAProblem&, int);
 
 const sfm::ViRollingShutter* gRs = nullptr;  // --rs
-sfm::ViBAResult sparseSolve(sfm::ViBAProblem& p, int it) { return sfm::viBundleAdjustSparse(p, it, gRs); }
+sfm::ViLeverArm* gLever = nullptr;           // --lever-free
+sfm::ViBAResult sparseSolve(sfm::ViBAProblem& p, int it) { return sfm::viBundleAdjustSparse(p, it, gRs, gLever); }
 
 // --rs: each observation's time after its keyframe, (row / rows - 1/2) x skew (the frame time
 // is mid-readout), and each keyframe's body angular rate, the mean gyro over +-10 ms of its
@@ -544,6 +546,8 @@ int main(int argc, char** argv) {
     else if (a == "--write-tum") o.tumPrefix = next();
     else if (a == "--lever") {
       o.lever = std::sscanf(next().c_str(), "%lf,%lf,%lf", &o.leverArm[0], &o.leverArm[1], &o.leverArm[2]) == 3;
+    } else if (a == "--lever-free") {
+      o.leverFree = true;
     } else if (a == "--rs") {
       o.rs = true;
       o.rsSkewMs = std::atof(next().c_str());
@@ -584,6 +588,17 @@ int main(int argc, char** argv) {
     std::printf("rolling shutter: readout %.3f ms over %d rows (observation shift %+.2f .. %+.2f ms), keyframe "
                 "angular rate up to %.2f rad/s\n",
                 o.rsSkewMs, d.height, -0.5 * o.rsSkewMs, 0.5 * o.rsSkewMs, wmax);
+  }
+  sfm::ViLeverArm leverModel;
+  if (o.leverFree) {
+    if (o.solver != "sparse") {
+      std::fprintf(stderr, "--lever-free needs --solver sparse\n");
+      return 2;
+    }
+    gLever = &leverModel;
+    std::printf("lever arm free: prior mean (0, 0, 0), sigma (%.3f %.3f %.3f) m; starting at (%.4f %.4f %.4f)\n",
+                leverModel.priorSigma[0], leverModel.priorSigma[1], leverModel.priorSigma[2], B.p.imu.p_cam_imu[0],
+                B.p.imu.p_cam_imu[1], B.p.imu.p_cam_imu[2]);
   }
   if (o.check) {
     for (int its : {1, 5}) {
@@ -629,6 +644,9 @@ int main(int argc, char** argv) {
     const double l0 = load1();
     const RunOut r = solve(std::string(which) == "dense" ? &sfm::viBundleAdjust : &sparseSolve, p, o);
     report(which, r, p, l0);
+    if (gLever)
+      std::printf("lever arm estimate (%.4f %.4f %.4f) m, sigma (%.4f %.4f %.4f)\n", p.imu.p_cam_imu[0],
+                  p.imu.p_cam_imu[1], p.imu.p_cam_imu[2], gLever->sigma[0], gLever->sigma[1], gLever->sigma[2]);
     if (o.window <= 0) oracle(d, B, p, o);
   }
   return 0;
