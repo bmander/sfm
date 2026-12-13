@@ -88,6 +88,9 @@ bool load(const std::string& path, Dump& d, std::string* err) {
       is >> d.windowGravity[0] >> d.windowGravity[1] >> d.windowGravity[2];
     } else if (tag == "counts") {
       is >> d.sparseShown >> d.dense;
+    } else if (tag == "mapper") {
+      d.mapperOn = true;
+      is >> d.mapperPasses >> d.mapperApplied >> d.mapperRefused >> d.mapperRejected >> d.mapperHold >> d.mapEpoch;
     } else if (tag == "up") {
       is >> d.up[0] >> d.up[1] >> d.up[2];
     } else if (tag == "end") {
@@ -152,6 +155,9 @@ bool save(const std::string& path, const Dump& d) {
                d.pixelSigma, d.td, (int)d.metric, d.windowGravity[0], d.windowGravity[1], d.windowGravity[2],
                d.sparseShown, d.dense);
   if (cv::norm(d.up) > 0) std::fprintf(f, "up %.12g %.12g %.12g\n", d.up[0], d.up[1], d.up[2]);
+  if (d.mapperOn)
+    std::fprintf(f, "mapper %d %d %d %d %d %lld\n", d.mapperPasses, d.mapperApplied, d.mapperRefused, d.mapperRejected,
+                 d.mapperHold, d.mapEpoch);
   for (size_t i = 0; i < d.kfs.size(); i++) {
     const Keyframe& k = d.kfs[i];
     std::fprintf(f, "kf %zu %d %.9f", i, k.frame, k.t);

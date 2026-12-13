@@ -18,6 +18,9 @@ add_library(sfmscan SHARED
     core/vi_ba.cpp
     core/vio.cpp
     core/imu_log.cpp
+    core/mapper.cpp
+    core/revisit.cpp
+    core/vi_ba_sparse.cpp
     jni.cpp)
 
 target_include_directories(sfmscan PRIVATE core)

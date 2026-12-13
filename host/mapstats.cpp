@@ -148,6 +148,10 @@ int runMapStats(int argc, char** argv) {
               K > 1 ? kt.back() - kt.front() : 0.0, K > 1 ? (K - 1) / (kt.back() - kt.front()) : 0.0);
   if (d.sparseShown >= 0) std::printf(", sparse shown %d, dense %d", d.sparseShown, d.dense);
   std::printf("%s\n", d.legacy ? "" : d.metric ? ", metric" : ", not metric");
+  if (d.mapperOn)
+    std::printf("mapper: %d passes, %d applied (epoch %lld), %d rejected, %d refused%s\n", d.mapperPasses, d.mapperApplied,
+                d.mapEpoch, d.mapperRejected, d.mapperRefused,
+                d.mapperHold > 0 ? (", HELD by " + std::to_string(d.mapperHold) + " unassociated revisit pairs").c_str() : "");
   if (maxKf >= K) {
     std::fprintf(stderr, "mapstats: observations reference keyframe %d of %d\n", maxKf, K);
     return 2;

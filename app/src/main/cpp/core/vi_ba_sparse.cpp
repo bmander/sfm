@@ -27,6 +27,12 @@ inline double rho(double e2, double h) {
   return e <= h ? 0.5 * e2 : h * (e - 0.5 * h);
 }
 
+// Cauchy: 0.5 h^2 log(1 + e^2 / h^2); its IRLS weight 1 / (1 + e^2 / h^2). Redescending: a
+// residual far beyond h pulls (almost) nothing.
+inline double rhoCauchy(double e2, double h) { return 0.5 * h * h * std::log1p(e2 / (h * h)); }
+
+inline bool cauchyAt(const ViBAProblem& p, size_t i) { return i < p.obsCauchy.size() && p.obsCauchy[i]; }
+
 struct Factors {
   Mat3 R_cb;
   Vec3 p_cb;
@@ -83,7 +89,7 @@ Costs evalCost(const ViBAProblem& p, const Factors& f, const std::vector<NavStat
       c.reproj += behind;
       continue;
     }
-    c.reproj += rho(r.squaredNorm() * is2, f.h);
+    c.reproj += cauchyAt(p, i) ? rhoCauchy(r.squaredNorm() * is2, f.h) : rho(r.squaredNorm() * is2, f.h);
   }
   const Vec3 g = gravityFromRwg(R_wg, f.G, nullptr);
   for (size_t k = 0; k < f.imuUse.size(); k++) {
@@ -176,6 +182,11 @@ std::vector<cv::Vec2d> viReprojResiduals(const ViBAProblem& p, const ViRollingSh
       out[i] = cv::Vec2d(r[0], r[1]);
   }
   return out;
+}
+
+double& viBASparseStopGain() {
+  static double g = 1e-5;
+  return g;
 }
 
 ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs, ViLeverArm* lever) {
@@ -484,7 +495,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
       r *= is;
       Jp *= is;
       const double e = r.norm();
-      const double w = e <= f.h ? 1.0 : f.h / e;
+      const double w = cauchyAt(p, i) ? 1.0 / (1.0 + e * e / (f.h * f.h)) : e <= f.h ? 1.0 : f.h / e;
       Hpp[o.pt].noalias() += w * Jp.transpose() * Jp;
       bp[o.pt].noalias() += w * Jp.transpose() * r;
       if (calFree) {
@@ -532,6 +543,11 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
 
     bool accepted = false;
     double gain = 0;
+    {
+      double gi = b.size() ? b.cwiseAbs().maxCoeff() : 0.0;
+      for (const Vec3& v : bp) gi = std::max(gi, v.cwiseAbs().maxCoeff());
+      res.gradInf = gi;
+    }
     for (int attempt = 0; attempt < 8 && !accepted; attempt++) {
       VIBA_CLOCK(tA0);
       for (auto& B : slot) B.setZero();
@@ -710,6 +726,7 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
         if (calFree) f = fc;
         lambda = std::max(lambda / 5.0, 1e-9);
         accepted = true;
+        res.stepInf = dx.size() ? dx.cwiseAbs().maxCoeff() : 0.0;
       } else {
         lambda *= 5.0;
       }
@@ -723,12 +740,14 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
     VIBA_PROF(prof_->it.back().cost = cur.total());
     // Stricter than ba.cpp's 1e-4: the inertial cost is orders of magnitude smaller than the
     // reprojection cost, so a relative test that loose can stop before the IMU terms settle.
-    const bool stop = !accepted || gain < 1e-5 || it + 1 >= maxIterations;
+    const bool stop = !accepted || gain < viBASparseStopGain() || it + 1 >= maxIterations;
+    res.lastGain = gain;
+    res.stopReason = !accepted ? 2 : gain < viBASparseStopGain() ? 1 : it + 1 >= maxIterations ? 3 : 0;
     if (stop && calFree && n > 0) {
       covPass = true;
       continue;
     }
-    if (!accepted || gain < 1e-5) break;
+    if (!accepted || gain < viBASparseStopGain()) break;
   }
 
   VIBA_CLOCK(tF0);

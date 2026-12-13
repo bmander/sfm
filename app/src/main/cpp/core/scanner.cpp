@@ -22,6 +22,9 @@
 #include "ba.hpp"
 #include "dense.hpp"
 #include "imu_log.hpp"
+#include "mapper.hpp"
+
+#include <random>
 #include "vi_ba.hpp"
 #include "vio.hpp"
 
@@ -276,6 +279,11 @@ struct Scanner::Impl {
   cv::Vec3d up = cv::Vec3d(-1, 0, 0);
   std::deque<int> denseRecent;  // keyframes that still hold zgrid/idx
   int imagesReleased = 0;
+  // Per keyframe: the product of every rescale of its dense result since the keyframe was made,
+  // times scaleTotal then (a dense job records its keyframe's when it reads the poses, and its
+  // result is scaled by the ratio when it is stored). Without the mapper every entry equals
+  // scaleTotal; a mapper pass rescales keyframes individually.
+  std::vector<double> denseF;
   double scaleTotal = 1;   // product of every rescale so far (dense results computed before
                            // one are scaled to match)
   uint64_t mapEpoch = 0;       // transformMap count
@@ -365,6 +373,46 @@ struct Scanner::Impl {
     double ms = 0;
   } be;
   Worker backWorker;  // after `be`, which its job writes: destroyed (joined) first
+
+  // ---- S4a global mapper (mapper.hpp; Config::mapper, off by default) ----
+  // A pass is posted at a keyframe insertion (tracking thread) on a copy of the map up to
+  // keyframe ks, solved on mapWorker, and collected at a later insertion: on the host (denseWait,
+  // the reproducible mode) at the kMapperCollectAfter-th insertion after posting, waiting for it
+  // if need be; in the app at the first insertion after it is done, never waiting.
+  struct MapperRun {
+    bool enabled = false;
+    bool running = false;
+    std::atomic<bool> done{false};
+    int lastKs = -1;           // ks of the last pass posted
+    int insertionsSince = 0;   // keyframe insertions since it was posted
+    MapperJob job;
+    MapperResult res;
+    MapperOptions opt;
+    int passes = 0, refused = 0, rejected = 0, applied = 0, unmerged = 0;
+    int lastHold = 0;          // unassociated revisit pairs that held the last pass (0: not held)
+    int claim = 0;             // Vio's withdrawals when the running pass was posted (its claim)
+    std::vector<Vio::Transform> since;  // map transforms (transformMap) while the pass ran
+    int discarded = 0;         // passes not judged: ran across a withdrawal, or a gross contradiction open
+    MapperGatePrev lastApplied;  // the outlier guard's reference (gate condition 5)
+    std::vector<std::string> reasons;  // of rejected passes
+    double maxLiveT = 0, maxLiveR = 0;  // invariant (2): largest live-pose move against the newest keyframe
+    // Fuzz (host, SFM_MAPPER_FUZZ=seed; brief s4a3): collection after a random 1-10 keyframe
+    // insertions, also at random frames before or after the back end's collection, and a
+    // quarter of the passes skipped. Deterministic for a seed.
+    bool fuzz = false;
+    std::mt19937 rng;
+    int collectAfter = 5, skipped = 0, fuzzCollects = 0;
+    bool relocSinceApply = false;  // a relocalisation since the last applied pass (wide gate)
+    // Condition 3's confirmation: a passed result with a scale change over 3%, waiting for the
+    // next pass to agree within 1%.
+    bool pending = false;
+    double pendingScale = 1;
+    int confirmations = 0, disagreements = 0, awaiting = 0;
+    bool ownerMapper = false;  // see setOwner
+    int switches = 0;
+  } mapr;
+  Worker mapWorker;  // after `mapr`, which its job writes: destroyed (joined) first
+  static constexpr int kMapperMinNewKfs = 10, kMapperCollectAfter = 5;
   // Held by processFrame, and by finish() to collect the last back end: the app calls finish()
   // from its UI thread while frames may still be in processFrame on the camera's.
   std::mutex trackMu;
@@ -383,7 +431,13 @@ struct Scanner::Impl {
     empty->points = std::make_shared<std::vector<Vertex>>();
     current = empty;
     if (cfg.imu.enabled) vio.reset(new Vio(cfg.imu));
-    if (vio && (cfg.mapper.enabled || std::getenv("SFM_IMULOG_CHECK"))) imuLog.reset(new ImuLog());
+    // SFM_MAPPER=1 (host) turns the mapper on as Config::mapper.enabled does.
+    mapr.enabled = vio && (cfg.mapper.enabled || std::getenv("SFM_MAPPER") != nullptr);
+    if (mapr.enabled && std::getenv("SFM_MAPPER_FUZZ")) {
+      mapr.fuzz = true;
+      mapr.rng.seed((unsigned)std::strtoul(std::getenv("SFM_MAPPER_FUZZ"), nullptr, 10));
+    }
+    if (vio && (mapr.enabled || std::getenv("SFM_IMULOG_CHECK"))) imuLog.reset(new ImuLog());
     pubThread = std::thread([this] { publishLoop(); });
     if (cfg.dense) denseThread = std::thread([this] { denseLoop(); });
   }
@@ -694,6 +748,7 @@ struct Scanner::Impl {
       std::lock_guard<std::mutex> lk(mapMu);
       kfs.emplace_back();
       kfs.emplace_back();
+      denseF.assign(2, scaleTotal);
       Keyframe& k0 = kfs[0];
       Keyframe& k1 = kfs[1];
       k0.id = 0;
@@ -1176,7 +1231,12 @@ struct Scanner::Impl {
       Vio& V = *vio;
       const bool wasMetric = V.metric();
       Vio::Transform T;
-      if (V.finishSolve(&T)) {
+      const bool claimed = V.finishSolve(&T);
+      if (wasMetric && !V.metric() && mapr.enabled) mapperClaimWithdrawn();
+      // A contradiction beyond the mapper's scale bound is one it can never legally correct: a
+      // refusal at once (reviewer (d)); Vio withdraws and re-aligns as with the mapper off.
+      if (mapr.enabled && mapr.ownerMapper && grossContradiction()) setOwner(false, "gross contradiction");
+      if (claimed) {
         transformMap(T);
         if (V.debug())
           std::printf("vio: map transform at kf %d frame %d (t %.3f): %s, s %.5f, rotation %.3f deg, scaleTotal %.5f\n", id,
@@ -1215,7 +1275,9 @@ struct Scanner::Impl {
       }
       for (MapPoint& mp : pts) mp.X = T.s * (T.R * mp.X);
       scaleTotal *= T.s;
+      for (double& f : denseF) f *= T.s;
       mapEpoch++;
+      if (mapr.running) mapr.since.push_back(T);  // the pass's job and result follow at collection
       metricMap = true;
       up = -g * (1.0 / cv::norm(g));
       // Within mapMu (lock order mapMu, then liveMu, as in buildSnapshot): a snapshot never
@@ -1332,6 +1394,12 @@ struct Scanner::Impl {
 
   void insertKeyframe(const FrameInput& in, const cv::Mat& gray, const std::vector<cv::Mat>& pyr) {
     while (be.pending) finishBackend();
+    if (mapr.running) {
+      mapr.insertionsSince++;
+      if (mapr.fuzz ? mapr.insertionsSince >= mapr.collectAfter
+                    : cfg.denseWait ? mapr.insertionsSince >= kMapperCollectAfter : mapr.done.load())
+        collectMapper();
+    }
     cv::Mat color = makeColor(in, gray);
     int id;
     {
@@ -1340,6 +1408,7 @@ struct Scanner::Impl {
       Keyframe& kf = kfs.back();
       id = kf.id = (int)kfs.size() - 1;
       kf.frameIdx = frameIdx;
+      denseF.push_back(scaleTotal);
       kf.pose = curPose;
       kf.colorHalf = color;
       if (cfg.dense) kf.gray = gray;
@@ -1371,6 +1440,378 @@ struct Scanner::Impl {
     rememberKeyframe(gray, pyr);
     setLive();
     markDirty(true);
+    if (mapr.enabled && !mapr.running && vio && vio->metric() && id - 1 - mapr.lastKs >= kMapperMinNewKfs) {
+      if (mapr.fuzz && mapr.rng() % 4 == 0) {  // fuzz: a skipped pass
+        mapr.lastKs = id - 1;
+        mapr.skipped++;
+      } else {
+        postMapper(id - 1);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ global mapper (S4a)
+
+  // Condition 3's scale bound: max(3%, 3 sigma_claim), sigma_claim = sqrt(sigma_model^2 + 2%^2)
+  // (the 2% is S3.5's sigma_vis floor).
+  double mapperScaleBound() const {
+    const double sm = vio->scaleSigma() > 0 && vio->scaleSigma() < 1 ? vio->scaleSigma() : 0.0;
+    return std::max(0.03, 3 * std::sqrt(sm * sm + 0.02 * 0.02));
+  }
+
+  // An open contradiction beyond the mapper's scale bound (reviewer (d)): ownership is Vio's, and
+  // a pass that completes meanwhile is discarded.
+  bool grossContradiction() const {
+    return vio->metric() && vio->contradictions() > 0 && std::abs(vio->contradictionLog()) > mapperScaleBound();
+  }
+
+  // Vio withdrew its Metric claim (reviewer R8, 5): a pending first-of-pair is discarded and so is
+  // a pass running now (collectMapper); passes resume once Vio claims Metric again and are judged
+  // against that claim.
+  void mapperClaimWithdrawn() {
+    mapr.pending = false;
+    std::printf("mapper: Metric withdrawn at kf %zu (frame %d): pending pass discarded, passes wait for a new claim\n",
+                kfs.size() - 1, frameIdx);
+    setOwner(false, "Metric withdrawn");
+  }
+
+  // Copies keyframes 0..ks and every point with 2+ observations among them, and starts a pass.
+  // ks is the keyframe before the newest: the newest one's own back end is still in flight.
+  void postMapper(int ks) {
+    copyJob(ks);
+    mapr.opt.outlierPx = cfg.outlierPx;
+    mapr.opt.huberPx = cfg.baHuberPx;
+    mapr.opt.pixelSigma = kViPixelSigma;
+    mapr.opt.readoutS = cfg.readoutS;
+    mapr.opt.firstBiasSigmaG = kGyroBiasPrior;
+    mapr.opt.firstBiasSigmaA = kAccelBiasPrior;
+    mapr.opt.fixFirstState = std::getenv("SFM_MAPPER_GAUGE_A") != nullptr;  // the pre-ruling gauge, for comparison
+    mapr.claim = vio->status().withdrawals;
+    mapr.since.clear();
+    mapr.lastKs = ks;
+    mapr.insertionsSince = 0;
+    if (mapr.fuzz) mapr.collectAfter = 1 + (int)(mapr.rng() % 10);
+    mapr.running = true;
+    mapr.done = false;
+    mapr.passes++;
+    mapWorker.post([this] {
+      mapr.res = runMapperPass(mapr.job, *imuLog, mapr.opt);
+      mapr.done = true;
+    });
+  }
+
+  // The mapper's job: keyframes 0..ks and the points with 2+ observations among them.
+  void copyJob(int ks) {
+    const Vio& V = *vio;
+    MapperJob& j = mapr.job;
+    j = MapperJob();
+    j.ks = ks;
+    j.mapEpoch = mapEpoch;
+    j.td = V.td();
+    j.K = K;
+    j.size = size;
+    j.imu = V.config();
+    j.gravity = V.gravity();
+    j.kfs.resize(ks + 1);
+    for (int k = 0; k <= ks; k++) {
+      MapperJob::Kf& f = j.kfs[k];
+      const Vio::Keyframe& r = V.kf[k];
+      f.t = r.t;
+      f.pose = kfs[k].pose;
+      f.v = r.v;
+      f.bg = r.bg;
+      f.ba = r.ba;
+      f.hasState = r.hasState;
+    }
+    std::vector<std::pair<int, cv::Point2f>> ob;
+    for (size_t m = 0; m < pts.size(); m++) {
+      const MapPoint& mp = pts[m];
+      if (mp.bad) continue;
+      ob.clear();
+      for (const Obs& o : mp.obs)
+        if (o.kf <= ks) ob.push_back({o.kf, o.px});
+      if (ob.size() < 2) continue;
+      j.pointId.push_back((int)m);
+      j.X.push_back(mp.X);
+      j.obs.push_back(ob);
+    }
+  }
+
+  void fuzzCollect() {
+    mapr.fuzzCollects++;
+    collectMapper();
+  }
+
+  // The mapper's counts for InertialStatus (caller holds liveMu).
+  void mapperStatus(InertialStatus* s) const {
+    if (!mapr.enabled) return;
+    s->mapperOn = true;
+    s->mapperPasses = mapr.passes;
+    s->mapperApplied = mapr.applied;
+    s->mapperRefused = mapr.refused;
+    s->mapperRejected = mapr.rejected;
+    s->mapperHold = mapr.lastHold;
+    s->mapEpoch = mapEpoch;
+  }
+
+  // Collects the pass in flight (waiting for it), puts it through the result gate (s4a3) and
+  // applies it if it passes; a refused or rejected pass changes nothing and the next one starts
+  // from the map as it is.
+  void collectMapper() {
+    if (!mapr.running) return;
+    mapWorker.wait();
+    mapr.running = false;
+    const MapperJob& j = mapr.job;
+    const MapperResult& r = mapr.res;
+    static const bool dbg = std::getenv("SFM_MAPPER_DEBUG") != nullptr;
+    const bool say = dbg || (vio && vio->debug());
+    size_t nobs = 0;
+    for (const auto& o : j.obs) nobs += o.size();
+    if (say)
+      std::printf("mapper: pass %d at kf %d (collected at kf %zu, frame %d): %zu kf, %zu points, %zu obs; revisit %d "
+                  "unassociated / %d associated -> %s",
+                  mapr.passes, j.ks, kfs.size() - 1, frameIdx, j.kfs.size(), j.X.size(), nobs, r.revisit.unassociated,
+                  r.revisit.associated, r.refused ? "REFUSED" : (r.revisit.refuse ? "forced (SFM_S4A_FORCE)" : "eligible"));
+    if (vio->status().withdrawals != mapr.claim || !vio->metric()) {
+      mapr.discarded++;
+      if (say) std::printf(" -> DISCARDED: posted under a Metric claim since withdrawn [%.0f ms]\n", r.ms);
+      return;
+    }
+    if (grossContradiction()) {
+      mapr.discarded++;
+      if (say) std::printf(" -> discarded: gross contradiction open [%.0f ms]\n", r.ms);
+      return;
+    }
+    if (r.refused) {
+      mapr.refused++;
+      mapr.lastHold = r.revisit.unassociated;
+      mapr.pending = false;
+      if (say) std::printf(" [%.0f ms]\n", r.ms);
+      setOwner(false, "pass refused by the revisit detector");
+      return;
+    }
+    mapr.lastHold = 0;
+    // Under an open contradiction the bound is the ordinary one (reviewer (d)): a gross change
+    // is rejected, which returns ownership to Vio.
+    MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply, mapperScaleBound(), &mapr.lastApplied);
+    // A change over 3% needs the next pass (more keyframes, same map) to agree within 1%.
+    std::string confirm;
+    bool disagree = false;
+    if (g.pass && g.needsConfirm) {
+      char buf[160];
+      if (mapr.pending && std::abs(g.scale - mapr.pendingScale) <= 0.01) {
+        mapr.confirmations++;
+        mapr.pending = false;
+        std::snprintf(buf, sizeof buf, " (confirms the pending %+.2f%%)", 100 * (mapr.pendingScale - 1));
+        confirm = buf;
+      } else {
+        disagree = mapr.pending;
+        if (disagree) mapr.disagreements++;
+        std::snprintf(buf, sizeof buf, "scale change %+.2f%% over 3%%: held for confirmation%s", 100 * (g.scale - 1),
+                      mapr.pending ? " (disagrees with the pending one; replaces it)" : "");
+        mapr.pending = true;
+        mapr.pendingScale = g.scale;
+        mapr.awaiting++;
+        g.pass = false;
+        g.reason = buf;
+      }
+    } else if (g.pass) {
+      mapr.pending = false;
+    }
+    if (say && std::getenv("SFM_MAPPER_TILT"))
+      std::printf(" [tilt vector: vertical -> (%+.4f, %+.4f) deg in x, y]", g.tiltAxis[0] * 180 / CV_PI,
+                  g.tiltAxis[1] * 180 / CV_PI);
+    if (say)
+      std::printf("; links %d (%d dropped); cost %.1f -> %.1f in %d it; inliers %.2f%% -> %.2f%%; centres: scale %+.3f%%, "
+                  "tilt %.3f deg, worst neighbour move %.1f mm (limit %.1f) / %.3f deg; %zu outlier obs (limit %.0f) [%.0f ms] -> %s%s\n",
+                  r.links, r.linksDropped, r.initialCost, r.finalCost, r.iterations, 100 * r.inlierBefore,
+                  100 * r.inlierAfter, 100 * (g.scale - 1), g.tiltDeg, 1e3 * g.worstMoveM, 1e3 * g.worstMoveLimitM,
+                  g.worstTurnDeg, r.outliers.size(), g.outlierLimit, r.ms, g.pass ? "applied" : mapr.pending && g.needsConfirm ? "PENDING: " : "REJECTED: ",
+                  g.pass ? confirm.c_str() : g.reason.c_str());
+    if (!g.pass) {
+      if (!(g.needsConfirm && mapr.pending)) {
+        mapr.rejected++;
+        mapr.pending = false;
+        mapr.reasons.push_back("kf " + std::to_string(j.ks) + ": " + g.reason);
+        setOwner(false, "pass rejected at the gate");
+      } else if (disagree) {
+        setOwner(false, "confirmation pair disagrees");
+      }  // a first-of-pair waiting for confirmation does not switch
+      return;
+    }
+    applyMapper(say);
+    mapr.lastApplied.valid = true;
+    mapr.lastApplied.outliers = r.outliers.size();
+    mapr.lastApplied.obs = g.obs;
+    mapr.lastApplied.inlierAfter = r.inlierAfter;
+    setOwner(true, "pass applied");
+  }
+
+  // Who corrects the map's scale and gravity (reviewer R8): Vio's refinements until a pass is
+  // applied, the mapper from then on, Vio again from any refusal (the revisit detector, the gate,
+  // a disagreeing confirmation pair) or a withdrawal. Every switch is logged with its cause and
+  // the scale and gravity of the moment (mapper on only).
+  void setOwner(bool mapper, const char* why) {
+    if (mapr.ownerMapper == mapper) return;
+    mapr.ownerMapper = mapper;
+    mapr.switches++;
+    vio->setMapperOwns(mapper);
+    const cv::Vec3d g = vio->gravity();
+    const double tilt = std::acos(std::max(-1.0, std::min(1.0, -g[2] / cv::norm(g)))) * 180 / CV_PI;
+    const InertialStatus st = vio->status();
+    std::printf("mapper: owner -> %s at kf %zu (frame %d): %s; map scale total %.5f, last IMU check x%.4f (sigma %.2f%%), "
+                "claim sigma %.2f%%, gravity %.3f deg from -z\n",
+                mapper ? "mapper" : "Vio", kfs.size() - 1, frameIdx, why, scaleTotal, st.checkScale, 100 * st.checkSigma,
+                100 * vio->scaleSigma(), tilt);
+  }
+
+  // Applies a gated pass (mapper.hpp, applyMapperResult) to the map, the inertial states, the
+  // dense results and the live pose.
+  void applyMapper(bool say) {
+    // The window bundle adjustment's job holds poses from before the apply: collected first.
+    // (The scanner collects at keyframe insertion, after it; the fuzz collects anywhere.)
+    while (be.pending) finishBackend();
+    // The map was transformed while the pass ran (a refinement by Vio, or the test scale error):
+    // the job and the result move with it, with the operations transformMap used, so that the
+    // job's copies of untouched keyframes and points stay bitwise equal to the map's.
+    for (const Vio::Transform& T : mapr.since) {
+      const cv::Matx33d Rt = T.R.t(), sR = T.R * T.s;
+      auto move = [&](Pose& P) {
+        P.R = P.R * Rt;
+        P.t *= T.s;
+      };
+      for (MapperJob::Kf& k : mapr.job.kfs) {
+        move(k.pose);
+        k.v = sR * k.v;
+      }
+      for (cv::Vec3d& X : mapr.job.X) X = T.s * (T.R * X);
+      mapr.job.gravity = T.R * mapr.job.gravity;
+      for (Pose& P : mapr.res.poses) move(P);
+      for (cv::Vec3d& v : mapr.res.v) v = sR * v;
+      for (cv::Vec3d& X : mapr.res.X) X = T.s * (T.R * X);
+      mapr.res.gravity = T.R * mapr.res.gravity;
+    }
+    if (say && !mapr.since.empty())
+      std::printf("mapper: %zu map transform(s) while the pass ran: job and result moved with the map\n", mapr.since.size());
+    mapr.since.clear();
+    Vio& V = *vio;
+    const MapperJob& j = mapr.job;
+    const MapperResult& r = mapr.res;
+    const int n = (int)kfs.size();
+    MapperMap m;
+    m.poses.resize(n);
+    m.v.resize(n);
+    m.bg.resize(n);
+    m.ba.resize(n);
+    for (int k = 0; k < n; k++) {
+      m.poses[k] = kfs[k].pose;
+      m.v[k] = V.kf[k].v;
+      m.bg[k] = V.kf[k].bg;
+      m.ba[k] = V.kf[k].ba;
+    }
+    m.X.resize(pts.size());
+    m.refKf.assign(pts.size(), -1);
+    for (size_t p = 0; p < pts.size(); p++) {
+      m.X[p] = pts[p].X;
+      for (const Obs& o : pts[p].obs)
+        if (o.kf <= j.ks) m.refKf[p] = std::max(m.refKf[p], o.kf);
+    }
+    // Invariant (2): the live pose relative to the newest keyframe, before.
+    const Pose& kn = kfs[n - 1].pose;
+    const cv::Matx33d relR0 = curPose.R * kn.R.t();
+    const cv::Vec3d relT0 = curPose.t - relR0 * kn.t;
+    const MapperApplied a = applyMapperResult(j, r, &m);
+    const Sim3& D = a.deltaKs;
+    int removed = 0, nowBad = 0;
+    {
+      std::lock_guard<std::mutex> lk(mapMu);
+      for (int k = 0; k < n; k++) {
+        kfs[k].pose = m.poses[k];
+        // Dense points stay as merged (in the keyframe's coordinates): the keyframe's scale f
+        // carries the change into its chunk's model matrix, as transformMap does.
+        const double f = a.denseScale[k];
+        if (f != 1.0) {
+          kfs[k].f *= f;
+          if (!kfs[k].zgrid.empty()) kfs[k].zgrid *= f;
+          denseF[k] *= f;
+        }
+      }
+      for (size_t p = 0; p < pts.size(); p++) pts[p].X = m.X[p];
+      // Observations the pass found to be outliers.
+      for (const auto& o : r.outliers) {
+        MapPoint& mp = pts[j.pointId[o.first]];
+        const size_t before = mp.obs.size();
+        mp.obs.erase(std::remove_if(mp.obs.begin(), mp.obs.end(), [&](const Obs& q) { return q.kf == o.second; }),
+                     mp.obs.end());
+        removed += (int)(before - mp.obs.size());
+        if (mp.obs.size() < 2 && !mp.bad) {
+          mp.bad = true;
+          nowBad++;
+        }
+      }
+      // Un-merges: the flagged observations of a point that did not fit leave it for a new one.
+      for (const MapperResult::Split& sp : r.splits) {
+        if (sp.kfs.empty()) continue;
+        const int pid = j.pointId[sp.point];
+        const int nid = (int)pts.size();
+        pts.emplace_back();
+        MapPoint &mp = pts[pid], &np = pts[nid];
+        np.X = mp.X;
+        np.bgr = mp.bgr;
+        size_t keep = 0;
+        for (size_t i = 0; i < mp.obs.size(); i++) {
+          const Obs o = mp.obs[i];
+          if (std::find(sp.kfs.begin(), sp.kfs.end(), o.kf) != sp.kfs.end()) {
+            np.obs.push_back(o);
+            for (int& q : kfs[o.kf].mps)
+              if (q == pid) q = nid;
+          } else {
+            mp.obs[keep++] = o;
+          }
+        }
+        mp.obs.resize(keep);
+        // Live tracks follow the newer visit.
+        const int newest = np.obs.empty() ? -1 : np.obs.back().kf;
+        for (Track& t : tracks)
+          if (t.mp == pid && t.kf >= newest) t.mp = nid;
+        mapr.unmerged++;
+      }
+      mapEpoch++;  // the map's transform count (Snapshot::mapEpoch), once per applied pass
+      mapr.relocSinceApply = false;
+      metricMap = true;
+      up = -r.gravity * (1.0 / cv::norm(r.gravity));
+      std::lock_guard<std::mutex> lk2(liveMu);
+      livePose = D.apply(livePose);
+    }
+    for (int k = 0; k < n; k++) {
+      V.kf[k].v = m.v[k];
+      V.kf[k].bg = m.bg[k];
+      V.kf[k].ba = m.ba[k];
+    }
+    V.relinearize(0, n - 1);
+    mapr.applied++;
+    V.mapperApplied(D.s, D.R, D.t, r.gravity);
+    curPose = D.apply(curPose);
+    prevPose = D.apply(prevPose);
+    pred.P = D.apply(pred.P);
+    lastKfCenter = D.apply(lastKfCenter);
+    const Pose& kn1 = kfs[n - 1].pose;
+    const cv::Matx33d relR1 = curPose.R * kn1.R.t();
+    const cv::Vec3d relT1 = curPose.t - relR1 * kn1.t;
+    cv::Vec3d rv;
+    cv::Rodrigues(cv::Matx33d(relR1 * relR0.t()), rv);
+    const double dT = cv::norm(relT1 - D.s * relT0), dR = cv::norm(rv);
+    mapr.maxLiveT = std::max(mapr.maxLiveT, dT);
+    mapr.maxLiveR = std::max(mapr.maxLiveR, dR);
+    markDirty(true);
+    if (say)
+      std::printf("mapper: applied pass at kf %d (epoch %llu): keyframes %d mapper / %d delta / %d kept / %d after; points "
+                  "%d mapper / %d delta / %d kept / %d moved; %d cross-visit obs on %d points, %zu un-merged; %d outlier "
+                  "obs removed (%d points now bad); live pose "
+                  "relative to the newest keyframe moved %.2g / %.2g rad beyond Delta_ks's scale\n",
+                  j.ks, (unsigned long long)mapEpoch, a.kfMapper, a.kfDelta, a.kfKept, a.kfAfter, a.ptMapper,
+                  a.ptDelta, a.ptKept, a.ptMoved, r.crossVisitObs, r.crossVisitPoints, r.splits.size(), removed, nowBad,
+                  dT, dR);
   }
 
   // ------------------------------------------------------------------ relocalisation
@@ -1454,6 +1895,7 @@ struct Scanner::Impl {
     }
     state = State::Tracking;
     framesSinceKf = 0;
+    mapr.relocSinceApply = true;  // the mapper's result gate is wide until the next applied pass
     onTracked();
     return true;
   }
@@ -1479,7 +1921,7 @@ struct Scanner::Impl {
     job->collectAt = frameIdx + kDenseFrames;
     {
       std::lock_guard<std::mutex> lk(mapMu);
-      job->scaleThen = scaleTotal;
+      job->scaleThen = denseF[id];
       const Keyframe& kf = kfs[id];
       std::vector<double> zs;
       for (int m : kf.mps) {
@@ -1558,7 +2000,8 @@ struct Scanner::Impl {
         std::lock_guard<std::mutex> lk(mapMu);
         if (job->ok) {
           cv::Mat xyz = job->xyz;
-          if (scaleTotal != job->scaleThen) xyz *= scaleTotal / job->scaleThen;  // rescaled meanwhile
+          const double f = denseF[job->id];
+          if (f != job->scaleThen) xyz *= f / job->scaleThen;  // rescaled meanwhile
           integrateDense(job->id, xyz);
         }
         // Keyframes far enough behind are never paired again.
@@ -1929,7 +2372,11 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
   }
   m.prevMean = mean;
   const std::vector<cv::Mat>& kltPyr = gainPyr.empty() ? pyr : gainPyr;
+  // Fuzz: the mapper collected at a random frame, before or after the back end's collection.
+  const unsigned fuzzDraw = m.mapr.fuzz && m.mapr.running ? (unsigned)(m.mapr.rng() % 16) : 99u;
+  if (fuzzDraw == 0) m.fuzzCollect();
   if (m.be.pending && m.frameIdx >= m.be.collectAt) m.finishBackend();
+  if (fuzzDraw == 1) m.fuzzCollect();
   m.collectDense(false);
   m.predictFrame();
 
@@ -1980,6 +2427,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
                                                       : PoseSource::None;
     if (m.haveLive) f.pose = m.livePose;
     f.metric = m.vio && m.vio->metric();
+    f.mapEpoch = m.mapEpoch;
     if (m.vio) {
       m.istat = m.vio->status();
       m.istat.state = m.vio->state();
@@ -1989,6 +2437,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
       m.istat.td = m.vio->td();
       m.istat.gyroBias = m.vio->gyroBias();
       m.istat.windowGravity = m.vio->metric() ? m.vio->navigationGravity() : cv::Vec3d(0, 0, 0);
+      m.mapperStatus(&m.istat);
     }
   }
   m.aInertial = m.vio ? (int)m.vio->state() : 0;
@@ -2020,6 +2469,25 @@ void Scanner::finish() {
   {
     std::lock_guard<std::mutex> lk(d->trackMu);
     while (d->be.pending) d->finishBackend();
+    // The global mapper: the pass in flight, then one last pass over every keyframe.
+    if (d->mapr.enabled) {
+      d->collectMapper();
+      if (d->vio && d->vio->metric() && (int)d->kfs.size() - 1 > d->mapr.lastKs) {
+        d->postMapper((int)d->kfs.size() - 1);
+        d->collectMapper();
+      }
+      std::lock_guard<std::mutex> lk2(d->liveMu);
+      d->mapperStatus(&d->istat);
+      d->lastFrame.mapEpoch = d->mapEpoch;
+      if (d->vio && std::getenv("SFM_MAPPER_DEBUG"))
+        std::printf("mapper: %d passes, %d applied, %d rejected, %d refused; live pose against the newest keyframe moved "
+                    "at most %.2g / %.2g rad by an apply; %d un-merged points; fuzz: %d skipped, %d collected at random frames; "
+                    "rolling-shutter readout %.2f ms; scale changes over 3%%: %d held, %d confirmed, %d disagreements; "
+                    "%d owner switches; %d discarded (withdrawal or gross contradiction)\n",
+                    d->mapr.passes, d->mapr.applied, d->mapr.rejected, d->mapr.refused, d->mapr.maxLiveT, d->mapr.maxLiveR,
+                    d->mapr.unmerged, d->mapr.skipped, d->mapr.fuzzCollects, 1e3 * d->cfg.readoutS,
+                    d->mapr.awaiting, d->mapr.confirmations, d->mapr.disagreements, d->mapr.switches, d->mapr.discarded);
+    }
     // From here the dense worker merges each result as it is ready (denseLoop); this takes those
     // already done.
     d->finished = true;
@@ -2126,6 +2594,11 @@ std::string describe(const InertialStatus& s) {
   if (s.withdrawals)
     add(" | Metric withdrawn %d time%s (last: the IMU said x%.3f)", s.withdrawals, s.withdrawals > 1 ? "s" : "",
         s.withdrawnScale);
+  if (s.mapperOn) {
+    add(" | mapper: %d passes, %d applied (epoch %llu), %d rejected, %d refused", s.mapperPasses, s.mapperApplied,
+        (unsigned long long)s.mapEpoch, s.mapperRejected, s.mapperRefused);
+    if (s.mapperHold > 0) add(", HELD by %d unassociated revisit pairs", s.mapperHold);
+  }
   if (s.leverArmFitted)
     add(" | lever arm fitted (%.1f %.1f %.1f) cm, sigma (%.1f %.1f %.1f)", 100 * s.leverArm[0], 100 * s.leverArm[1],
         100 * s.leverArm[2], 100 * s.leverArmSigma[0], 100 * s.leverArmSigma[1], 100 * s.leverArmSigma[2]);
@@ -2187,6 +2660,47 @@ void Scanner::testTransform(double s, const cv::Matx33d& R) {
     d->transformMap(T);
   }
   waitIdle();
+}
+
+bool Scanner::testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t,
+                              const std::vector<std::pair<double, cv::Matx33d>>& inFlight) {
+  if (!d->vio || d->kfs.size() < 3) return false;
+  {
+    std::lock_guard<std::mutex> lk(d->trackMu);
+    Impl& m = *d;
+    m.collectMapper();
+    m.copyJob((int)m.kfs.size() - 2);
+    Sim3 S;
+    S.identity = false;
+    S.s = s;
+    S.R = R;
+    S.t = t;
+    MapperResult& r = m.mapr.res;
+    r = MapperResult();
+    r.solved = true;
+    for (const MapperJob::Kf& f : m.mapr.job.kfs) {
+      r.poses.push_back(S.apply(f.pose));
+      r.v.push_back(S.turn(f.v));
+      r.bg.push_back(f.bg);
+      r.ba.push_back(f.ba);
+    }
+    for (const cv::Vec3d& X : m.mapr.job.X) r.X.push_back(S.apply(X));
+    r.gravity = R * m.vio->gravity();
+    // The pass "runs" while the map is transformed (transformMap records them, as it does for a
+    // pass on the worker).
+    m.mapr.since.clear();
+    m.mapr.running = true;
+    for (const auto& T : inFlight) {
+      Vio::Transform VT;
+      VT.s = T.first;
+      VT.R = T.second;
+      m.transformMap(VT);
+    }
+    m.mapr.running = false;
+    m.applyMapper(false);
+  }
+  waitIdle();
+  return true;
 }
 
 std::vector<Scanner::MapObservation> Scanner::mapObservations() const {

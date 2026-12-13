@@ -31,6 +31,7 @@ struct Sequence {
   double td = 0;
   // Lens focus (phone recordings): locked focus distance (1/m) and focal length (mm); 0 unknown.
   double focusDiopters = 0, focalLengthMm = 0;
+  double readoutS = 0;  // rolling-shutter skew (frame_meta.csv rolling_shutter_skew_ns, median); 0: global / unknown
   sfm::ImuConfig noise;  // densities, if the dataset states them
   // Ground truth (EuRoC): world-to-camera pose per frame, world z up.
   std::vector<sfm::Pose> truth;
