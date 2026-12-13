@@ -163,11 +163,12 @@ class Vio {
   // ---- S4a global mapper (mapper.hpp) ----
   // A pass was applied: world coordinates moved by X' = s R X + t after its newest keyframe (the
   // anchor, the velocity fix and the tracked frames move with it; keyframe states are set by
-  // the scanner), and the map's gravity is now g. `passes`: applied passes so far.
-  void mapperApplied(double s, const cv::Matx33d& R, const cv::Vec3d& t, const cv::Vec3d& g, int passes);
-  // The mapper's last pass was refused (unassociated revisits): while held, refinements correct
-  // scale and gravity again as without the mapper.
-  void setMapperHeld(bool held) { mapperHeld_ = held; }
+  // the scanner), and the map's gravity is now g.
+  void mapperApplied(double s, const cv::Matx33d& R, const cv::Vec3d& t, const cv::Vec3d& g);
+  // Who owns scale and gravity (reviewer R8): the mapper from an applied pass, Vio again from a
+  // refused one (rejected at the gate, a disagreeing confirmation pair, or the revisit detector).
+  void setMapperOwns(bool owns) { mapperOwns_ = owns; }
+  bool mapperOwns() const { return mapperOwns_; }
   // Refinements that currently contradict the Metric claim (0 or 1; see useRefinement).
   int contradictions() const { return contradictions_; }
 
@@ -241,12 +242,12 @@ class Vio {
   // newest keyframe of the first, and its log scale.
   int contradictions_ = 0, contradictFirstB_ = -1;
   int claimB_ = -1;  // newest keyframe of the alignment that made the Metric claim
-  // S4a: global passes applied so far. Once > 0 a refinement no longer transforms the map while
-  // the mapper is not held (it owns scale and gravity then); it monitors, and withdraws the Metric claim only if a
-  // contradiction outlives two further applied passes (contradictPasses_: the count when it
-  // was raised).
-  int mapperPasses_ = 0, contradictPasses_ = 0;
-  bool mapperHeld_ = false;
+  // S4a (reviewer R8): the global mapper owns the map's scale and gravity from an applied pass
+  // until a pass is refused (the scanner's setOwner). While it does, a refinement only monitors:
+  // it neither transforms the map nor withdraws the Metric claim (a contradiction stays counted
+  // and withdraws at the first refinement after ownership returns). While Vio owns, refinement
+  // and withdrawal are the mapper-off code path.
+  bool mapperOwns_ = false;
   double contradictLog_ = 0;
   bool testErrorUsed_ = false;  // ImuConfig::testScaleError applied
 

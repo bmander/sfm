@@ -390,6 +390,8 @@ struct Scanner::Impl {
     MapperOptions opt;
     int passes = 0, refused = 0, rejected = 0, applied = 0, unmerged = 0;
     int lastHold = 0;          // unassociated revisit pairs that held the last pass (0: not held)
+    int claim = 0;             // Vio's withdrawals when the running pass was posted (its claim)
+    int discarded = 0;         // passes that ran across a withdrawal: not judged
     std::vector<std::string> reasons;  // of rejected passes
     double maxLiveT = 0, maxLiveR = 0;  // invariant (2): largest live-pose move against the newest keyframe
     // Fuzz (host, SFM_MAPPER_FUZZ=seed; brief s4a3): collection after a random 1-10 keyframe
@@ -1227,7 +1229,9 @@ struct Scanner::Impl {
       Vio& V = *vio;
       const bool wasMetric = V.metric();
       Vio::Transform T;
-      if (V.finishSolve(&T)) {
+      const bool claimed = V.finishSolve(&T);
+      if (wasMetric && !V.metric() && mapr.enabled) mapperClaimWithdrawn();
+      if (claimed) {
         transformMap(T);
         if (V.debug())
           std::printf("vio: map transform at kf %d frame %d (t %.3f): %s, s %.5f, rotation %.3f deg, scaleTotal %.5f\n", id,
@@ -1442,6 +1446,16 @@ struct Scanner::Impl {
 
   // ------------------------------------------------------------------ global mapper (S4a)
 
+  // Vio withdrew its Metric claim (reviewer R8, 5): a pending first-of-pair is discarded and so is
+  // a pass running now (collectMapper); passes resume once Vio claims Metric again and are judged
+  // against that claim.
+  void mapperClaimWithdrawn() {
+    mapr.pending = false;
+    std::printf("mapper: Metric withdrawn at kf %zu (frame %d): pending pass discarded, passes wait for a new claim\n",
+                kfs.size() - 1, frameIdx);
+    setOwner(false, "Metric withdrawn");
+  }
+
   // Copies keyframes 0..ks and every point with 2+ observations among them, and starts a pass.
   // ks is the keyframe before the newest: the newest one's own back end is still in flight.
   void postMapper(int ks) {
@@ -1450,6 +1464,7 @@ struct Scanner::Impl {
     mapr.opt.huberPx = cfg.baHuberPx;
     mapr.opt.pixelSigma = kViPixelSigma;
     mapr.opt.readoutS = cfg.readoutS;
+    mapr.claim = vio->status().withdrawals;
     mapr.lastKs = ks;
     mapr.insertionsSince = 0;
     if (mapr.fuzz) mapr.collectAfter = 1 + (int)(mapr.rng() % 10);
@@ -1534,6 +1549,11 @@ struct Scanner::Impl {
                   "unassociated / %d associated -> %s",
                   mapr.passes, j.ks, kfs.size() - 1, frameIdx, j.kfs.size(), j.X.size(), nobs, r.revisit.unassociated,
                   r.revisit.associated, r.refused ? "REFUSED" : (r.revisit.refuse ? "forced (SFM_S4A_FORCE)" : "eligible"));
+    if (vio->status().withdrawals != mapr.claim || !vio->metric()) {
+      mapr.discarded++;
+      if (say) std::printf(" -> DISCARDED: posted under a Metric claim since withdrawn [%.0f ms]\n", r.ms);
+      return;
+    }
     if (r.refused) {
       mapr.refused++;
       mapr.lastHold = r.revisit.unassociated;
@@ -1550,6 +1570,7 @@ struct Scanner::Impl {
     MapperGate g = gateMapperResult(j, r, mapr.relocSinceApply || (vio && vio->contradictions() > 0), bound);
     // A change over 3% needs the next pass (more keyframes, same map) to agree within 1%.
     std::string confirm;
+    bool disagree = false;
     if (g.pass && g.needsConfirm) {
       char buf[160];
       if (mapr.pending && std::abs(g.scale - mapr.pendingScale) <= 0.01) {
@@ -1558,7 +1579,8 @@ struct Scanner::Impl {
         std::snprintf(buf, sizeof buf, " (confirms the pending %+.2f%%)", 100 * (mapr.pendingScale - 1));
         confirm = buf;
       } else {
-        if (mapr.pending) mapr.disagreements++;
+        disagree = mapr.pending;
+        if (disagree) mapr.disagreements++;
         std::snprintf(buf, sizeof buf, "scale change %+.2f%% over 3%%: held for confirmation%s", 100 * (g.scale - 1),
                       mapr.pending ? " (disagrees with the pending one; replaces it)" : "");
         mapr.pending = true;
@@ -1582,21 +1604,25 @@ struct Scanner::Impl {
         mapr.rejected++;
         mapr.pending = false;
         mapr.reasons.push_back("kf " + std::to_string(j.ks) + ": " + g.reason);
-      }
+        setOwner(false, "pass rejected at the gate");
+      } else if (disagree) {
+        setOwner(false, "confirmation pair disagrees");
+      }  // a first-of-pair waiting for confirmation does not switch
       return;
     }
     applyMapper(say);
     setOwner(true, "pass applied");
   }
 
-  // Who corrects the map's scale and gravity: Vio's refinements until a pass is applied, the
-  // mapper from then on, Vio again while the mapper is held (a pass refused). Every switch is
-  // logged with the scale and gravity of the moment (mapper on only).
+  // Who corrects the map's scale and gravity (reviewer R8): Vio's refinements until a pass is
+  // applied, the mapper from then on, Vio again from any refusal (the revisit detector, the gate,
+  // a disagreeing confirmation pair) or a withdrawal. Every switch is logged with its cause and
+  // the scale and gravity of the moment (mapper on only).
   void setOwner(bool mapper, const char* why) {
     if (mapr.ownerMapper == mapper) return;
     mapr.ownerMapper = mapper;
     mapr.switches++;
-    vio->setMapperHeld(!mapper);
+    vio->setMapperOwns(mapper);
     const cv::Vec3d g = vio->gravity();
     const double tilt = std::acos(std::max(-1.0, std::min(1.0, -g[2] / cv::norm(g)))) * 180 / CV_PI;
     const InertialStatus st = vio->status();
@@ -1708,7 +1734,7 @@ struct Scanner::Impl {
     }
     V.relinearize(0, n - 1);
     mapr.applied++;
-    V.mapperApplied(D.s, D.R, D.t, r.gravity, mapr.applied);
+    V.mapperApplied(D.s, D.R, D.t, r.gravity);
     curPose = D.apply(curPose);
     prevPose = D.apply(prevPose);
     pred.P = D.apply(pred.P);
@@ -2401,10 +2427,10 @@ void Scanner::finish() {
         std::printf("mapper: %d passes, %d applied, %d rejected, %d refused; live pose against the newest keyframe moved "
                     "at most %.2g / %.2g rad by an apply; %d un-merged points; fuzz: %d skipped, %d collected at random frames; "
                     "rolling-shutter readout %.2f ms; scale changes over 3%%: %d held, %d confirmed, %d disagreements; "
-                    "%d owner switches\n",
+                    "%d owner switches; %d discarded by a withdrawal\n",
                     d->mapr.passes, d->mapr.applied, d->mapr.rejected, d->mapr.refused, d->mapr.maxLiveT, d->mapr.maxLiveR,
                     d->mapr.unmerged, d->mapr.skipped, d->mapr.fuzzCollects, 1e3 * d->cfg.readoutS,
-                    d->mapr.awaiting, d->mapr.confirmations, d->mapr.disagreements, d->mapr.switches);
+                    d->mapr.awaiting, d->mapr.confirmations, d->mapr.disagreements, d->mapr.switches, d->mapr.discarded);
     }
     // From here the dense worker merges each result as it is ready (denseLoop); this takes those
     // already done.
