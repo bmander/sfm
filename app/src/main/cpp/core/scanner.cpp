@@ -391,6 +391,7 @@ struct Scanner::Impl {
     int passes = 0, refused = 0, rejected = 0, applied = 0, unmerged = 0;
     int lastHold = 0;          // unassociated revisit pairs that held the last pass (0: not held)
     int claim = 0;             // Vio's withdrawals when the running pass was posted (its claim)
+    std::vector<Vio::Transform> since;  // map transforms (transformMap) while the pass ran
     int discarded = 0;         // passes that ran across a withdrawal: not judged
     std::vector<std::string> reasons;  // of rejected passes
     double maxLiveT = 0, maxLiveR = 0;  // invariant (2): largest live-pose move against the newest keyframe
@@ -1277,6 +1278,7 @@ struct Scanner::Impl {
       scaleTotal *= T.s;
       for (double& f : denseF) f *= T.s;
       mapEpoch++;
+      if (mapr.running) mapr.since.push_back(T);  // the pass's job and result follow at collection
       metricMap = true;
       up = -g * (1.0 / cv::norm(g));
       // Within mapMu (lock order mapMu, then liveMu, as in buildSnapshot): a snapshot never
@@ -1477,6 +1479,7 @@ struct Scanner::Impl {
     mapr.opt.pixelSigma = kViPixelSigma;
     mapr.opt.readoutS = cfg.readoutS;
     mapr.claim = vio->status().withdrawals;
+    mapr.since.clear();
     mapr.lastKs = ks;
     mapr.insertionsSince = 0;
     if (mapr.fuzz) mapr.collectAfter = 1 + (int)(mapr.rng() % 10);
@@ -1648,6 +1651,29 @@ struct Scanner::Impl {
     // The window bundle adjustment's job holds poses from before the apply: collected first.
     // (The scanner collects at keyframe insertion, after it; the fuzz collects anywhere.)
     while (be.pending) finishBackend();
+    // The map was transformed while the pass ran (a refinement by Vio, or the test scale error):
+    // the job and the result move with it, with the operations transformMap used, so that the
+    // job's copies of untouched keyframes and points stay bitwise equal to the map's.
+    for (const Vio::Transform& T : mapr.since) {
+      const cv::Matx33d Rt = T.R.t(), sR = T.R * T.s;
+      auto move = [&](Pose& P) {
+        P.R = P.R * Rt;
+        P.t *= T.s;
+      };
+      for (MapperJob::Kf& k : mapr.job.kfs) {
+        move(k.pose);
+        k.v = sR * k.v;
+      }
+      for (cv::Vec3d& X : mapr.job.X) X = T.s * (T.R * X);
+      mapr.job.gravity = T.R * mapr.job.gravity;
+      for (Pose& P : mapr.res.poses) move(P);
+      for (cv::Vec3d& v : mapr.res.v) v = sR * v;
+      for (cv::Vec3d& X : mapr.res.X) X = T.s * (T.R * X);
+      mapr.res.gravity = T.R * mapr.res.gravity;
+    }
+    if (say && !mapr.since.empty())
+      std::printf("mapper: %zu map transform(s) while the pass ran: job and result moved with the map\n", mapr.since.size());
+    mapr.since.clear();
     Vio& V = *vio;
     const MapperJob& j = mapr.job;
     const MapperResult& r = mapr.res;
