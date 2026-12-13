@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <unordered_set>
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -281,6 +282,141 @@ void orthoViews(const sfm::Snapshot& snap, const std::vector<cv::Vec3d>& path, c
                 cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
     cv::imwrite(prefix + (view == 0 ? "_top.png" : "_side.png"), img);
   }
+}
+
+namespace {
+
+cv::Vec3d axisZ(const sfm::Pose& P) { return cv::Vec3d(P.R(2, 0), P.R(2, 1), P.R(2, 2)); }
+
+// Motion from keyframe i to j in i's camera axes: rotation R_i_j and translation.
+void relMotion(const sfm::Pose& Pi, const sfm::Pose& Pj, double scale, cv::Matx33d& R, cv::Vec3d& t) {
+  R = Pi.R * Pj.R.t();
+  t = scale * (Pi.R * (Pj.center() - Pi.center()));
+}
+
+}  // namespace
+
+RpeStats rpe(const std::vector<double>& t, const std::vector<sfm::Pose>& est, const std::vector<sfm::Pose>& gt,
+             double scale, double window) {
+  RpeStats r;
+  std::vector<double> tp, rd;
+  const size_t n = std::min(t.size(), std::min(est.size(), gt.size()));
+  size_t j = 0;
+  for (size_t i = 0; i < n; i++) {
+    j = std::max(j, i + 1);
+    while (j < n && t[j] < t[i] + window) j++;
+    if (j >= n) break;
+    double path = 0;
+    for (size_t k = i; k < j; k++) path += cv::norm(gt[k + 1].center() - gt[k].center());
+    if (path < 0.05) continue;
+    cv::Matx33d Re, Rg;
+    cv::Vec3d te, tg;
+    relMotion(est[i], est[j], scale, Re, te);
+    relMotion(gt[i], gt[j], 1.0, Rg, tg);
+    tp.push_back(100 * cv::norm(te - tg) / path);
+    rd.push_back(synth::angleDeg(Rg.t() * Re));
+  }
+  r.n = (int)tp.size();
+  if (r.n) {
+    double a = 0, b = 0;
+    for (double x : tp) a += x;
+    for (double x : rd) b += x;
+    r.meanPct = a / r.n;
+    r.meanDeg = b / r.n;
+    r.p90Pct = pct(tp, 0.9);
+    r.p90Deg = pct(rd, 0.9);
+  }
+  return r;
+}
+
+PairErr pairError(const std::vector<std::pair<int, int>>& pairs, const std::vector<sfm::Pose>& est,
+                  const std::vector<sfm::Pose>& gt, double scale) {
+  PairErr r;
+  std::vector<double> cm, deg;
+  for (const auto& p : pairs) {
+    cv::Matx33d Re, Rg;
+    cv::Vec3d te, tg;
+    relMotion(est[p.first], est[p.second], scale, Re, te);
+    relMotion(gt[p.first], gt[p.second], 1.0, Rg, tg);
+    cm.push_back(100 * cv::norm(te - tg));
+    deg.push_back(synth::angleDeg(Rg.t() * Re));
+  }
+  r.n = (int)cm.size();
+  if (r.n) {
+    r.medCm = pct(cm, 0.5);
+    r.p90Cm = pct(cm, 0.9);
+    r.medDeg = pct(deg, 0.5);
+    r.p90Deg = pct(deg, 0.9);
+  }
+  return r;
+}
+
+std::vector<char> revisitKeyframes(const std::vector<double>& t, const std::vector<sfm::Pose>& P, double gapS,
+                                   double maxDist, double maxDeg, int* stretches,
+                                   std::vector<std::pair<int, int>>* pairs) {
+  const size_t n = std::min(t.size(), P.size());
+  std::vector<char> rev(n, 0);
+  const double c = std::cos(maxDeg * CV_PI / 180);
+  std::vector<cv::Vec3d> C(n), F(n);
+  for (size_t i = 0; i < n; i++) {
+    C[i] = P[i].center();
+    F[i] = axisZ(P[i]);
+  }
+  int runs = 0;
+  for (size_t i = 0; i < n; i++) {
+    for (size_t j = 0; j < i && t[j] < t[i] - gapS; j++)
+      if (cv::norm(C[i] - C[j]) < maxDist && F[i].dot(F[j]) > c) {
+        rev[i] = 1;
+        if (!pairs) break;
+        pairs->push_back({(int)j, (int)i});
+      }
+    if (rev[i] && (i == 0 || !rev[i - 1])) runs++;
+  }
+  if (stretches) *stretches = runs;
+  return rev;
+}
+
+Reobs reobservation(const std::vector<double>& kfT, const std::vector<std::vector<int>>& pointKfs, double ageS,
+                    const std::vector<char>* subset) {
+  Reobs r;
+  std::vector<int> spans;
+  for (const auto& ks : pointKfs) {
+    if (ks.empty()) continue;
+    const int k0 = *std::min_element(ks.begin(), ks.end()), k1 = *std::max_element(ks.begin(), ks.end());
+    spans.push_back(k1 - k0);
+    if (k1 - k0 > r.maxSpanKf) r.maxSpanKf = k1 - k0;
+    if (k0 < 0 || k1 >= (int)kfT.size()) continue;
+    r.maxSpanS = std::max(r.maxSpanS, kfT[k1] - kfT[k0]);
+    for (int k : ks) {
+      const bool old = kfT[k] - kfT[k0] > ageS;
+      r.obs++;
+      r.oldObs += old;
+      if (subset && k < (int)subset->size() && (*subset)[k]) {
+        r.subsetObs++;
+        r.subsetOld += old;
+      }
+    }
+  }
+  r.rate = r.obs ? (double)r.oldObs / r.obs : 0;
+  if (subset) r.subsetRate = r.subsetObs ? (double)r.subsetOld / r.subsetObs : 0;
+  if (!spans.empty()) {
+    std::sort(spans.begin(), spans.end());
+    auto q = [&](double f) { return spans[(size_t)(f * (spans.size() - 1))]; };
+    r.spanP50 = q(0.5);
+    r.spanP90 = q(0.9);
+    r.spanP99 = q(0.99);
+  }
+  return r;
+}
+
+double pointsPerVoxel(const std::vector<cv::Vec3d>& pts, double voxel) {
+  std::unordered_set<uint64_t> occ;
+  for (const cv::Vec3d& p : pts) {
+    const int64_t a = (int64_t)std::floor(p[0] / voxel), b = (int64_t)std::floor(p[1] / voxel),
+                  c = (int64_t)std::floor(p[2] / voxel);
+    occ.insert(((uint64_t)(a & 0x1fffff) << 42) | ((uint64_t)(b & 0x1fffff) << 21) | (uint64_t)(c & 0x1fffff));
+  }
+  return occ.empty() ? 0 : (double)pts.size() / occ.size();
 }
 
 bool writeTum(const std::string& path, const std::vector<std::pair<double, sfm::Pose>>& poses) {

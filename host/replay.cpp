@@ -49,6 +49,7 @@
 #include "calba.hpp"
 #include "dataset.hpp"
 #include "replay_hooks.hpp"
+#include "mapdump_scan.hpp"
 
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -163,6 +164,18 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
       q.K.fx *= fs;
       q.K.fy *= fs;
       std::printf("focal length scaled by %.4f (SFM_FOCAL_SCALE)\n", fs);
+    }
+  }
+  // SFM_PP_SHIFT=D or DX,DY moves the principal point the scanner is given by that many pixels
+  // (D: both cx and cy), for intrinsics-sensitivity ensembles; the frames are unchanged.
+  if (const char* e = std::getenv("SFM_PP_SHIFT")) {
+    double dx = 0, dy = 0;
+    const int n = std::sscanf(e, "%lf,%lf", &dx, &dy);
+    if (n == 1) dy = dx;
+    if (n >= 1 && std::abs(dx) < 50 && std::abs(dy) < 50) {
+      q.K.cx += dx;
+      q.K.cy += dy;
+      std::printf("principal point moved by (%+.3f, %+.3f) px (SFM_PP_SHIFT)\n", dx, dy);
     }
   }
   const double t0 = q.frameT[idx.front()], t1 = q.frameT[idx.back()];
@@ -457,6 +470,15 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
                   sl > 0 ? std::sqrt(sf / sl) : 0.0);
     }
   }
+  // SFM_DUMPMAP=PATH: the final map, keyframe states and raw IMU for mapstats / sfm_vitime.
+  mapdump::dumpIfAsked(q.name, [&] {
+    return mapdump::fromScanner(scanner, cfg, q.K, q.size, q.name, q.imu.gyro, q.imu.accel, [&](int j, sfm::Pose* P) {
+      const auto it = frameOf.find(j);
+      if (it == frameOf.end() || q.hasTruth.empty() || !q.hasTruth[it->second]) return false;
+      *P = q.truth[it->second];
+      return true;
+    });
+  });
   if (levelN[0] + levelN[1] + levelN[2] + levelN[3] > 0) {
     std::printf("live level by quarter of the frames, mean deg (up error of the map's level | of the window's gravity | "
                 "between them), true up from %s:", q.hasTruth.empty() ? "the gravity sensor" : "ground truth");

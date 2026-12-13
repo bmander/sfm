@@ -22,7 +22,7 @@ target_link_libraries(sfm_core PUBLIC sfm_inertial ${OpenCV_LIBS})
 target_compile_options(sfm_core PRIVATE -Wall -Wextra)
 
 add_executable(sfm_host main.cpp synth.cpp trajectory.cpp imusim.cpp eval.cpp scenario.cpp selfcheck.cpp
-               suite.cpp replay.cpp vicheck.cpp measure.cpp calba.cpp)
+               suite.cpp replay.cpp vicheck.cpp measure.cpp calba.cpp mapdump.cpp mapdump_scan.cpp mapstats.cpp)
 target_link_libraries(sfm_host PRIVATE sfm_core)
 target_compile_options(sfm_host PRIVATE -Wall -Wextra)
 
@@ -30,7 +30,7 @@ target_compile_options(sfm_host PRIVATE -Wall -Wextra)
 # and its synthetic tests: build/<dir>/sfm_inertial_test. Uses the vendored Eigen headers.
 set(EIGEN_DIR ${CMAKE_CURRENT_LIST_DIR}/../app/src/main/cpp/third_party/eigen)
 add_library(sfm_inertial STATIC ${CORE}/imu.cpp ${CORE}/vi_factors.cpp ${CORE}/vi_init.cpp
-            ${CORE}/vi_time_offset.cpp ${CORE}/vi_ba.cpp)
+            ${CORE}/vi_time_offset.cpp ${CORE}/vi_ba.cpp ${CORE}/vi_ba_sparse.cpp)
 target_include_directories(sfm_inertial PUBLIC ${CORE})
 target_include_directories(sfm_inertial SYSTEM PUBLIC ${EIGEN_DIR})
 target_compile_definitions(sfm_inertial PUBLIC EIGEN_MPL2_ONLY)
@@ -40,3 +40,19 @@ target_compile_options(sfm_inertial PRIVATE -Wall -Wextra)
 add_executable(sfm_inertial_test test_inertial.cpp)
 target_link_libraries(sfm_inertial_test PRIVATE sfm_inertial)
 target_compile_options(sfm_inertial_test PRIVATE -Wall -Wextra)
+
+# Timing tool for the visual-inertial bundle adjustments on a map dump (S0 of the streaming
+# whole-scene design): build/<dir>/sfm_vitime DUMP. Links its own copy of the inertial library
+# compiled with SFM_VIBA_PROFILE, which turns on the per-phase timers in vi_ba.cpp and
+# vi_ba_sparse.cpp (vi_ba_profile.hpp); every other target compiles them to nothing.
+add_library(sfm_inertial_prof STATIC ${CORE}/imu.cpp ${CORE}/vi_factors.cpp ${CORE}/vi_ba.cpp
+            ${CORE}/vi_ba_sparse.cpp)
+target_include_directories(sfm_inertial_prof PUBLIC ${CORE})
+target_include_directories(sfm_inertial_prof SYSTEM PUBLIC ${EIGEN_DIR})
+target_compile_definitions(sfm_inertial_prof PUBLIC EIGEN_MPL2_ONLY SFM_VIBA_PROFILE)
+target_link_libraries(sfm_inertial_prof PUBLIC ${OpenCV_LIBS})
+target_compile_options(sfm_inertial_prof PRIVATE -Wall -Wextra)
+
+add_executable(sfm_vitime vitime.cpp mapdump.cpp)
+target_link_libraries(sfm_vitime PRIVATE sfm_inertial_prof)
+target_compile_options(sfm_vitime PRIVATE -Wall -Wextra)

@@ -1,7 +1,10 @@
 // The scenario suite: a fixed list of synthetic runs, a compact table, and a non-zero exit when a
 // threshold is missed.
 //
-//   sfm_host suite [--cache DIR] [-j N] [--only NAME,NAME...] [--out DIR] [--list]
+//   sfm_host suite [--cache DIR] [-j N] [--only NAME,NAME...] [--out DIR] [--list] [--group room]
+//
+// --group room runs the room-scale scenarios instead (S0 of the streaming whole-scene design):
+// a separate list and table that gates nothing (exit 0); the default list is unchanged.
 //
 // Visual thresholds always apply: they guard today's visual-only accuracy. Inertial thresholds
 // apply once VIO is live, i.e. as soon as any scenario reaches InertialState::Metric; from then on
@@ -199,12 +202,126 @@ std::vector<Entry> scenarios() {
   return v;
 }
 
+// Room-scale scenarios (synth::makeRoomScene): measurement only, no thresholds yet. The current
+// system is expected to do poorly on some; their numbers are the baseline later stages beat.
+std::vector<Entry> roomScenarios() {
+  std::vector<Entry> v;
+  auto room = [&](const char* name, Profile p, double dur, int scene, const char* what) {
+    Spec s = base(name, p);
+    s.scene = scene;
+    s.motion.duration = dur;
+    v.push_back({s, Thresholds(), what});
+    return &v.back().spec;
+  };
+  room("roomloop", Profile::RoomLoop, 90, synth::kRoom, "twice round the room facing in, 90 s");
+  room("roomloop-1lap", Profile::RoomLoop, 45, synth::kRoom, "once round (the seen-once reference)")->motion.sweepDeg = 360;
+  room("roomloop-bias", Profile::RoomLoop, 90, synth::kRoom, "roomloop, accel bias +(0.12, -0.15, 0.10) m/s^2")
+      ->accelBiasExtra = cv::Vec3d(0.12, -0.15, 0.10);
+  {
+    Spec* s = room("roomloop-td", Profile::RoomLoop, 90, synth::kRoom, "roomloop, true td 30 ms, told 0");
+    s->td = 0.030;
+  }
+  room("roomloop-x0.15", Profile::RoomLoop, 90, synth::kRoom, "roomloop, weak excitation 0.15 m/s^2")->motion.excitation = 0.15;
+  room("excursion", Profile::Excursion, 110, synth::kRoom, "corner A 20 s, far side 60 s, back to A");
+  room("pans", Profile::Pans, 60, synth::kRoom, "slow back-and-forth over one wall");
+  room("blank-return", Profile::BlankReturn, 50, synth::kRoomBlank, "corner A 20 s, 10 s on a plain panel, back to A");
+  room("blank-far", Profile::BlankFar, 120, synth::kRoomBlank, "A, far side 60 s, plain panel 10 s, back to A (> 60 s old)");
+  room("trap", Profile::Trap, 55, synth::kRoomTrap, "station 1, plain panel, then only its identical twin");
+  room("trap-blinds", Profile::TrapBlinds, 55, synth::kRoomTrap, "station 1, plain panel, then the twin's blinds alone");
+  return v;
+}
+
 std::string cell(double v, const char* f, bool bad) {
   char b[32];
   std::snprintf(b, sizeof b, f, v);
   return std::string(b) + (bad ? "*" : " ");
 }
 std::string dash(int w) { return std::string(w - 2 > 0 ? w - 2 : 0, ' ') + "- "; }
+
+int runRoomGroup(const std::vector<Entry>& sel, const std::string& cache, int jobs, const std::string& outRoot) {
+  const auto t0 = std::chrono::steady_clock::now();
+  std::printf("room scenarios: %zu runs, frame cache %s, %d at a time (measurement only, nothing gated)\n", sel.size(),
+              cache.c_str(), jobs);
+  std::fflush(stdout);
+  {
+    std::vector<Spec> need;
+    std::set<std::string> seen;
+    for (const Entry& e : sel) {
+      char key[160];
+      std::snprintf(key, sizeof key, "%d %d %.4f %.3f %.3f %d", (int)e.spec.motion.profile, (int)e.spec.motion.portrait,
+                    synth::Trajectory(e.spec.motion).excitation(), e.spec.motion.duration, e.spec.motion.sweepDeg,
+                    e.spec.scene);
+      if (seen.insert(key).second) need.push_back(e.spec);
+    }
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    for (int j = 0; j < jobs; j++)
+      pool.emplace_back([&] {
+        for (size_t i; (i = next++) < need.size();) scenario::ensureFrames(need[i], cache, true);
+      });
+    for (auto& th : pool) th.join();
+  }
+  std::vector<Result> res(sel.size());
+  {
+    std::atomic<size_t> next{0};
+    std::mutex mu;
+    std::vector<std::thread> pool;
+    for (int j = 0; j < jobs; j++)
+      pool.emplace_back([&] {
+        for (size_t i; (i = next++) < sel.size();) {
+          scenario::Options o;
+          o.cacheDir = cache;
+          o.verbose = false;
+          if (!outRoot.empty()) o.outDir = outRoot + "/" + sel[i].spec.name;
+          res[i] = scenario::run(sel[i].spec, o);
+          std::lock_guard<std::mutex> lk(mu);
+          std::printf("  done %-14s %5.1f s\n", sel[i].spec.name.c_str(), res[i].wallS);
+          std::fflush(stdout);
+        }
+      });
+    for (auto& th : pool) th.join();
+  }
+  std::printf("\n%-15s %3s %4s %6s | %-6s %6s %5s %5s | %5s %5s | %4s %5s %5s | %5s %5s %5s %4s | %5s %5s | %5s %4s %5s\n",
+              "scenario", "kf", "lost", "cam", "inert", "scale", "grav", "ATE", "RPE10", "RPE30", "revP", "revcm", "revdg",
+              "reobs", "revKf", "reoRv", "span", "sp/m2", "dn/vx", "reacq", "rel", "false");
+  std::printf("%-15s %3s %4s %6s | %-6s %6s %5s %5s | %5s %5s | %4s %5s %5s | %5s %5s %5s %4s | %5s %5s | %5s %4s %5s\n",
+              "", "", "frm", "mm", "", "%", "deg", "mm", "%", "%", "", "med", "med", "%", "", "%", "kf", "", "", "frm", "",
+              "");
+  for (size_t i = 0; i < sel.size(); i++) {
+    const Spec& s = sel[i].spec;
+    const Result& r = res[i];
+    const scenario::RoomResult& m = r.room;
+    if (!r.started || !m.have) {
+      std::printf("%-15s reconstruction did not start\n", s.name.c_str());
+      continue;
+    }
+    std::printf("%-15s %3d %4d %6.1f | %-6s ", s.name.c_str(), r.keyframes, r.lostFrames, r.camMedMm,
+                r.finalInertial == sfm::InertialState::Metric ? "METRIC" : r.finalInertial == sfm::InertialState::Aligning ? "align" : "off");
+    if (r.snapMetric) std::printf("%+6.1f %5.1f %5.0f | ", r.scaleErrPct, r.gravDeg, r.ateRmseMm);
+    else std::printf("%6s %5s %5s | ", "-", "-", "-");
+    std::printf("%5.2f %5.2f | %4d %5.1f %5.2f | %5.1f %5d %5.1f %4d | %5.0f %5.2f | ", m.rpe10.meanPct, m.rpe30.meanPct,
+                m.revisitPairs, m.revisit.medCm, m.revisit.medDeg, 100 * m.reobs.rate, m.revisitKfs,
+                100 * std::max(0.0, m.reobs.subsetRate), m.reobs.maxSpanKf, m.sparsePerM2, m.densePerVoxel);
+    if (!m.blank) std::printf("%5s ", "-");
+    else if (m.reacquired) std::printf("%5d ", m.reacqAfterBlank);
+    else std::printf("%5s ", "never");
+    std::printf("%4zu %5d\n", m.relocs.size(), m.falseRelocs);
+  }
+  std::printf("\ncolumns: cam = camera position error after similarity alignment (median); scale, grav, ATE (rigid) once "
+              "Metric; RPE = relative pose error over 10 s / 30 s, %% of distance (mean); revP/revcm/revdg = keyframe pairs "
+              "> 20 s apart on the same true surface and their relative-pose error; reobs = share of mapped observations on "
+              "points older than 20 s, revKf = pose-gated revisit keyframes (true path), reoRv = reobs over them, span = "
+              "longest point span; sp/m2 = sparse points per m^2 of true surface seen, dn/vx = dense points per occupied "
+              "1 cm voxel; reacq = frames from the end of the blank leg to the first relocalisation, rel = relocalisations, "
+              "false = those more than 10 cm off.\n");
+  for (size_t i = 0; i < sel.size(); i++) {
+    std::printf("\n[%s] %s\n", sel[i].spec.name.c_str(), sel[i].what.c_str());
+    scenario::printRoom(sel[i].spec, res[i]);
+  }
+  std::printf("%zu room scenarios, %.0f s\n", sel.size(),
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  return 0;
+}
 
 }  // namespace
 
@@ -214,6 +331,7 @@ int runSuite(int argc, char** argv) {
   cache = (slash == std::string::npos ? std::string(".") : exe.substr(0, slash)) + "/frame-cache";
   int jobs = 3;
   bool list = false;
+  std::string group;
   for (int i = 2; i < argc; i++) {
     const std::string a = argv[i];
     auto next = [&] { return i + 1 < argc ? argv[++i] : (char*)""; };
@@ -222,12 +340,17 @@ int runSuite(int argc, char** argv) {
     else if (a == "--only") only = next();
     else if (a == "--out") outRoot = next();
     else if (a == "--list") list = true;
+    else if (a == "--group") group = next();
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
     }
   }
-  std::vector<Entry> all = scenarios(), sel;
+  if (!group.empty() && group != "room") {
+    std::fprintf(stderr, "unknown group %s (known: room)\n", group.c_str());
+    return 2;
+  }
+  std::vector<Entry> all = group == "room" ? roomScenarios() : scenarios(), sel;
   std::set<std::string> want;
   std::stringstream ss(only);
   for (std::string x; std::getline(ss, x, ',');)
@@ -238,6 +361,7 @@ int runSuite(int argc, char** argv) {
     for (const Entry& e : all) std::printf("  %-14s %s\n", e.spec.name.c_str(), e.what.c_str());
     return sel.empty() ? 2 : 0;
   }
+  if (group == "room") return runRoomGroup(sel, cache, jobs, outRoot);
 
   const auto t0 = std::chrono::steady_clock::now();
   std::printf("scenario suite: %zu runs, frame cache %s, %d at a time\n", sel.size(), cache.c_str(), jobs);

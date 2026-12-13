@@ -1138,12 +1138,10 @@ struct Scanner::Impl {
       Vio::Transform T;
       if (V.finishSolve(&T)) {
         transformMap(T);
-        if (V.debug()) {
-          const double ang = std::acos(std::max(-1.0, std::min(1.0, (cv::trace(T.R) - 1) / 2))) * 180 / CV_PI;
-          std::printf("vio: map transform at frame %d (t %.2f, kf %d, %s): scale x%.4f, turned %.3f deg; "
-                      "scale since the first keyframes x%.5g\n",
-                      frameIdx, frameT, id, wasMetric ? "refinement" : "alignment", T.s, ang, scaleTotal);
-        }
+        if (V.debug())
+          std::printf("vio: map transform at kf %d frame %d (t %.3f): %s, s %.5f, rotation %.3f deg, scaleTotal %.5f\n", id,
+                      frameIdx, frameT, wasMetric ? "refinement" : "alignment", T.s,
+                      std::acos(std::max(-1.0, std::min(1.0, (cv::trace(T.R) - 1) / 2))) * 180 / CV_PI, scaleTotal);
         // Just Metric: the window's first visual-inertial adjustment (another back end).
         viBA = !wasMetric && V.tightlyCoupled();
       }
@@ -2115,6 +2113,26 @@ std::vector<std::pair<int, Pose>> Scanner::keyframePoses() const {
   std::lock_guard<std::mutex> lk(d->mapMu);
   std::vector<std::pair<int, Pose>> out;
   for (const Keyframe& kf : d->kfs) out.emplace_back(kf.frameIdx, kf.pose);
+  return out;
+}
+
+std::vector<Scanner::KeyframeState> Scanner::keyframeStates() const {
+  std::vector<KeyframeState> out;
+  if (!d->vio) return out;
+  for (const Vio::Keyframe& r : d->vio->kf) {
+    KeyframeState k;
+    k.t = r.t;
+    k.v = r.v;
+    k.bg = r.bg;
+    k.ba = r.ba;
+    k.hasState = r.hasState;
+    k.link = (int)r.link;
+    if (r.link == Vio::Keyframe::kValid) {
+      k.linkT0 = r.next.t0();
+      k.linkT1 = r.next.t1();
+    }
+    out.push_back(k);
+  }
   return out;
 }
 

@@ -139,6 +139,7 @@ Environment variables, read once. None changes what the app does: the app never 
 | `SFM_VIO_NONAVG=1` | Propagation keeps the map's gravity instead of the VI-BA window's. |
 | `SFM_BACKEND_FRAMES=N` | Back end collected N frames after its keyframe (default 4; 0: at once). Re-running with 3/4/5 shows how much of a result is timing noise. |
 | `SFM_FOCAL_SCALE=S` | fx and fy given to the scanner times S (replay, EuRoC, scenarios; the frames are unchanged). |
+| `SFM_PP_SHIFT=D` or `DX,DY` | principal point given to the scanner moved by D px (both axes) or DX, DY (replay, EuRoC, measure; the frames are unchanged). |
 | `SFM_CALBA=1` | After the run, a visual-only bundle adjustment of the final map with the focal length (then also k1) free: halves and sigmas. About 1% biased low on the synthetic scenes; the formal sigma is optimistic. `SFM_CALBA_EXACT=px` replaces the observations with exact projections plus noise (solver check). |
 | `SFM_NOMINAL_INTRINSICS=1` | replay: calib.txt's intrinsics instead of camera_info's factory calibration. |
 | `SFM_P_CAM_IMU="x y z"`, `SFM_GYRO_SCALE="sx sy sz"` | replay: override the lever arm; scale the gyro axes. |
@@ -150,6 +151,34 @@ Environment variables, read once. None changes what the app does: the app never 
 | `SFM_REPLAY_MEMORY=1` | replay: with every 30 s segment line, malloc's bytes in use and the scanner's heap by holder, per keyframe and per dense point (`Scanner::memoryReport`). The segment line's footprint is the process's physical footprint; its resident size also counts freed pages macOS keeps as reusable. |
 | `SFM_REPLAY_REVISIT=1` | replay: keyframe pairs at least 20 s apart that the map puts within 0.5 m and 25 deg; the map's relative pose scored against ORB matches (rotation, translation direction, epipolar distance). |
 | `SFM_HARNESS_PRETEND_METRIC=1` | scenarios: score the visual result as Metric (tests the harness). |
+| `SFM_DUMPMAP=PATH` | replay, euroc, scenarios: after the run, write the map, keyframe states and raw IMU to PATH (`{name}` in it becomes the scenario's name) for `mapstats` and `sfm_vitime`. |
+
+### Whole-scene measurement tools
+
+For the streaming whole-scene design (stage S0). None of them changes what the scanner does.
+
+```sh
+build/host/sfm_host suite --group room --cache DIR -j 2   # room-scale scenarios: a table, nothing gated
+build/host/sfm_host --profile blank-return --scene 2 --duration 50 --out /tmp/br   # one of them
+SFM_DUMPMAP=/tmp/map.txt build/host/sfm_host replay DIR --out /tmp/r    # dump the final map
+build/host/sfm_host mapstats /tmp/map.txt [--ply /tmp/r/cloud.ply]      # points, span, covisibility,
+                                     # revisits, re-observation, reduced-system fill and flops
+build/host/sfm_vitime /tmp/map.txt --solver both --prefix 200            # VI-BA on the dump, timed
+host/scripts/s0_triplet.sh build/host/sfm_host /tmp/triplet             # V1_01 + desk at delays 2/4/6
+SFM_VIO_DEBUG=1 ... ; python3 -I host/scripts/s0_delaytable.py LOG2 LOG4 LOG6 --labels 2,4,6
+```
+
+The room group (`suite.cpp`, `roomScenarios`) runs a 4 x 5 x 2.5 m textured room with furniture
+(`synth::makeRoomScene`): roomloop (twice round, facing in) and a single-lap reference, roomloop
+with an accelerometer bias, a 30 ms time offset or weak excitation, excursion, pans, blank-return
+and blank-far (a blank wall long enough to go Lost, then back to a mapped place), trap and
+trap-blinds (an identical twin of a mapped station). It reports RPE over 10 and 30 s, the error
+between keyframes more than 20 s apart that see the same surface, the re-observation rate,
+duplicates (sparse per m^2 of surface, dense per 1 cm voxel) and every relocalisation with its
+pose error (over 10 cm: FALSE-RELOC). `sfm_vitime` runs vi_ba (dense reduced system) or
+`vi_ba_sparse` (block Schur complement, sparse Cholesky with AMD; host builds only) on a dump,
+with per-phase times and flop counts; `--check` compares the two solvers' steps and
+`--converge` runs to convergence and reports how much the map's scale and level move.
 
 The dumped frames can be replayed through the app on a device:
 
