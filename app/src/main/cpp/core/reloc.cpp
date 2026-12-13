@@ -1317,10 +1317,9 @@ void GlobalReloc::crossVisit(std::shared_ptr<const RelocMap> map, double a0, dou
 }
 
 void GlobalReloc::runCrossVisit(const RelocMap& map, double a0, double a1, double b0, double b1) {
-  const int nkf = (int)std::min(db_.size(), map.kfPose.size());
   std::vector<int> A, B;  // db indices
-  for (int i = 0; i < nkf; i++) {
-    if (db_[i].desc.empty()) continue;
+  for (int i = 0; i < (int)db_.size(); i++) {
+    if (db_[i].desc.empty() || db_[i].id < 0 || db_[i].id >= (int)map.kfPose.size()) continue;
     if (db_[i].t >= a0 && db_[i].t <= a1) A.push_back(i);
     if (db_[i].t >= b0 && db_[i].t <= b1) B.push_back(i);
   }
