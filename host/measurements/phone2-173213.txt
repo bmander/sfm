@@ -1,0 +1,55 @@
+# Picks for .deps/datasets/phone2/173213 (stabilization off; the right-hand end of the same
+# desk as 174437). The mouse mat was measured with a tape afterwards: 8 5/8 x 7 1/8 in,
+# 219.1 x 181.0 mm, diagonal 284.2 mm, about 1.5 mm per edge.
+#
+# The mouse mat: a thin rubber rectangle, rigid enough in its plane, with rounded corners.
+# Each corner is the meeting point of two fitted edges ('FRAME L ...' lines, from
+# `sfm_host measure quad ... --trim 0.2 --inside dark`). Its front-left corner is under or
+# against the laptop in every view, so only the other three are used. A dark cable lies
+# along part of the back edge in some views: the fitted edge can then be the cable's outer
+# side, a few mm out.
+#
+# Views: 130-220 (4-7 s) and 600-750 (20-25 s). The back edge (MBL-MBR, along the basket
+# side, parallel to the laptop-side front edge) is the long one: the map gives 0.233 vs
+# 0.175 m for the right edge, and 173318 a minute later shows the mat in the same place.
+# The corners are where the straight edges meet, so the rounded corners do not enter
+# as long as the fitted points stay on the straight parts (--trim 0.2).
+#
+# Caution: these corners give the back edge 6-8% long and the right edge about 3% short, while
+# a pick-free top view of the map's mat plane (SFM_REPLAY_PLANEVIEW in host/replay.cpp, kf 22)
+# gives the long edge within 1% and the map's keyframes agree through that plane to 0.2-0.5 px.
+# The likely cause is MBL beside the cable. Take the scale from the top view or from point
+# features (phone2-173213-features.txt), not from these lengths.
+landmark MBL mouse mat, back-left corner (towards the mug and basket)
+152 L 341.3 438.9 253.6 319.9 251.7 321.5 318.3 112.2
+722 L 410.2 448.7 253.5 335.6 249.9 336.1 315.1 125.0
+130 L 422.8 419.6 300.3 321.0 301.2 319.8 371.3 112.0
+180 L 365.4 447.0 243.9 331.7 245.8 329.7 309.1 120.7
+220 L 398.1 371.9 267.6 254.1 267.3 254.2 329.8 38.3
+600 L 343.0 399.5 251.0 316.5 250.2 317.4 303.0 115.1
+650 L 433.4 321.7 322.2 266.6 322.8 266.2 376.4 66.1
+700 L 421.7 447.2 276.7 332.1 277.5 330.9 345.0 126.8
+750 L 408.3 327.4 279.0 240.5 278.8 240.3 363.5 34.3
+landmark MBR mouse mat, back-right corner
+152 L 251.7 321.5 318.3 112.2 319.2 111.1 461.8 209.5
+722 L 249.9 336.1 315.1 125.0 315.2 123.2 498.0 264.1
+130 L 301.2 319.8 371.3 112.0 371.2 112.1 527.8 213.1
+180 L 245.8 329.7 309.1 120.7 309.2 120.8 465.3 254.4
+220 L 267.3 254.2 329.8 38.3 329.8 38.1 521.7 215.6
+600 L 250.2 317.4 303.0 115.1 303.0 115.0 424.2 207.8
+650 L 322.8 266.2 376.4 66.1 376.8 66.1 515.5 134.1
+700 L 277.5 330.9 345.0 126.8 344.8 126.9 523.4 266.0
+750 L 278.8 240.3 363.5 34.3 363.6 34.0 523.1 151.8
+landmark MFR mouse mat, front-right corner (nearest the desk front and right end)
+152 L 319.2 111.1 461.8 209.5 467.0 208.4 338.3 437.4
+722 L 315.2 123.2 498.0 264.1 501.0 261.1 410.6 448.0
+130 L 371.2 112.1 527.8 213.1 528.0 213.2 422.1 418.6
+180 L 309.2 120.8 465.3 254.4 465.0 254.3 364.7 448.2
+220 L 329.8 38.1 521.7 215.6 521.1 215.2 398.8 373.5
+600 L 303.0 115.0 424.2 207.8 424.6 207.9 341.5 398.2
+650 L 376.8 66.1 515.5 134.1 517.5 134.7 429.6 321.4
+700 L 344.8 126.9 523.4 266.0 523.1 265.7 419.5 449.5
+750 L 363.6 34.0 523.1 151.8 524.2 152.5 406.7 327.1
+length MBL MBR 0.2191+-0.0015 mat, back edge = long edge (tape)
+length MBR MFR 0.1810+-0.0015 mat, right edge = short edge (tape)
+length MBL MFR 0.2842+-0.0015 mat, diagonal (from the taped edges)

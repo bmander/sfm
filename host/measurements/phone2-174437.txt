@@ -1,0 +1,128 @@
+# Tape-measured ground truth for the phone recording phone2/174437 (Pixel 11 Pro, 1278 frames,
+# 640x480, 43 s; the recording is not in the tree: .deps/datasets/phone2/174437).
+#
+#   sfm_host measure .deps/datasets/phone2/174437 host/measurements/phone2-174437.txt [--max-err PCT]
+#
+# The scene: a wooden desk with one drawer, filmed hand-held from about 0.75 m, laptop at the
+# left end, mug and mouse mat at the right end. The owner states the desk top is 46 inches
+# (1168.4 mm) wide: the long, left-right dimension of the top board, measured along its front
+# edge (the drawer side) from end to end. The landmarks are the two ends of that edge:
+#
+#   front-left / front-right top corner: the vertex where the top surface, the front face of the
+#   top board and the end of the board meet. In the images it is the upper end corner of the
+#   darker band that is the front face of the top board (the top surface is lighter above it, the
+#   room beyond the end). Not the legs, the apron or the drawer front, which are set back.
+#
+# No frame shows both ends. The scan visits each end twice: the left end in frames ~0-280 and
+# ~750-1000, the right end in ~330-660 and ~1030-1230. Each end is picked separately in each pass
+# (FL_a/FR_a first pass, FL_b/FR_b second pass), giving two independent widths, and the same
+# corner's two passes give a check of the map against itself ("same" below).
+#
+# Observations: dataset frame index (frames.csv) and pixel in the image as stored (sensor
+# orientation, i.e. rotated 90 degrees from upright; pixel centres on integers), picked by eye
+# on 10-16x enlargements (`sfm_host measure crop|show ... --hair`), precision about 1 px.
+# Frames were chosen for the widest spread of viewpoints the recording offers (the camera moves
+# about 0.35 m vertically at each end in the second pass), and frames where a cable, motion blur
+# or a background of the same colour made the corner ambiguous were left out.
+#
+landmark FL_b front-left top corner, second pass
+760 418.5 288.5
+860 367.5 350.5
+880 300.5 365
+900 262.2 365.4
+920 286 463
+950 306 355.5
+980 304.5 322.8
+landmark FL_a front-left top corner, first pass
+30 463.3 405.8
+170 386 271.5
+180 365.2 285.5
+190 394.3 289.4
+200 395.3 309.3
+210 419 357.5
+230 423.5 351
+240 427.5 346.5
+250 455.8 335.8
+landmark FR_a front-right top corner, first pass
+450 371 108
+470 331 106.5
+500 276.5 109
+520 255.5 130.5
+530 274 131.5
+560 259.5 12
+600 259.8 21.5
+610 269.5 31
+630 260 97.8
+landmark FR_b front-right top corner, second pass
+1040 166 20.5
+1060 189.5 120.5
+1070 183 160.5
+1080 208.5 168.5
+1100 335.5 162.5
+1110 350.5 156.5
+1190 333 135.5
+1200 317 151.5
+1210 322 131.5
+length FL_a FR_a 1.1684 first pass
+length FL_b FR_b 1.1684 second pass
+same FL_a FL_b front-left corner, first vs second pass
+same FR_a FR_b front-right corner, first vs second pass
+
+# ---- Second reference objects: the laptop keyboard (not tape-measured) ----
+#
+# The laptop (a 15-inch MacBook Pro of 2016-2019: Touch Bar, speaker grilles beside the
+# keyboard) is rigid and the same in every recording of this desk, though it may have moved
+# between them. Its keyboard well, the black recess the keys sit in, is a rectangle with
+# sharp corners. Each corner is the meeting point of the two fitted edges of the well
+# ('FRAME L ...' lines, from `sfm_host measure quad ... --inside dark`: each line gives two
+# points on each edge). Take the edge of the black recess, not the edge of the
+# speaker grille just outside it at each end (the grille's outer edge is the same sign of
+# step and a fit seeded more than ~5 px off can lock onto it).
+#
+# Widths across the laptop (KFL-KFR, KBL-KBR) are the best-determined lengths; the depth
+# and the diagonals depend on depth along the rays and are poorly determined.
+#
+# Their lengths are unknown ('?'): run with --results FILE to write them, corrected by this
+# recording's own scale error against the tape, for the other recordings' '@KEY' lengths:
+#   sfm_host measure DATASET host/measurements/phone2-174437.txt --results ref-174437.txt
+# Views: 290 (pass at 9.7 s), 660-720 (22-24 s), 1000 (33 s), 1240-1260 (42 s). The same
+# corner seen on different passes disagrees by 3-8 px (the map, not the picks: the edge
+# fits are 0.2-1 px RMS), so expect several % between passes on these 0.25 m lengths.
+landmark KBL keyboard well, back-left corner (Touch Bar end; esc side)
+290 L 301.0 349.2 251.3 390.7 250.6 389.7 206.9 211.6
+660 L 319.9 427.2 295.7 460.7 296.2 461.1 245.4 320.6
+690 L 285.7 319.3 259.4 356.2 259.5 356.4 227.7 219.5
+720 L 265.9 248.1 236.4 284.6 236.6 284.8 211.8 142.9
+1000 L 179.9 302.3 151.1 341.6 150.8 341.4 124.3 157.8
+1240 L 388.8 379.3 350.5 421.0 349.2 419.8 303.7 257.5
+1250 L 370.8 327.0 331.1 360.7 330.6 360.1 292.8 199.8
+1260 L 357.6 317.9 320.9 353.9 321.6 355.2 281.4 198.4
+landmark KBR keyboard well, back-right corner (Touch Bar end; Touch ID side)
+290 L 250.6 389.7 206.9 211.6 205.3 209.8 251.3 174.3
+660 L 296.2 461.1 245.4 320.6 245.7 320.9 267.5 292.5
+690 L 259.5 356.4 227.7 219.5 227.8 219.6 252.2 191.0
+720 L 236.6 284.8 211.8 142.9 211.7 142.7 238.4 113.8
+1000 L 150.8 341.4 124.3 157.8 124.4 157.8 153.4 121.4
+1240 L 349.2 419.8 303.7 257.5 303.7 257.4 339.2 222.2
+1250 L 330.6 360.1 292.8 199.8 292.7 199.8 328.6 171.5
+1260 L 321.6 355.2 281.4 198.4 280.9 198.3 316.1 168.5
+landmark KFR keyboard well, front-right corner (right of the arrow keys)
+290 L 205.3 209.8 251.3 174.3 251.9 175.1 299.7 347.7
+660 L 245.7 320.9 267.5 292.5 267.2 292.6 320.5 427.1
+690 L 227.8 219.6 252.2 191.0 252.3 190.8 285.9 319.8
+720 L 211.7 142.7 238.4 113.8 238.0 113.7 266.8 248.2
+1000 L 124.4 157.8 153.4 121.4 153.5 121.6 179.9 302.5
+1240 L 303.7 257.4 339.2 222.2 337.6 220.9 388.2 378.0
+1250 L 292.7 199.8 328.6 171.5 328.3 171.6 370.2 324.9
+1260 L 280.9 198.3 316.1 168.5 315.6 168.5 358.6 317.7
+landmark KFL keyboard well, front-left corner (left of fn)
+290 L 251.9 175.1 299.7 347.7 301.0 349.2 251.3 390.7
+660 L 267.2 292.6 320.5 427.1 319.9 427.2 295.7 460.7
+690 L 252.3 190.8 285.9 319.8 285.7 319.3 259.4 356.2
+720 L 238.0 113.7 266.8 248.2 265.9 248.1 236.4 284.6
+1000 L 153.5 121.6 179.9 302.5 179.9 302.3 151.1 341.6
+1240 L 337.6 220.9 388.2 378.0 388.8 379.3 350.5 421.0
+1250 L 328.3 171.6 370.2 324.9 370.8 327.0 331.1 360.7
+1260 L 315.6 168.5 358.6 317.7 357.6 317.9 320.9 353.9
+length KFL KFR ? keyboard well, front width
+length KBL KBR ? keyboard well, back width

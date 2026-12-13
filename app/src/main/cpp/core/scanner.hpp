@@ -1,0 +1,280 @@
+// Live monocular structure from motion, optionally visual-inertial.
+//
+// Feed video frames in order with processFrame(). The scanner tracks corners with optical flow,
+// bootstraps a map from two views, then for every frame solves the camera pose from the map and,
+// at keyframes, triangulates new points and bundle-adjusts a sliding window. A background thread
+// densifies each keyframe with two-view stereo. A snapshot of the model so far (points + camera
+// path) is published continuously for display.
+//
+// With an IMU (Config::imu.enabled and addGyro/addAccel), the gyro predicts every frame's
+// rotation from the start, and once enough motion has been seen the map is converted to metres
+// (InertialState::Metric). Units and coordinates:
+//  - Before Metric the map's coordinates are those of the first keyframe's camera, with an
+//    arbitrary scale (the distance between the first two keyframes is 1).
+//  - At the switch to Metric every coordinate the scanner holds is transformed once by a
+//    similarity X' = s R X: s makes it metres and R makes gravity point along -z (z up). From
+//    then on every coordinate the scanner exposes (snapshots, keyframePoses(), framePose(),
+//    savePly()) is in metres in that gravity-aligned frame.
+//  - While Metric, the scale and gravity keep being refined as evidence accumulates; when they
+//    change, the whole map (keyframes, sparse and dense points, the live pose) is transformed
+//    again by a small similarity of the same kind, so it stays consistent with itself.
+//    Geometry already handed out (an older Snapshot, an earlier framePose()) is not changed:
+//    re-read it. Snapshot::pointsVersion changes whenever the points are transformed.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <opencv2/core.hpp>
+
+#include "types.hpp"
+
+namespace sfm {
+
+struct Vertex {  // 16 bytes, uploaded to GL as is
+  float x, y, z;
+  uint8_t r, g, b, a;
+};
+
+struct Snapshot {
+  uint64_t version = 0;        // changes with every publish
+  uint64_t pointsVersion = 0;  // changes only when `points` does
+  // Sparse map points first, then dense points. Shared between snapshots until it changes.
+  std::shared_ptr<const std::vector<Vertex>> points;
+  std::vector<Vertex> lines;   // segment list: camera path and the current camera frustum
+  int numSparse = 0, numDense = 0, numKeyframes = 0;
+  float center[3] = {0, 0, 0};  // robust centre of the model
+  float radius = 1;             // robust extent around the centre
+  float up[3] = {-1, 0, 0};     // gravity-up in model coordinates
+  float pointSpacing = 0;       // typical distance between neighbouring dense points
+  // Coordinates are metres, z is up and `up` comes from the estimated gravity (see the top of
+  // this file). Before that, `up` is the FrameInput::up of the bootstrap frame, if given.
+  bool metric = false;
+};
+
+// Initializing: no map yet. Tracking: the camera pose comes from the map. Coasting (only with
+// an IMU, once Metric): the map is not tracked in the current frame (blur, blocked view) and
+// the pose is dead-reckoned from the IMU for up to a second or two while the scanner tries to
+// find the map again. Lost: no usable pose; the scanner waits to recognise the last keyframe's
+// view. Finished: finish() was called.
+enum class State : int { Initializing = 0, Tracking = 1, Lost = 2, Finished = 3, Coasting = 4 };
+
+// ---- Inertial input (visual-inertial odometry) -------------------------------------------
+//
+// Conventions, shared by the core, the host harness and the Android side:
+//  - Times are seconds on one clock for camera frames and IMU samples (on Android: the
+//    elapsedRealtime clock, i.e. SensorEvent.timestamp and the image sensor timestamp, / 1e9).
+//  - The IMU ("body") frame is the phone's sensor frame: Android device axes, x right, y up,
+//    z out of the screen, for a phone held upright in portrait.
+//  - Gyroscope samples are angular velocity of the body, in body axes, rad/s:
+//        w_meas = w_body + gyro_bias + noise
+//  - Accelerometer samples are specific force in body axes, m/s^2 (a phone at rest, flat on a
+//    table with the screen up, reads about (0, 0, +9.81)):
+//        a_meas = R_world_body^T * (a_world - g_world) + accel_bias + noise
+//    where g_world is the gravity vector (pointing down, |g| = ImuConfig::gravity).
+//  - Camera axes are x right, y down, z forward in the sensor image (see types.hpp).
+//    R_cam_imu takes a vector in body axes into camera axes: v_cam = R_cam_imu * v_body.
+//    p_cam_imu is the IMU origin expressed in camera coordinates, metres. All zero means not
+//    calibrated: the inertial alignment then estimates it (InertialStatus::leverArm).
+struct ImuConfig {
+  bool enabled = false;  // false: purely visual, exactly as without an IMU
+  cv::Matx33d R_cam_imu = cv::Matx33d::eye();
+  cv::Vec3d p_cam_imu = cv::Vec3d(0, 0, 0);
+  double timeOffset = 0;       // initial guess of td, where t_imu = t_camera + td, seconds
+  double gyroNoise = 1.7e-4;   // rad/s/sqrt(Hz)
+  double accelNoise = 2.0e-3;  // m/s^2/sqrt(Hz)
+  double gyroBiasWalk = 2.0e-5;   // rad/s^2/sqrt(Hz)
+  double accelBiasWalk = 3.0e-4;  // m/s^3/sqrt(Hz)
+  double gravity = 9.81;
+  // Tests only: once Metric with 20 keyframes or more (more than the inertial bundle adjustment's
+  // window, which would otherwise absorb it), the whole map is scaled by this, as a wrong
+  // Metric claim would leave it, to check that the claim is withdrawn and repaired (see Metric
+  // below). Leave at 1.
+  double testScaleError = 1;
+};
+
+// Off: no IMU (disabled, or no samples yet). Aligning: IMU arriving, the gyro already aids
+// tracking, the map is still visual-only with arbitrary scale. Metric: scale, gravity, velocity
+// and biases are estimated; the model is in metres (see the top of this file). Metric is
+// withdrawn (back to Aligning, then re-aligned on recent data) only when the IMU contradicts the
+// map's scale beyond any correction: two well-determined refinements in a row, on different
+// data, both finding the scale off by 10% or more and by over 5 sigma. It does not happen on
+// any recording or scenario we have except the test that plants a wrong scale.
+enum class InertialState : int { Off = 0, Aligning = 1, Metric = 2 };
+
+struct Status {
+  State state = State::Initializing;
+  int keyframes = 0, sparsePoints = 0, densePoints = 0;
+  int tracks = 0, mapped = 0;  // features followed in the current frame, and those with 3D points
+  int denseQueue = 0;          // keyframes still waiting for dense stereo
+  InertialState inertial = InertialState::Off;
+};
+
+// What the inertial side is doing and waiting for, for a log line (Scanner::inertialSummary,
+// once a second or so): enough to tell from a log why a scan does not become metric.
+struct InertialStatus {
+  InertialState state = InertialState::Off;
+  // The last alignment attempt (Aligning, at each keyframe) or scale/gravity refinement (Metric).
+  bool attempted = false;
+  int keyframes = 0;            // keyframes in the linked chain it used
+  double span = 0;              // seconds that chain covers
+  double scale = 0;             // Aligning: metres per map unit found. Metric: the correction found
+  double scaleSigma = -1;       // relative 1-sigma, as tested for acceptance (< 2%)
+  double scaleSigmaMotion = -1; // the same if the data fitted the noise model: the motion's limit
+  double gravitySigmaDeg = -1;  // as tested (< 1 degree)
+  // What the two halves of the chain, solved separately, say the sigmas are (half their
+  // disagreement); < 0 when not checked. Much larger than the above: the noise model is wrong
+  // and the claimed sigmas are not to be believed.
+  double scaleSigmaSplit = -1, gravitySigmaSplitDeg = -1;
+  double chi2 = 0;              // misfit per degree of freedom; about 1 when the noise model holds
+  double scaleDrift = 0;        // the map's scale drift over the chain, per second (0.01 = 1%/s)
+  double accelRms = 0;          // m/s^2, acceleration over the chain (gravity removed): excitation
+  double keyframeRotDeg = -1;   // RMS keyframe orientation, image against the fitted gyro chain
+  double keyframeRelRotDeg = -1;  // the same for the rotation between consecutive keyframes
+  // What acceptance (Aligning) or the last refinement (Metric) is waiting for or why it was
+  // ignored; empty when nothing is wrong.
+  std::string waiting;
+  // Every tracked frame: how well the gyro predicts the image's rotation from frame to frame
+  // (running mean error, degrees per frame; a few hundredths for a camera that turns with the
+  // body, tenths for a stabilised stream), and which predictor the tracker uses for its search
+  // windows (0 gyro, 1 gyro corrected by the image's last deviation, 2 image's last rotation).
+  double frameRotDeg = -1;
+  double frameRotAltDeg[2] = {-1, -1};  // the same for predictors 1 and 2
+  int predictor = 0;
+  double td = 0;                // time offset in use, s (t_imu = t_camera + td)
+  double tdSigma = -1;          // sigma of its last estimate, s; < 0: not estimated yet
+  cv::Vec3d gyroBias = cv::Vec3d(0, 0, 0);  // rad/s, current estimate
+  // The lever arm fitted at initialisation when ImuConfig::p_cam_imu was all zero (m).
+  bool leverArmFitted = false;
+  cv::Vec3d leverArm = cv::Vec3d(0, 0, 0), leverArmSigma = cv::Vec3d(0, 0, 0);
+  // Metric claims withdrawn so far (see InertialState), and the scale correction the IMU asked
+  // for the last time.
+  int withdrawals = 0;
+  double withdrawnScale = 0;
+  // Gravity in map coordinates (m/s^2) as the inertial bundle adjustment's window last
+  // estimated it; the map's own is (0, 0, -g). Zero until Metric.
+  cv::Vec3d windowGravity = cv::Vec3d(0, 0, 0);
+};
+// One line, e.g. "inertial Aligning: waiting for motion (scale sigma 7.2%, motion alone 6.9%) |
+// 22 kf 8.6 s accel 0.12 m/s2 chi2 1.4 grav 0.28 deg | image-gyro 0.04 deg/kf 0.02 deg/frame
+// pred gyro | td +20.3 ms (0.4)".
+std::string describe(const InertialStatus& s);
+
+// Pixel-valued settings are for a 640-pixel-wide image and scale with the frame width.
+struct Config {
+  int maxTracks = 1000;
+  double minFeatureDistance = 10;
+  int kltWindow = 21;
+  int kltLevels = 3;
+  double fbThreshold = 1.0;          // forward-backward flow agreement
+  double initParallaxPx = 32;        // median flow before the two-view bootstrap is tried
+  int minInitTracks = 150;
+  int minInitPoints = 60;
+  double minTriangulationDeg = 2.0;
+  double minDisplayParallaxDeg = 6.0;  // sparse points are shown once their views span this
+  double kfParallaxDeg = 3.5;        // median parallax of mapped features that triggers a keyframe
+  double kfFlowPx = 40;              // ... or this much median image motion
+  int minKfGap = 2;
+  double pnpReprojPx = 2.5;
+  double baHuberPx = 1.5;
+  double outlierPx = 3.0;
+  int baWindow = 8;
+  int baIterations = 6;
+  bool dense = true;
+  int maxDisparities = 192;
+  double denseDepthTolerance = 0.025;  // relative depth agreement between two keyframes' stereo
+  // Focus correction of the intrinsics (thin lens). A lens focused at distance 1/D sits further
+  // from the sensor than at infinity, which magnifies the image by 1 / (1 - f D): +1.0% for a
+  // 6.9 mm lens at 1.41 dpt, +1.6% at 2.3 dpt. If the factory intrinsics are for infinity focus,
+  // fx and fy should be scaled by that. Off by default until the data confirm it; the camera's
+  // own focus distance calibration may be only APPROXIMATE.
+  double focusDiopters = 0;      // locked focus distance, 1/m; 0: unknown
+  double focalLengthMm = 0;      // the lens's focal length, mm; 0: unknown
+  bool focusCorrection = false;  // scale fx, fy by 1 / (1 - f D) when both are known
+  ImuConfig imu;
+};
+
+struct FrameInput {
+  cv::Mat gray;                         // CV_8UC1, full resolution; copied if kept
+  std::function<cv::Mat()> colorHalf;   // CV_8UC3 BGR at half resolution; called on keyframes only
+  // Gravity-up in camera coordinates, zero if unknown (on Android: from the gravity sensor). Only
+  // orients the display until the scanner is Metric; then the estimated gravity replaces it. It
+  // is never used as a measurement.
+  cv::Vec3d up = cv::Vec3d(0, 0, 0);
+  // Seconds, on the same clock as the IMU samples, before the time offset is applied (the
+  // frame's time on the IMU clock is timestamp + td, see ImuConfig). Must be >= 0 for the IMU
+  // to be used with this frame; frames without one are tracked visually only.
+  double timestamp = -1;
+};
+
+// Where FramePose::pose came from.
+enum class PoseSource : int { None = 0, Vision = 1, Inertial = 2 };
+
+// The camera pose estimate for the most recent frame: cheap to read after every processFrame().
+struct FramePose {
+  int frame = -1;         // index of the frame among those processFrame() accepted, from 0
+  double timestamp = -1;  // its FrameInput::timestamp
+  // Vision: solved from the map (State::Tracking). Inertial: propagated from the last tracked
+  // frame with the IMU (State::Coasting). None: no pose (`pose` is the last one there was).
+  PoseSource source = PoseSource::None;
+  Pose pose;              // world-to-camera, in the map's coordinates as they were at that frame
+  bool metric = false;    // `pose` is in metres (InertialState::Metric)
+};
+
+class Scanner {
+ public:
+  Scanner(const Intrinsics& K, cv::Size size, const Config& cfg = Config());
+  ~Scanner();
+  Scanner(const Scanner&) = delete;
+  Scanner& operator=(const Scanner&) = delete;
+
+  // Call from one thread, in frame order. `overlay`, if given, receives the tracked features as
+  // (x, y, kind) triples, kind 1 for features that have a 3D point.
+  void processFrame(const FrameInput& in, std::vector<float>* overlay = nullptr);
+
+  // Inertial samples, in time order per sensor, from any thread. The two sensors may tick at
+  // different times and rates; the scanner pairs them. Ideally samples arrive before the frame
+  // they precede is processed, but a frame waits for nothing: what has not arrived is predicted
+  // over (briefly) or used at a later frame. A stretch with no samples is never bridged.
+  void addGyro(double t, const cv::Vec3d& w);
+  void addAccel(double t, const cv::Vec3d& a);
+
+  // No more frames. Waits for a frame in progress (callable from another thread) and stores the
+  // newest keyframe's bundle adjustment and inertial solve, which run in the background for a
+  // few frames after each keyframe (tens of ms at most). Dense reconstruction of queued
+  // keyframes carries on in the background.
+  void finish();
+  // Blocks until the background work is done and the snapshot is up to date.
+  void waitIdle();
+
+  Status status() const;
+  // The pose of the last processed frame. Any thread.
+  FramePose framePose() const;
+  std::shared_ptr<const Snapshot> snapshot() const;
+  bool savePly(const std::string& path) const;
+
+  // The inertial side's state and what it is waiting for (Off without an IMU). Any thread.
+  InertialStatus inertialStatus() const;
+  std::string inertialSummary() const { return describe(inertialStatus()); }
+
+  // (frame index, pose) of every keyframe, for evaluation.
+  std::vector<std::pair<int, Pose>> keyframePoses() const;
+  // The sparse map with its keyframe observations, for offline evaluation (e.g. a bundle
+  // adjustment with the intrinsics free): points not marked bad, each with (keyframe index into
+  // keyframePoses(), pixel) pairs.
+  struct MapObservation {
+    cv::Vec3d X;
+    std::vector<std::pair<int, cv::Point2f>> obs;
+  };
+  std::vector<MapObservation> mapObservations() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> d;
+};
+
+}  // namespace sfm

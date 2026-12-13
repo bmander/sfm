@@ -1,0 +1,286 @@
+// JNI surface for app.sfmscan.Native. One scanner at a time; every entry point takes its own
+// reference to it, so a scan can be reset while a frame is still being processed.
+#include <jni.h>
+
+#include <android/bitmap.h>
+#include <android/log.h>
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <opencv2/imgproc.hpp>
+
+#include "scanner.hpp"
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "sfmscan", __VA_ARGS__)
+
+namespace {
+
+std::mutex gMu;
+std::shared_ptr<sfm::Scanner> gScanner;
+jlong gScanId = 0;
+
+// Snapshot the GL thread is drawing from. The direct buffers handed to Kotlin point into it, so
+// it only changes inside acquireSnapshot, which that same thread calls.
+std::shared_ptr<const sfm::Snapshot> gHeld;
+std::shared_ptr<const std::vector<sfm::Vertex>> gHeldPoints;
+
+std::shared_ptr<sfm::Scanner> scanner() {
+  std::lock_guard<std::mutex> lk(gMu);
+  return gScanner;
+}
+
+jfloatArray toArray(JNIEnv* env, const std::vector<float>& v) {
+  jfloatArray a = env->NewFloatArray((jsize)v.size());
+  if (a && !v.empty()) env->SetFloatArrayRegion(a, 0, (jsize)v.size(), v.data());
+  return a;
+}
+
+inline uchar clamp8(int v) { return (uchar)(v < 0 ? 0 : v > 255 ? 255 : v); }
+
+// The inertial status line (sfm::describe) goes to logcat about once per second of frame time,
+// or every 30 frames when frames have no timestamp comparable with the IMU (then it reads
+// "inertial off" or similar). Frames come from one thread; start/reset rearm it from another.
+std::atomic<double> gLastStatusT{-1e9};
+std::atomic<int> gFramesSinceStatus{0};
+
+void resetStatusLog() {
+  gLastStatusT = -1e9;
+  gFramesSinceStatus = 0;
+}
+
+void maybeLogStatus(const sfm::Scanner& s, double timestamp) {
+  const int frames = ++gFramesSinceStatus;
+  const bool due = timestamp >= 0 ? timestamp - gLastStatusT.load() >= 1.0 : frames >= 30;
+  if (!due) return;
+  if (timestamp >= 0) gLastStatusT = timestamp;
+  gFramesSinceStatus = 0;
+  LOGI("%s", s.inertialSummary().c_str());
+}
+
+}  // namespace
+
+extern "C" {
+
+// imu: null for visual-only, else R_cam_imu (9, row-major), p_cam_imu (3), time offset (1).
+// focusDiopters / focalLengthMm: sfm::Config's, 0 when unknown. focusCorrection is left at its
+// default (off): whether the scanner applies them is decided in core, not here.
+JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint w, jint h, jfloat fx,
+                                                     jfloat fy, jfloat cx, jfloat cy,
+                                                     jdoubleArray imu, jdouble focusDiopters,
+                                                     jdouble focalLengthMm) {
+  sfm::Intrinsics K;
+  K.fx = fx;
+  K.fy = fy;
+  K.cx = cx;
+  K.cy = cy;
+  sfm::Config cfg;
+  cfg.focusDiopters = focusDiopters;
+  cfg.focalLengthMm = focalLengthMm;
+  if (imu && env->GetArrayLength(imu) >= 13) {
+    jdouble v[13];
+    env->GetDoubleArrayRegion(imu, 0, 13, v);
+    cfg.imu.enabled = true;
+    for (int i = 0; i < 9; i++) cfg.imu.R_cam_imu.val[i] = v[i];
+    cfg.imu.p_cam_imu = cv::Vec3d(v[9], v[10], v[11]);
+    cfg.imu.timeOffset = v[12];
+  }
+  auto s = std::make_shared<sfm::Scanner>(K, cv::Size(w, h), cfg);
+  resetStatusLog();
+  LOGI("start %dx%d f=%.1f,%.1f c=%.1f,%.1f imu %s, focus %.3f dpt, lens %.2f mm (correction %s)",
+       w, h, fx, fy, cx, cy, cfg.imu.enabled ? "on" : "off", cfg.focusDiopters, cfg.focalLengthMm,
+       cfg.focusCorrection ? "on" : "off");
+  std::lock_guard<std::mutex> lk(gMu);
+  gScanner = s;
+  gScanId++;
+}
+
+// One YUV_420_888 camera frame. Returns the tracked features as (x, y, kind) triples.
+// timestamp: seconds on the IMU clock before the time offset, negative if not comparable.
+JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_processYuv(
+    JNIEnv* env, jobject, jobject yBuf, jint yStride, jobject uBuf, jobject vBuf, jint uvRowStride,
+    jint uvPixelStride, jint w, jint h, jfloat upX, jfloat upY, jfloat upZ, jdouble timestamp) {
+  std::shared_ptr<sfm::Scanner> s = scanner();
+  if (!s) return nullptr;
+  const uchar* y = (const uchar*)env->GetDirectBufferAddress(yBuf);
+  const uchar* u = (const uchar*)env->GetDirectBufferAddress(uBuf);
+  const uchar* v = (const uchar*)env->GetDirectBufferAddress(vBuf);
+  if (!y || !u || !v) return nullptr;
+  const int hw = w / 2, hh = h / 2;
+  // The last row of a plane may stop short of the full stride.
+  const jlong needY = (jlong)(h - 1) * yStride + w;
+  const jlong needUV = (jlong)(hh - 1) * uvRowStride + (jlong)(hw - 1) * uvPixelStride + 1;
+  if (env->GetDirectBufferCapacity(yBuf) < needY || env->GetDirectBufferCapacity(uBuf) < needUV ||
+      env->GetDirectBufferCapacity(vBuf) < needUV)
+    return nullptr;
+
+  sfm::FrameInput in;
+  in.gray = cv::Mat(h, w, CV_8UC1, (void*)y, (size_t)yStride);  // the scanner copies what it keeps
+  in.up = cv::Vec3d(upX, upY, upZ);
+  in.timestamp = timestamp;
+  in.colorHalf = [=] {
+    cv::Mat bgr(hh, hw, CV_8UC3);
+    for (int r = 0; r < hh; r++) {
+      const uchar* y0 = y + (size_t)(2 * r) * yStride;
+      const uchar* y1 = y0 + yStride;
+      const uchar* ur = u + (size_t)r * uvRowStride;
+      const uchar* vr = v + (size_t)r * uvRowStride;
+      cv::Vec3b* out = bgr.ptr<cv::Vec3b>(r);
+      for (int c = 0; c < hw; c++) {
+        const int Y = (y0[2 * c] + y0[2 * c + 1] + y1[2 * c] + y1[2 * c + 1] + 2) >> 2;
+        const int U = ur[c * uvPixelStride] - 128, V = vr[c * uvPixelStride] - 128;
+        out[c] = cv::Vec3b(clamp8(Y + ((1814 * U) >> 10)), clamp8(Y - ((352 * U + 731 * V) >> 10)),
+                           clamp8(Y + ((1436 * V) >> 10)));
+      }
+    }
+    return bgr;
+  };
+  std::vector<float> overlay;
+  s->processFrame(in, &overlay);
+  maybeLogStatus(*s, timestamp);
+  return toArray(env, overlay);
+}
+
+// One RGBA bitmap frame, for replaying recorded frames through the pipeline.
+JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_processBitmap(JNIEnv* env, jobject,
+                                                                    jobject bitmap, jfloat upX,
+                                                                    jfloat upY, jfloat upZ,
+                                                                    jdouble timestamp) {
+  std::shared_ptr<sfm::Scanner> s = scanner();
+  if (!s) return nullptr;
+  AndroidBitmapInfo info;
+  void* px = nullptr;
+  if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+      info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+      AndroidBitmap_lockPixels(env, bitmap, &px) != ANDROID_BITMAP_RESULT_SUCCESS)
+    return nullptr;
+  const cv::Mat rgba((int)info.height, (int)info.width, CV_8UC4, px, info.stride);
+  sfm::FrameInput in;
+  cv::cvtColor(rgba, in.gray, cv::COLOR_RGBA2GRAY);
+  in.up = cv::Vec3d(upX, upY, upZ);
+  in.timestamp = timestamp;
+  in.colorHalf = [&rgba] {
+    cv::Mat half, bgr;
+    cv::resize(rgba, half, cv::Size(rgba.cols / 2, rgba.rows / 2), 0, 0, cv::INTER_AREA);
+    cv::cvtColor(half, bgr, cv::COLOR_RGBA2BGR);
+    return bgr;
+  };
+  std::vector<float> overlay;
+  s->processFrame(in, &overlay);
+  AndroidBitmap_unlockPixels(env, bitmap);
+  maybeLogStatus(*s, timestamp);
+  return toArray(env, overlay);
+}
+
+// Inertial samples straight from the sensor thread: seconds, device axes.
+JNIEXPORT void JNICALL Java_app_sfmscan_Native_addGyro(JNIEnv*, jobject, jdouble t, jfloat x,
+                                                       jfloat y, jfloat z) {
+  if (std::shared_ptr<sfm::Scanner> s = scanner()) s->addGyro(t, cv::Vec3d(x, y, z));
+}
+
+JNIEXPORT void JNICALL Java_app_sfmscan_Native_addAccel(JNIEnv*, jobject, jdouble t, jfloat x,
+                                                        jfloat y, jfloat z) {
+  if (std::shared_ptr<sfm::Scanner> s = scanner()) s->addAccel(t, cv::Vec3d(x, y, z));
+}
+
+JNIEXPORT void JNICALL Java_app_sfmscan_Native_finish(JNIEnv*, jobject) {
+  if (std::shared_ptr<sfm::Scanner> s = scanner()) s->finish();
+}
+
+JNIEXPORT void JNICALL Java_app_sfmscan_Native_reset(JNIEnv*, jobject) {
+  std::shared_ptr<sfm::Scanner> old;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    old.swap(gScanner);
+    gScanId++;
+  }
+  resetStatusLog();
+  // `old` stops its worker threads here, outside the lock.
+}
+
+// out: state (sfm::State, 0-4 including Coasting), keyframes, sparse points, dense points,
+// tracks, mapped tracks, dense queue, inertial state (sfm::InertialState).
+JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_status(JNIEnv* env, jobject, jintArray out) {
+  std::shared_ptr<sfm::Scanner> s = scanner();
+  if (!s || env->GetArrayLength(out) < 8) return JNI_FALSE;
+  const sfm::Status st = s->status();
+  const jint v[8] = {(jint)st.state, st.keyframes, st.sparsePoints, st.densePoints,
+                     st.tracks,      st.mapped,    st.denseQueue,   (jint)st.inertial};
+  env->SetIntArrayRegion(out, 0, 8, v);
+  return JNI_TRUE;
+}
+
+// out: inertial state, attempted (0/1), scale, scaleSigma, withdrawals, withdrawnScale, from
+// sfm::InertialStatus (see scanner.hpp for their meaning in each state). For the status line.
+JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_inertialValues(JNIEnv* env, jobject,
+                                                                  jdoubleArray out) {
+  std::shared_ptr<sfm::Scanner> s = scanner();
+  if (!s || env->GetArrayLength(out) < 6) return JNI_FALSE;
+  const sfm::InertialStatus st = s->inertialStatus();
+  const jdouble v[6] = {(jdouble)(int)st.state,   st.attempted ? 1.0 : 0.0,
+                        st.scale,                 st.scaleSigma,
+                        (jdouble)st.withdrawals,  st.withdrawnScale};
+  env->SetDoubleArrayRegion(out, 0, 6, v);
+  return JNI_TRUE;
+}
+
+// Pins the latest snapshot for drawing. meta: point count, line vertex count, centre xyz, radius,
+// up xyz, point spacing, metric (1 when the coordinates are metres). Returns an id that changes
+// whenever the points do.
+JNIEXPORT jlong JNICALL Java_app_sfmscan_Native_acquireSnapshot(JNIEnv* env, jobject,
+                                                                jfloatArray meta) {
+  std::shared_ptr<sfm::Scanner> s;
+  jlong scanId;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    s = gScanner;
+    scanId = gScanId;
+  }
+  jfloat m[11] = {0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0};
+  if (!s) {
+    gHeld.reset();
+    gHeldPoints.reset();
+    if (env->GetArrayLength(meta) >= 11) env->SetFloatArrayRegion(meta, 0, 11, m);
+    return scanId << 32;
+  }
+  gHeld = s->snapshot();
+  gHeldPoints = gHeld->points;
+  m[0] = (jfloat)gHeldPoints->size();
+  m[1] = (jfloat)gHeld->lines.size();
+  for (int i = 0; i < 3; i++) {
+    m[2 + i] = gHeld->center[i];
+    m[6 + i] = gHeld->up[i];
+  }
+  m[5] = gHeld->radius;
+  m[9] = gHeld->pointSpacing;
+  m[10] = gHeld->metric ? 1.f : 0.f;
+  if (env->GetArrayLength(meta) >= 11) env->SetFloatArrayRegion(meta, 0, 11, m);
+  return (scanId << 32) | (jlong)(gHeld->pointsVersion & 0xffffffffu);
+}
+
+// Vertex data of the pinned snapshot: 16 bytes each, float xyz then RGBA bytes.
+JNIEXPORT jobject JNICALL Java_app_sfmscan_Native_pointsBuffer(JNIEnv* env, jobject) {
+  if (!gHeldPoints || gHeldPoints->empty()) return nullptr;
+  return env->NewDirectByteBuffer((void*)gHeldPoints->data(),
+                                  (jlong)(gHeldPoints->size() * sizeof(sfm::Vertex)));
+}
+
+JNIEXPORT jobject JNICALL Java_app_sfmscan_Native_linesBuffer(JNIEnv* env, jobject) {
+  if (!gHeld || gHeld->lines.empty()) return nullptr;
+  return env->NewDirectByteBuffer((void*)gHeld->lines.data(),
+                                  (jlong)(gHeld->lines.size() * sizeof(sfm::Vertex)));
+}
+
+JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_savePly(JNIEnv* env, jobject, jstring jpath) {
+  std::shared_ptr<sfm::Scanner> s = scanner();
+  if (!s) return JNI_FALSE;
+  const char* c = env->GetStringUTFChars(jpath, nullptr);
+  const std::string path(c ? c : "");
+  if (c) env->ReleaseStringUTFChars(jpath, c);
+  return s->savePly(path) ? JNI_TRUE : JNI_FALSE;
+}
+
+}  // extern "C"

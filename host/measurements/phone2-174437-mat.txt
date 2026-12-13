@@ -1,0 +1,32 @@
+# Picks for .deps/datasets/phone2/174437: the mouse mat, kept apart from phone2-174437.txt so
+# that the taped desk alone sets that file's calibration and its --max-err gate.
+#   sfm_host measure .deps/datasets/phone2/174437 host/measurements/phone2-174437-mat.txt
+#
+# Tape: 8 5/8 x 7 1/8 in = 219.1 x 181.0 mm, about 1.5 mm per edge; rounded corners. Each
+# corner is where two fitted straight edges meet ('FRAME L ...' lines from
+# `sfm_host measure quad ... --trim 0.2 --inside dark`, frames 300-330, 10-11 s).
+#
+# Labels here are by image position in these views (MBR = the topmost corner in the stored
+# frame, MFR = the rightmost, next clockwise), not necessarily the same physical
+# corners as in 173213/173318.
+# The other two corners sit against the laptop and their edge fits lock onto the laptop's
+# outline (7 and 13 px residuals), so only MBR-MFR is used. Which tape edge it is: this
+# map's scale is checked by the desk to 0.6%, and the edge comes out at 0.22 m, so it is the
+# 219.1 mm edge (as the 181.0 mm edge it would be 22% off). The images alone do not settle it:
+# the single-view quads are too far from rectangular (fourth corner occluded) to give the
+# mat's aspect ratio.
+landmark MBR mouse mat, the topmost corner in the stored frame
+330 L 195.8 371.0 296.1 245.0 296.2 244.7 396.4 374.7
+310 L 199.2 271.2 291.7 130.7 291.9 130.6 359.7 245.2
+300 L 192.1 220.7 288.7 68.1 288.6 68.1 340.9 171.3
+305 L 181.8 248.3 288.1 100.9 287.6 100.8 348.7 211.5
+315 L 197.2 292.6 290.0 161.6 290.5 161.7 366.3 279.8
+325 L 186.9 338.0 286.6 216.0 286.4 216.2 381.5 346.4
+landmark MFR mouse mat, the rightmost corner in the stored frame
+330 L 296.2 244.7 396.4 374.7 397.7 376.3 304.3 450.0
+310 L 291.9 130.6 359.7 245.2 360.3 246.2 242.2 323.2
+300 L 288.6 68.1 340.9 171.3 341.9 172.8 230.8 244.8
+305 L 287.6 100.8 348.7 211.5 349.0 211.9 237.7 284.8
+315 L 290.5 161.7 366.3 279.8 366.4 279.9 265.0 349.0
+325 L 286.4 216.2 381.5 346.4 381.4 346.6 276.4 422.7
+length MBR MFR 0.2191+-0.0015 mat, long edge (tape)

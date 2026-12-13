@@ -1,0 +1,387 @@
+package app.sfmscan
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.util.Log
+import android.view.MotionEvent
+import android.view.View
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.hypot
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
+
+/**
+ * Shows the model as it is built: coloured points, the camera path and the camera's current
+ * frustum. The view keeps the model framed as it grows; drag to orbit around the gravity axis,
+ * pinch to zoom, drag with two fingers to pan.
+ *
+ * Draws on demand: call requestRender() when the model may have changed.
+ *
+ * Once the scanner reports the model in metres, [scaleBar] is kept sized for the current view.
+ */
+class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Renderer {
+
+    // View state, written by touch on the UI thread and read on the GL thread.
+    @Volatile private var yaw = 0f
+    @Volatile private var pitch = DEFAULT_PITCH
+    @Volatile private var zoom = 1f
+    @Volatile private var panX = 0f  // in model radii, along the view's right and up
+    @Volatile private var panY = 0f
+
+    /** Shown while the model is metric. */
+    var scaleBar: ScaleBar? = null
+
+    // GL thread state.
+    private var program = 0
+    private var uMvp = 0
+    private var uPointScale = 0
+    private var vboPoints = 0
+    private var vboLines = 0
+    private var pointCount = 0
+    private var lineCount = 0
+    private var lastId = Long.MIN_VALUE
+    @Volatile private var viewW = 1
+    @Volatile private var viewH = 1
+    private val meta = FloatArray(Native.META_SIZE)
+    private val center = FloatArray(3)
+    private var radius = 0f
+    private var metric = false
+    private val view = FloatArray(16)
+    private val proj = FloatArray(16)
+    private val mvp = FloatArray(16)
+
+    init {
+        setEGLContextClientVersion(3)
+        setRenderer(this)
+        renderMode = RENDERMODE_WHEN_DIRTY
+    }
+
+    fun resetView() {
+        yaw = 0f
+        pitch = DEFAULT_PITCH
+        zoom = 1f
+        panX = 0f
+        panY = 0f
+        requestRender()
+    }
+
+    // ---------------------------------------------------------------- rendering
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        program = link(VERTEX_SHADER, FRAGMENT_SHADER)
+        uMvp = GLES30.glGetUniformLocation(program, "uMvp")
+        uPointScale = GLES30.glGetUniformLocation(program, "uPointScale")
+        val ids = IntArray(2)
+        GLES30.glGenBuffers(2, ids, 0)
+        vboPoints = ids[0]
+        vboLines = ids[1]
+        pointCount = 0
+        lineCount = 0
+        lastId = Long.MIN_VALUE
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glClearColor(0.055f, 0.06f, 0.075f, 1f)
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewW = width.coerceAtLeast(1)
+        viewH = height.coerceAtLeast(1)
+        GLES30.glViewport(0, 0, viewW, viewH)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        val id = Native.acquireSnapshot(meta)
+        val n = meta[0].toInt()
+        val nLines = meta[1].toInt()
+        val newScan = (id ushr 32) != (lastId ushr 32)
+        if (id != lastId) {
+            lastId = id
+            val buf = Native.pointsBuffer()
+            pointCount = if (buf == null) 0 else n
+            if (buf != null) {
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboPoints)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, n * VERTEX_BYTES, buf, GLES30.GL_DYNAMIC_DRAW)
+            }
+        }
+        val lines = Native.linesBuffer()
+        lineCount = if (lines == null) 0 else nLines
+        if (lines != null) {
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboLines)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, nLines * VERTEX_BYTES, lines, GLES30.GL_STREAM_DRAW)
+        }
+
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+        if (pointCount == 0 && lineCount == 0) {
+            radius = 0f
+            scaleBar?.update(0f)
+            return
+        }
+
+        // Ease towards the model's centre and size so the framing follows the model as it grows.
+        // At the switch to metric the scanner moves the whole model into a new frame (metres,
+        // z up), and if it later withdraws metric (the IMU contradicting the scale) the model
+        // goes back to its old units until re-alignment; either switch jumps to the new framing
+        // instead of gliding across, and the scale bar follows meta[10] every frame. Nothing here
+        // latches metric. Later refinements of the
+        // scale are small similarities: easing through them is fine, and nothing else here is
+        // kept in model units (zoom is relative, pan is in model radii).
+        val targetRadius = meta[5]
+        val nowMetric = meta[10] > 0.5f
+        val reframe = nowMetric != metric
+        metric = nowMetric
+        if (newScan || reframe || radius <= 0f) {
+            for (i in 0..2) center[i] = meta[2 + i]
+            radius = targetRadius
+        } else {
+            for (i in 0..2) center[i] += (meta[2 + i] - center[i]) * EASE
+            radius += (targetRadius - radius) * EASE
+            val off = hypot(hypot(meta[2] - center[0], meta[3] - center[1]), meta[4] - center[2])
+            if (off > 0.002f * radius || kotlin.math.abs(targetRadius - radius) > 0.002f * radius) requestRender()
+        }
+
+        // Orbit basis: `up` is gravity-up; `fwd` is the first camera's viewing direction, levelled.
+        // That holds before metric, when the model is in the first keyframe's camera frame. Once
+        // metric (z up) +z is vertical, so `fwd` falls back to the model's y axis, levelled: a
+        // fixed but arbitrary heading, so the view may turn once at the switch.
+        val up = normalized(floatArrayOf(meta[6], meta[7], meta[8]))
+        var fwd = levelled(floatArrayOf(0f, 0f, 1f), up)
+        if (length(fwd) < 0.2f) fwd = levelled(floatArrayOf(0f, 1f, 0f), up)
+        fwd = normalized(fwd)
+        val right = cross(fwd, up)
+        val cp = cos(pitch)
+        val sp = sin(pitch)
+        val cy = cos(yaw)
+        val sy = sin(yaw)
+        // Unit vector from the target to the eye.
+        val dir = FloatArray(3) { cp * (-fwd[it] * cy + right[it] * sy) + sp * up[it] }
+        val viewRight = normalized(cross(up, dir))
+        val viewUp = cross(dir, viewRight)
+        val dist = radius * framing() / zoom
+        val target = FloatArray(3) { center[it] + (viewRight[it] * panX + viewUp[it] * panY) * radius }
+        Matrix.setLookAtM(
+            view, 0,
+            target[0] + dir[0] * dist, target[1] + dir[1] * dist, target[2] + dir[2] * dist,
+            target[0], target[1], target[2],
+            up[0], up[1], up[2],
+        )
+        Matrix.perspectiveM(proj, 0, FOV_DEG, viewW.toFloat() / viewH, dist * 0.02f, dist * 40f + radius * 20f)
+        Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
+
+        GLES30.glUseProgram(program)
+        GLES30.glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
+        // Point size in pixels = world size * focal length in pixels / depth. Sized a little over
+        // the spacing of the dense points so surfaces close up.
+        val spacing = if (meta[9] > 0f) meta[9] else radius * 0.01f
+        val focalPx = viewH / (2f * tan(Math.toRadians(FOV_DEG / 2.0)).toFloat())
+        GLES30.glUniform1f(uPointScale, spacing * 1.5f * focalPx)
+        // A metre at the orbit target's depth spans focalPx / dist pixels.
+        scaleBar?.update(if (meta[10] > 0.5f) focalPx / dist else 0f)
+        if (pointCount > 0) draw(vboPoints, GLES30.GL_POINTS, pointCount)
+        if (lineCount > 0) {
+            GLES30.glLineWidth(3f)
+            draw(vboLines, GLES30.GL_LINES, lineCount)
+        }
+    }
+
+    /** Eye distance, in model radii, at which the model fits the narrower side of the view. */
+    private fun framing(): Float {
+        val aspect = viewW.toFloat() / viewH
+        return FIT_MARGIN / (tan(Math.toRadians(FOV_DEG / 2.0)).toFloat() * minOf(1f, aspect))
+    }
+
+    private fun draw(vbo: Int, mode: Int, count: Int) {
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, VERTEX_BYTES, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 4, GLES30.GL_UNSIGNED_BYTE, true, VERTEX_BYTES, 12)
+        GLES30.glDrawArrays(mode, 0, count)
+    }
+
+    private fun link(vertex: String, fragment: String): Int {
+        val p = GLES30.glCreateProgram()
+        for ((type, src) in listOf(GLES30.GL_VERTEX_SHADER to vertex, GLES30.GL_FRAGMENT_SHADER to fragment)) {
+            val s = GLES30.glCreateShader(type)
+            GLES30.glShaderSource(s, src)
+            GLES30.glCompileShader(s)
+            val ok = IntArray(1)
+            GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
+            if (ok[0] == 0) Log.e(TAG, "shader: " + GLES30.glGetShaderInfoLog(s))
+            GLES30.glAttachShader(p, s)
+        }
+        GLES30.glLinkProgram(p)
+        val ok = IntArray(1)
+        GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0)
+        if (ok[0] == 0) Log.e(TAG, "program: " + GLES30.glGetProgramInfoLog(p))
+        return p
+    }
+
+    // ---------------------------------------------------------------- touch
+
+    private var lastX = 0f
+    private var lastY = 0f
+    private var lastSpan = 0f
+    private var pointers = 0
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val count = e.pointerCount
+        // Centroid and spread of the fingers still down.
+        var cx = 0f
+        var cy = 0f
+        var n = 0
+        val lifting = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
+        for (i in 0 until count) {
+            if (i == lifting) continue
+            cx += e.getX(i)
+            cy += e.getY(i)
+            n++
+        }
+        if (n == 0) return true
+        cx /= n
+        cy /= n
+        var span = 0f
+        for (i in 0 until count) {
+            if (i == lifting) continue
+            span += hypot(e.getX(i) - cx, e.getY(i) - cy)
+        }
+        span /= n
+
+        if (e.actionMasked != MotionEvent.ACTION_MOVE || n != pointers) {
+            // A finger went down or up: restart from here so the view does not jump.
+            pointers = n
+        } else if (n == 1) {
+            yaw -= (cx - lastX) * ORBIT_RATE
+            pitch = (pitch + (cy - lastY) * ORBIT_RATE).coerceIn(-1.45f, 1.45f)
+        } else {
+            if (lastSpan > 1f && span > 1f) zoom = (zoom * span / lastSpan).coerceIn(0.2f, 40f)
+            // Move the model with the fingers: pixels -> model radii at the target's depth.
+            val k = 2f * tan(Math.toRadians(FOV_DEG / 2.0)).toFloat() * framing() / zoom / height
+            panX -= (cx - lastX) * k
+            panY += (cy - lastY) * k
+        }
+        lastX = cx
+        lastY = cy
+        lastSpan = span
+        requestRender()
+        return true
+    }
+
+    private companion object {
+        const val TAG = "sfmscan"
+        const val VERTEX_BYTES = 16
+        const val FOV_DEG = 50f
+        const val FIT_MARGIN = 1.15f
+        const val EASE = 0.15f
+        const val DEFAULT_PITCH = 0.5f
+        const val ORBIT_RATE = 0.007f
+
+        const val VERTEX_SHADER = """#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec4 aCol;
+uniform mat4 uMvp;
+uniform float uPointScale;
+out vec4 vCol;
+void main() {
+  gl_Position = uMvp * vec4(aPos, 1.0);
+  gl_PointSize = clamp(uPointScale / gl_Position.w, 2.0, 28.0);
+  vCol = aCol;
+}
+"""
+        const val FRAGMENT_SHADER = """#version 300 es
+precision mediump float;
+in vec4 vCol;
+out vec4 color;
+void main() { color = vCol; }
+"""
+
+        fun length(v: FloatArray) = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+        fun normalized(v: FloatArray): FloatArray {
+            val l = length(v)
+            return if (l < 1e-9f) floatArrayOf(-1f, 0f, 0f) else floatArrayOf(v[0] / l, v[1] / l, v[2] / l)
+        }
+
+        fun cross(a: FloatArray, b: FloatArray) = floatArrayOf(
+            a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0],
+        )
+
+        /** v with its component along the unit vector `up` removed. */
+        fun levelled(v: FloatArray, up: FloatArray): FloatArray {
+            val d = v[0] * up[0] + v[1] * up[1] + v[2] * up[2]
+            return floatArrayOf(v[0] - d * up[0], v[1] - d * up[1], v[2] - d * up[2])
+        }
+    }
+}
+
+/**
+ * A scale bar for the model view: a round length (1, 2 or 5 times a power of ten) drawn about as
+ * long as it appears at the centre of the model, which is where the view orbits and zooms.
+ * Hidden while [update] is given 0 (the model's scale is not known).
+ */
+class ScaleBar(context: Context) : View(context) {
+    @Volatile private var pxPerMetre = 0f
+    private val density = resources.displayMetrics.density
+    private val line = Paint().apply {
+        isAntiAlias = true
+        color = Color.WHITE
+        strokeWidth = 2f * density
+        strokeCap = Paint.Cap.ROUND
+        setShadowLayer(3f, 0f, 1f, Color.BLACK)
+    }
+    private val label = Paint().apply {
+        isAntiAlias = true
+        color = Color.WHITE
+        textSize = 13f * density
+        setShadowLayer(4f, 0f, 1f, Color.BLACK)
+    }
+
+    /** Pixels per metre at the model's centre, 0 to hide. Any thread. */
+    fun update(pixelsPerMetre: Float) {
+        val old = pxPerMetre
+        if (pixelsPerMetre == old || (old > 0f && kotlin.math.abs(pixelsPerMetre - old) < 0.003f * old)) return
+        pxPerMetre = pixelsPerMetre
+        postInvalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val ppm = pxPerMetre
+        if (ppm <= 0f || width == 0) return
+        // The longest round length that fits in maxPx.
+        val maxPx = minOf(width - 8f * density, 140f * density)
+        val maxMetres = maxPx / ppm
+        val decade = 10.0.pow(floor(log10(maxMetres.toDouble())))
+        val metres = listOf(5.0, 2.0, 1.0).map { it * decade }.first { it <= maxMetres }
+        val px = (metres * ppm).toFloat()
+        val x0 = 4f * density
+        val y = height - 6f * density
+        val tick = 5f * density
+        canvas.drawLine(x0, y, x0 + px, y, line)
+        canvas.drawLine(x0, y - tick, x0, y, line)
+        canvas.drawLine(x0 + px, y - tick, x0 + px, y, line)
+        canvas.drawText(lengthLabel(metres), x0, y - tick - 4f * density, label)
+    }
+
+    private companion object {
+        fun lengthLabel(m: Double): String = when {
+            m >= 1.0 -> "${round(m)} m"
+            m >= 0.01 -> "${round(m * 100)} cm"
+            else -> "${round(m * 1000)} mm"
+        }
+
+        /** 1, 2 or 5 times a power of ten, without float noise ("0.2", "50"). */
+        fun round(v: Double): String =
+            if (v >= 1) Math.round(v).toString() else java.math.BigDecimal(v).round(java.math.MathContext(1)).toPlainString()
+    }
+}

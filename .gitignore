@@ -1,0 +1,20 @@
+.gradle/
+.kotlin/
+build/
+.cxx/
+local.properties
+*.iml
+.idea/
+*.keystore
+*.jks
+
+# Host-test OpenCV checkout and build (host/setup_opencv.sh recreates it).
+.deps/
+
+# Reference checkout of another project; not part of this one.
+parallax/
+
+# Default output folders of the host tool (clouds, trajectories, renders).
+/euroc-out/
+/replay-out/
+/sfm-out/

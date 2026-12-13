@@ -1,0 +1,1970 @@
+#include "scanner.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+#include <opencv2/calib3d.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
+
+#include "ba.hpp"
+#include "dense.hpp"
+#include "vi_ba.hpp"
+#include "vio.hpp"
+
+namespace sfm {
+namespace {
+
+struct Obs {
+  int kf;
+  cv::Point2f px;
+};
+
+struct MapPoint {
+  cv::Vec3d X;
+  cv::Vec3b bgr;
+  std::vector<Obs> obs;  // in keyframe order
+  bool bad = false;
+};
+
+// A corner followed from frame to frame. Until it has a map point it collects its keyframe
+// observations in `obs`, waiting for enough parallax to triangulate.
+struct Track {
+  cv::Point2f px;    // position in the current frame
+  cv::Point2f kfPx;  // position in the last keyframe (or the bootstrap reference frame)
+  int mp = -1;
+  int kf = -1;       // the keyframe that last observed its map point through this track
+  std::vector<Obs> obs;
+};
+
+// One background thread running jobs in order, created on first use.
+class Worker {
+ public:
+  ~Worker() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (t_.joinable()) t_.join();
+  }
+  void post(std::function<void()> job) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      jobs_.push_back(std::move(job));
+    }
+    if (!t_.joinable()) t_ = std::thread([this] { loop(); });
+    cv_.notify_all();
+  }
+  // Blocks until every job posted so far has run.
+  void wait() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return jobs_.empty() && !busy_; });
+  }
+
+ private:
+  void loop() {
+    std::unique_lock<std::mutex> lk(mu_);
+    for (;;) {
+      cv_.wait(lk, [&] { return stop_ || !jobs_.empty(); });
+      if (stop_) return;
+      std::function<void()> job = std::move(jobs_.front());
+      jobs_.pop_front();
+      busy_ = true;
+      lk.unlock();
+      job();
+      lk.lock();
+      busy_ = false;
+      cv_.notify_all();
+    }
+  }
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> jobs_;
+  bool busy_ = false, stop_ = false;
+  std::thread t_;
+};
+
+struct DensePt {  // in the coordinates of the keyframe that owns it
+  float x, y, z;
+  uint8_t b, g, r;
+  uint8_t support;  // later keyframes whose stereo agreed with this point
+};
+
+struct Keyframe {
+  int id = 0, frameIdx = 0;
+  Pose pose;
+  cv::Mat gray, colorHalf;  // released once dense stereo no longer needs them
+  std::vector<int> mps;     // map points observed here (may include bad ones)
+  // Dense stereo result. zgrid/idx are half-resolution maps of this keyframe's raw depth and of
+  // the entry in dpts each cell produced; they are dropped once two newer keyframes have used
+  // them for cross-checking.
+  cv::Mat zgrid, idx;
+  std::vector<DensePt> dpts;
+};
+
+template <class T>
+T percentile(std::vector<T>& v, double q) {
+  size_t k = std::min(v.size() - 1, (size_t)(q * (v.size() - 1) + 0.5));
+  std::nth_element(v.begin(), v.begin() + k, v.end());
+  return v[k];
+}
+
+inline cv::Vec3d row3(const cv::Matx33d& R) { return cv::Vec3d(R(2, 0), R(2, 1), R(2, 2)); }
+
+// Half-resolution cell of a full-resolution pixel coordinate (cell k covers pixels 2k, 2k+1).
+// Rotation angle of R, radians.
+inline double rotAngle(const cv::Matx33d& R) {
+  return std::acos(std::min(1.0, std::max(-1.0, 0.5 * (R(0, 0) + R(1, 1) + R(2, 2) - 1))));
+}
+
+inline int halfCell(double px) { return (int)std::floor(px * 0.5 + 0.25); }
+
+cv::Vec3b colorAt(const cv::Mat& colorHalf, cv::Point2f px) {
+  int x = std::min(std::max(halfCell(px.x), 0), colorHalf.cols - 1);
+  int y = std::min(std::max(halfCell(px.y), 0), colorHalf.rows - 1);
+  return colorHalf.at<cv::Vec3b>(y, x);
+}
+
+// Midpoint triangulation of one correspondence. Fails on low parallax, on points behind either
+// camera and on reprojection error above maxReproj pixels.
+bool triangulate(const Intrinsics& K, const Pose& Pa, const Pose& Pb, cv::Point2f pa,
+                 cv::Point2f pb, double cosMinAngle, double maxReproj, cv::Vec3d& X) {
+  cv::Vec3d da = Pa.R.t() * cv::Vec3d((pa.x - K.cx) / K.fx, (pa.y - K.cy) / K.fy, 1.0);
+  cv::Vec3d db = Pb.R.t() * cv::Vec3d((pb.x - K.cx) / K.fx, (pb.y - K.cy) / K.fy, 1.0);
+  da *= 1.0 / cv::norm(da);
+  db *= 1.0 / cv::norm(db);
+  double b = da.dot(db);
+  if (b > cosMinAngle) return false;
+  cv::Vec3d Ca = Pa.center(), Cb = Pb.center(), w = Ca - Cb;
+  double dd = da.dot(w), e = db.dot(w), denom = 1.0 - b * b;
+  double sa = (b * e - dd) / denom, sb = (e - b * dd) / denom;
+  if (sa <= 0 || sb <= 0) return false;
+  X = 0.5 * (Ca + sa * da + Cb + sb * db);
+  cv::Point2d ua, ub;
+  if (!project(K, Pa, X, ua) || !project(K, Pb, X, ub)) return false;
+  return cv::norm(ua - cv::Point2d(pa)) < maxReproj && cv::norm(ub - cv::Point2d(pb)) < maxReproj;
+}
+
+inline Vertex vertex(const cv::Vec3d& X, uint8_t r, uint8_t g, uint8_t b) {
+  return Vertex{(float)X[0], (float)X[1], (float)X[2], r, g, b, 255};
+}
+
+// ---- inertial tuning (only used with an IMU) ----
+// Reprojection noise for the visual-inertial bundle adjustment, pixels at 640 wide: sets how
+// much the IMU factors may pull the keyframes away from the image evidence.
+constexpr double kViPixelSigma = 1.0;
+// Bias prior on the first keyframe of the window, about its last estimate: how fast the
+// window's biases may move away from the past (rad/s, m/s^2).
+constexpr double kGyroBiasPrior = 1e-3, kAccelBiasPrior = 0.02;
+
+// Coasting gives up after this long or when the dead-reckoned position is this uncertain.
+constexpr double kMaxCoastS = 2.0, kMaxCoastSigma = 0.15;
+
+}  // namespace
+
+struct Scanner::Impl {
+  Intrinsics K;
+  cv::Size size;
+  Config cfg;
+  double s = 1;  // pixel-threshold scale
+  cv::Matx33d Kmat;
+  cv::Size kltWin;
+  double cosMinTri = 1;
+
+  // ---- tracking thread only ----
+  State state = State::Initializing;
+  int frameIdx = -1;
+  std::vector<cv::Mat> prevPyr;
+  std::vector<Track> tracks;
+  Pose curPose;
+  cv::Mat refGray, refColor;  // bootstrap reference frame
+  cv::Vec3d refUp = cv::Vec3d(0, 0, 0);
+  int refFrame = -1, refTrackCount = 0, lastInitTry = -100;
+  int framesSinceKf = 0, mappedAtKf = 0;
+  // Relocalisation targets: the last few keyframes' images and mapped corners, newest last. More
+  // than one, because the last keyframe is often the worst view to come back to: one taken
+  // while the lens was being covered (dark, flat), or in the blur that ended tracking.
+  struct RelocTarget {
+    std::vector<cv::Mat> pyr;
+    std::vector<cv::Point2f> pts;
+    std::vector<int> mps;
+    cv::Mat small;  // 160x120 float, for the global shift
+    double mean = 0;  // mean grey level
+  };
+  std::deque<RelocTarget> reloc;
+  static constexpr size_t kRelocTargets = 8;
+  int relocTry = 0;
+  double prevMean = -1;  // previous frame's mean grey level
+  cv::Vec3d lastKfCenter = cv::Vec3d(0, 0, 0);
+  cv::Mat hann;
+  std::vector<int> ptStamp;
+  int stamp = 0;
+
+  // ---- inertial, tracking thread only; null without an IMU (see vio.hpp) ----
+  std::unique_ptr<Vio> vio;
+  double frameT = -1, prevFrameT = -1;  // timestamps of this frame and the previous one
+  double refT = -1;                     // and of the bootstrap reference frame
+  double coastFrom = -1;                // when the pose being coasted on was last seen
+  // This frame's motion according to the IMU.
+  struct Prediction {
+    bool rot = false;      // R: camera rotation since the previous frame, from the gyro
+    cv::Matx33d R = cv::Matx33d::eye();
+    // The rotation the image is expected to make (see RotPredictors): R itself with a camera
+    // that turns with the body, something else when the stream is stabilised. Used for the KLT
+    // and PnP starting points only, never as a measurement.
+    cv::Matx33d Rimg = cv::Matx33d::eye();
+    cv::Matx33d cand[3];   // the candidates (RotPredictors), for scoring once the pose is known
+    bool candOk[3] = {false, false, false};
+    bool pose = false;     // P: predicted camera pose
+    bool inertial = false; // P was propagated from a metric state (position included); else
+                           // it is the previous pose turned by R
+    Pose P;
+    double sigma = 0;      // position uncertainty of an inertial P, metres
+  } pred;
+  // Which predictor of the image's frame-to-frame rotation to trust for the KLT starting points.
+  // A camera rigidly attached to the IMU turns exactly with the gyro. A stabilised phone stream
+  // does not: its orientation is a smoothed copy of the body's (host `vicheck` measures it), so
+  // during a quick pan the image lags the gyro by degrees, and KLT started where the gyro says
+  // converges on the wrong slat of a periodic texture (blinds) and passes the forward-backward
+  // check with the same offset; mapped points then dwindle and tracking is lost (seen on real
+  // recordings where visual-only tracking never fails). The candidates, scored every tracked
+  // frame against the rotation the pose solver then finds (running mean of the angle error):
+  //   0: the gyro rotation;
+  //   1: the gyro plus the previous frame's image-minus-gyro rotation (a stabiliser's correction
+  //      changes smoothly, so its last rate is a good guess of the next);
+  //   2: the previous frame's image rotation (constant angular velocity, no gyro).
+  // The gyro is used unless another candidate is clearly better.
+  struct RotPredictors {
+    bool havePrev = false;                 // the previous frame pair was tracked, with a gyro rotation
+    cv::Matx33d prevVis, prevGyro;         // that pair's image and gyro rotations
+    double err[3] = {0, 0, 0};             // running mean angle error, radians
+    int n = 0;                             // frames scored
+    int use = 0;
+  } rp;
+  Pose prevPose;          // the previous frame's pose, when it was tracked
+  bool prevTracked = false;
+
+  // ---- the map: guarded by mapMu. The tracking thread is the only writer of keyframe poses,
+  // keyframe lists and map points, so it reads them without the lock and takes it to write. The
+  // dense thread owns the dense fields and takes the lock for every access.
+  mutable std::mutex mapMu;
+  std::deque<Keyframe> kfs;
+  std::vector<MapPoint> pts;
+  cv::Vec3d up = cv::Vec3d(-1, 0, 0);
+  std::deque<int> denseRecent;  // keyframes that still hold zgrid/idx
+  int imagesReleased = 0;
+  double scaleTotal = 1;   // product of every rescale so far (dense results computed before
+                           // one are scaled to match)
+  bool metricMap = false;  // coordinates are metres, z up
+
+  mutable std::mutex liveMu;
+  Pose livePose;
+  bool haveLive = false;
+  FramePose lastFrame;
+  InertialStatus istat;  // guarded by liveMu
+
+  // ---- status ----
+  std::atomic<int> aState{0}, aTracks{0}, aMapped{0}, aKfs{0}, aSparse{0}, aDense{0}, aInertial{0};
+  std::atomic<bool> finished{false}, quit{false};
+
+  // ---- dense worker ----
+  std::mutex qMu;
+  std::condition_variable qCv;
+  std::deque<int> queue;
+  bool denseBusy = false;
+  std::thread denseThread;
+
+  // ---- publisher ----
+  mutable std::mutex pubMu;
+  std::condition_variable pubCv;
+  bool mapDirty = false, liveDirty = false, building = false;
+  std::shared_ptr<const Snapshot> current;
+  uint64_t version = 0;
+  std::thread pubThread;
+
+  // ---- keyframe back end (tracking thread; see startBackend) ----
+  // A keyframe's bundle adjustment in flight: its problem (built from the map on the tracking
+  // thread), solved in place on `backWorker`, and what is needed to store the answer.
+  struct Backend {
+    bool pending = false;
+    int kf = -1;          // the keyframe it was started at (the newest until it is collected)
+    int collectAt = 0;    // frameIdx at which to collect it, if no keyframe comes first
+    bool inertial = false, solve = false, first = false;
+    BAProblem p;          // visual
+    ViBAProblem vp;       // visual-inertial
+    ViBAResult vres;
+    int a0 = 0, n = 0, w0 = 0, oldest = 0;
+    double td = 0;
+    std::vector<char> linkWasValid;  // visual-inertial: per keyframe k, link k valid when started
+    std::vector<int> ids, kfOf, camOf;
+    double ms = 0;
+  } be;
+  Worker backWorker;  // after `be`, which its job writes: destroyed (joined) first
+  // Held by processFrame, and by finish() to collect the last back end: the app calls finish()
+  // from its UI thread while frames may still be in processFrame on the camera's.
+  std::mutex trackMu;
+
+  Impl(const Intrinsics& K_, cv::Size size_, const Config& cfg_) : K(K_), size(size_), cfg(cfg_) {
+    if (const char* e = std::getenv("SFM_BA_WINDOW")) cfg.baWindow = std::max(3, std::atoi(e));  // experiment
+    if (cfg.focusCorrection && cfg.focusDiopters > 0 && cfg.focalLengthMm > 0) {
+      const double m = 1 / (1 - 1e-3 * cfg.focalLengthMm * cfg.focusDiopters);
+      if (m > 1 && m < 1.2) {
+        K.fx *= m;
+        K.fy *= m;
+      }
+    }
+    s = size.width / 640.0;
+    Kmat = K.K();
+    int w = std::max(9, (int)std::lround(cfg.kltWindow * s)) | 1;
+    kltWin = cv::Size(w, w);
+    cosMinTri = std::cos(cfg.minTriangulationDeg * CV_PI / 180.0);
+    cv::createHanningWindow(hann, cv::Size(160, 120), CV_32F);
+    auto empty = std::make_shared<Snapshot>();
+    empty->points = std::make_shared<std::vector<Vertex>>();
+    current = empty;
+    if (cfg.imu.enabled) vio.reset(new Vio(cfg.imu));
+    pubThread = std::thread([this] { publishLoop(); });
+    if (cfg.dense) denseThread = std::thread([this] { denseLoop(); });
+  }
+
+  ~Impl() {
+    quit = true;
+    {
+      std::lock_guard<std::mutex> lk(qMu);
+    }
+    {
+      std::lock_guard<std::mutex> lk(pubMu);
+    }
+    qCv.notify_all();
+    pubCv.notify_all();
+    if (denseThread.joinable()) denseThread.join();
+    if (pubThread.joinable()) pubThread.join();
+  }
+
+  // ------------------------------------------------------------------ front end
+
+  cv::Mat makeColor(const FrameInput& in, const cv::Mat& gray) {
+    cv::Mat c;
+    if (in.colorHalf) c = in.colorHalf();
+    if (c.empty() || c.type() != CV_8UC3 || c.cols != size.width / 2 || c.rows != size.height / 2) {
+      cv::Mat g;
+      cv::resize(gray, g, cv::Size(size.width / 2, size.height / 2), 0, 0, cv::INTER_AREA);
+      cv::cvtColor(g, c, cv::COLOR_GRAY2BGR);
+    }
+    return c;
+  }
+
+  // Adds corners in the parts of the image no track covers. kfId >= 0 records the detection as
+  // the new tracks' first keyframe observation.
+  void detect(const cv::Mat& gray, int kfId) {
+    int need = cfg.maxTracks - (int)tracks.size();
+    if (need < 20) return;
+    const int bd = (int)std::lround(12 * s);
+    cv::Mat mask(size, CV_8U, cv::Scalar(0));
+    mask(cv::Rect(bd, bd, size.width - 2 * bd, size.height - 2 * bd)).setTo(255);
+    const double minDist = cfg.minFeatureDistance * s;
+    for (const Track& t : tracks) cv::circle(mask, t.px, (int)std::lround(minDist), 0, -1);
+    std::vector<cv::Point2f> corners;
+    cv::goodFeaturesToTrack(gray, corners, need, 0.005, minDist, mask, 3);
+    for (const cv::Point2f& p : corners) {
+      Track t;
+      t.px = t.kfPx = p;
+      if (kfId >= 0) t.obs.push_back({kfId, p});
+      tracks.push_back(std::move(t));
+    }
+  }
+
+  bool inside(const cv::Point2f& p) const {
+    const float bd = (float)(6 * s);
+    return p.x >= bd && p.y >= bd && p.x < size.width - bd && p.y < size.height - bd;
+  }
+
+  // Follows every track from the previous frame into this one; drops the ones that fail the
+  // forward-backward check. With an IMU prediction each search starts where the corner is
+  // expected to be, which is what keeps quick wrist turns trackable.
+  //
+  // If that start loses most of the tracks, or most of the mapped ones, in one frame, the
+  // failed ones are searched again from simpler starts: the pixel turned by the rotation alone
+  // (when the first start projected map points through a predicted metric pose), then where
+  // the corner was (the visual-only search). Each track keeps the first search that passes.
+  // A prediction can be wrong in ways the search cannot recover from: on a stabilised stream
+  // the image does not turn as the gyro says, and over periodic texture (blinds, tiles) a start
+  // a few pixels off converges on the neighbouring stripe; a predicted position that is off
+  // (EuRoC V1_01 at 88 s: 287 mapped corners, 16 followed) loses the mapped corners while the
+  // unmapped ones, started from the rotation, survive. PnP's RANSAC rejects any wrong matches.
+  void trackKLT(const std::vector<cv::Mat>& pyr) {
+    if (tracks.empty() || prevPyr.empty()) return;
+    const size_t n = tracks.size();
+    std::vector<cv::Point2f> p0(n), p1(n);
+    for (size_t i = 0; i < n; i++) p0[i] = tracks[i].px;
+    std::vector<char> good(n, 0);
+    const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
+    const double fb = cfg.fbThreshold * s;
+    // Searches the tracks not yet followed, from the given starts (none: from where they were).
+    auto search = [&](const std::vector<cv::Point2f>* start) {
+      std::vector<size_t> idx;
+      for (size_t i = 0; i < n; i++)
+        if (!good[i]) idx.push_back(i);
+      if (idx.empty()) return;
+      const size_t m = idx.size();
+      std::vector<cv::Point2f> a(m), g(m), q, back;
+      for (size_t j = 0; j < m; j++) {
+        a[j] = p0[idx[j]];
+        g[j] = start ? (*start)[idx[j]] : a[j];
+      }
+      std::vector<uchar> st, st2;
+      std::vector<float> err;
+      q = g;
+      cv::calcOpticalFlowPyrLK(prevPyr, pyr, a, q, st, err, kltWin, cfg.kltLevels, crit,
+                               cv::OPTFLOW_USE_INITIAL_FLOW);
+      back.resize(m);
+      for (size_t j = 0; j < m; j++) back[j] = a[j] + (q[j] - g[j]);
+      cv::calcOpticalFlowPyrLK(pyr, prevPyr, q, back, st2, err, kltWin, cfg.kltLevels, crit,
+                               cv::OPTFLOW_USE_INITIAL_FLOW);
+      for (size_t j = 0; j < m; j++)
+        if (st[j] && st2[j] && cv::norm(back[j] - a[j]) <= fb && inside(q[j])) {
+          good[idx[j]] = 1;
+          p1[idx[j]] = q[j];
+        }
+    };
+    auto mostlyFailed = [&] {
+      size_t all = 0, ok = 0, mapped = 0, okMapped = 0;
+      for (size_t i = 0; i < n; i++) {
+        all++;
+        ok += good[i];
+        if (tracks[i].mp >= 0) {
+          mapped++;
+          okMapped += good[i];
+        }
+      }
+      return (all >= 50 && ok < all / 2) || (mapped >= 30 && okMapped < mapped / 2);
+    };
+    if (pred.rot || pred.inertial) {
+      const std::vector<cv::Point2f> guess = predictedPositions(true);
+      search(&guess);
+      if (mostlyFailed()) {
+        if (pred.inertial && pred.rot) {
+          const std::vector<cv::Point2f> rot = predictedPositions(false);
+          search(&rot);
+        }
+        search(nullptr);
+      }
+    } else {
+      search(nullptr);
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+      if (!good[i]) continue;
+      tracks[i].px = p1[i];
+      if (k != i) tracks[k] = std::move(tracks[i]);
+      k++;
+    }
+    tracks.resize(k);
+  }
+
+  // Where each track should be in this frame: its map point projected into the predicted pose
+  // when that pose has a metric position, else its pixel turned by the gyro rotation (the
+  // rotation's homography K R K^-1, exact for distant points and good for near ones over a frame).
+  // useMap false: the rotation alone, for every track.
+  std::vector<cv::Point2f> predictedPositions(bool useMap) const {
+    std::vector<cv::Point2f> out(tracks.size());
+    const float lo = (float)(-0.25 * size.width), hi = (float)(1.25 * size.width);
+    for (size_t i = 0; i < tracks.size(); i++) {
+      const Track& t = tracks[i];
+      out[i] = t.px;
+      cv::Point2d uv;
+      if (useMap && pred.inertial && t.mp >= 0 && !pts[t.mp].bad && project(K, pred.P, pts[t.mp].X, uv) &&
+          uv.x > lo && uv.x < hi && uv.y > lo && uv.y < hi) {
+        out[i] = cv::Point2f((float)uv.x, (float)uv.y);
+      } else if (pred.rot) {
+        const cv::Vec3d y = pred.Rimg * cv::Vec3d((t.px.x - K.cx) / K.fx, (t.px.y - K.cy) / K.fy, 1.0);
+        if (y[2] > 0.1) out[i] = cv::Point2f((float)(K.fx * y[0] / y[2] + K.cx), (float)(K.fy * y[1] / y[2] + K.cy));
+      }
+    }
+    return out;
+  }
+
+  double medianFlowSinceKf(bool mappedOnly) const {
+    std::vector<float> d;
+    d.reserve(tracks.size());
+    for (const Track& t : tracks)
+      if (!mappedOnly || t.mp >= 0) d.push_back((float)cv::norm(t.px - t.kfPx));
+    if (d.empty()) return 0;
+    return percentile(d, 0.5);
+  }
+
+  // ------------------------------------------------------------------ bootstrap
+
+  void setReference(const FrameInput& in, const cv::Mat& gray) {
+    tracks.clear();
+    detect(gray, -1);
+    refGray = gray;
+    refColor = makeColor(in, gray);
+    refUp = in.up;
+    refT = frameT;
+    refFrame = frameIdx;
+    refTrackCount = (int)tracks.size();
+    lastInitTry = frameIdx;
+  }
+
+  void initStep(const FrameInput& in, const cv::Mat& gray, const std::vector<cv::Mat>& pyr) {
+    const int n = (int)tracks.size();
+    if (n < std::max(cfg.minInitTracks, (int)(0.4 * refTrackCount)) || frameIdx - refFrame > 150) {
+      setReference(in, gray);
+      return;
+    }
+    if (medianFlowSinceKf(false) < cfg.initParallaxPx * s) return;
+    if (frameIdx - lastInitTry < 3) return;
+    lastInitTry = frameIdx;
+    tryInitialize(in, gray, pyr);
+  }
+
+  bool tryInitialize(const FrameInput& in, const cv::Mat& gray, const std::vector<cv::Mat>& pyr) {
+    const int n = (int)tracks.size();
+    std::vector<cv::Point2f> p0(n), p1(n);
+    for (int i = 0; i < n; i++) {
+      p0[i] = tracks[i].kfPx;
+      p1[i] = tracks[i].px;
+    }
+    const cv::Mat Kcv(Kmat);
+    cv::Mat mask;
+    cv::Mat E = cv::findEssentialMat(p0, p1, Kcv, cv::RANSAC, 0.999, 1.0 * s, 1000, mask);
+    if (E.cols != 3 || E.rows < 3) return false;
+    if (E.rows > 3) E = E.rowRange(0, 3).clone();
+    if (cv::countNonZero(mask) < cfg.minInitPoints) return false;
+    cv::Mat R, t;
+    if (cv::recoverPose(E, p0, p1, Kcv, R, t, mask) < cfg.minInitPoints) return false;
+    R.convertTo(R, CV_64F);
+    t.convertTo(t, CV_64F);
+
+    BAProblem p;
+    p.K = K;
+    p.huber = cfg.baHuberPx * s;
+    p.cams.resize(2);
+    p.cams[1].R = cv::Matx33d(R.ptr<double>());
+    p.cams[1].t = cv::Vec3d(t.ptr<double>());
+    p.camFixed = {1, 0};
+    std::vector<int> owner;
+    const double maxErr = cfg.outlierPx * s;
+    for (int i = 0; i < n; i++) {
+      if (!mask.at<uchar>(i)) continue;
+      cv::Vec3d X;
+      if (!triangulate(K, p.cams[0], p.cams[1], p0[i], p1[i], cosMinTri, maxErr, X)) continue;
+      int j = (int)p.pts.size();
+      p.pts.push_back(X);
+      p.obs.push_back({0, j, cv::Point2d(p0[i])});
+      p.obs.push_back({1, j, cv::Point2d(p1[i])});
+      owner.push_back(i);
+    }
+    if ((int)p.pts.size() < cfg.minInitPoints) return false;
+    bundleAdjust(p, 15);
+    if (std::getenv("SFM_TRACK_DEBUG")) {
+      // Diagnosis: the two-view rotation against the gyro's, and the parallax left once the
+      // gyro rotation is taken out of the flow.
+      cv::Matx33d Rg;
+      const bool g = vio && vio->cameraRotation(refT, frameT, &Rg);
+      std::vector<float> raw, derot;
+      for (int i = 0; i < n; i++) {
+        raw.push_back((float)cv::norm(p1[i] - p0[i]));
+        if (!g) continue;
+        const cv::Vec3d r = Rg * cv::Vec3d((p0[i].x - K.cx) / K.fx, (p0[i].y - K.cy) / K.fy, 1.0);
+        const cv::Point2f q((float)(K.fx * r[0] / r[2] + K.cx), (float)(K.fy * r[1] / r[2] + K.cy));
+        derot.push_back((float)cv::norm(p1[i] - q));
+      }
+      std::printf("bootstrap frames %d-%d: two-view rotation %.2f deg, gyro %.2f deg, apart %.2f deg; median flow %.1f px, "
+                  "without the gyro rotation %.1f px; %zu points\n",
+                  refFrame, frameIdx, rotAngle(p.cams[1].R) * 180 / CV_PI, g ? rotAngle(Rg) * 180 / CV_PI : -1.0,
+                  g ? rotAngle(Rg.t() * p.cams[1].R) * 180 / CV_PI : -1.0, percentile(raw, 0.5),
+                  derot.empty() ? -1.0 : percentile(derot, 0.5), p.pts.size());
+    }
+
+    std::vector<char> keep(p.pts.size(), 0);
+    int good = 0;
+    for (size_t j = 0; j < p.pts.size(); j++) {
+      cv::Point2d u0, u1;
+      if (!project(K, p.cams[0], p.pts[j], u0) || !project(K, p.cams[1], p.pts[j], u1)) continue;
+      const int i = owner[j];
+      if (cv::norm(u0 - cv::Point2d(p0[i])) > maxErr || cv::norm(u1 - cv::Point2d(p1[i])) > maxErr)
+        continue;
+      keep[j] = 1;
+      good++;
+    }
+    if (good < cfg.minInitPoints) return false;
+
+    cv::Mat color = makeColor(in, gray);
+    {
+      std::lock_guard<std::mutex> lk(mapMu);
+      kfs.emplace_back();
+      kfs.emplace_back();
+      Keyframe& k0 = kfs[0];
+      Keyframe& k1 = kfs[1];
+      k0.id = 0;
+      k0.frameIdx = refFrame;
+      k0.gray = refGray;
+      k0.colorHalf = refColor;
+      k1.id = 1;
+      k1.frameIdx = frameIdx;
+      k1.pose = p.cams[1];
+      k1.gray = gray;
+      k1.colorHalf = color;
+      for (Track& tr : tracks) tr.obs.assign(1, Obs{1, tr.px});
+      for (size_t j = 0; j < p.pts.size(); j++) {
+        if (!keep[j]) continue;
+        Track& tr = tracks[owner[j]];
+        MapPoint mp;
+        mp.X = p.pts[j];
+        mp.bgr = colorAt(color, tr.px);
+        mp.obs = {Obs{0, tr.kfPx}, Obs{1, tr.px}};
+        const int id = (int)pts.size();
+        pts.push_back(std::move(mp));
+        k0.mps.push_back(id);
+        k1.mps.push_back(id);
+        tr.mp = id;
+        tr.obs.clear();
+      }
+      for (Track& tr : tracks) tr.kfPx = tr.px;
+      if (cv::norm(refUp) > 0.5) up = refUp * (1.0 / cv::norm(refUp));
+    }
+    curPose = p.cams[1];
+    state = State::Tracking;
+    if (vio) {
+      vio->addKeyframe(refT, Pose());
+      vio->addKeyframe(frameT, curPose);
+    }
+    refGray.release();
+    refColor.release();
+    detect(gray, 1);
+    rememberKeyframe(gray, pyr);
+    markDirty(true);
+    enqueueDense(1);
+    return true;
+  }
+
+  // ------------------------------------------------------------------ per-frame pose
+
+  // Camera pose from the tracks that have map points. Drops the tracks that disagree.
+  bool estimatePose() {
+    std::vector<cv::Point3f> obj;
+    std::vector<cv::Point2f> img;
+    std::vector<int> who;
+    for (size_t i = 0; i < tracks.size(); i++) {
+      const Track& t = tracks[i];
+      if (t.mp < 0 || pts[t.mp].bad) continue;
+      const cv::Vec3d& X = pts[t.mp].X;
+      obj.emplace_back((float)X[0], (float)X[1], (float)X[2]);
+      img.push_back(t.px);
+      who.push_back((int)i);
+    }
+    const int n = (int)obj.size();
+    if (n < 12) return false;
+    const Pose& guess = pred.pose ? pred.P : curPose;
+    // Relocalising (Lost or Coasting), the last pose can be far off (2 s of dead reckoning, or
+    // wherever tracking stopped), and RANSAC's iterative solves started from it can settle on
+    // a wrong minimum: phone2/173318 followed 636 corners after the blackout and still failed
+    // every frame to the end. There the minimal solves start from nothing.
+    const bool useGuess = state == State::Tracking || state == State::Initializing;
+    cv::Mat rvec, tvec(guess.t);
+    cv::Rodrigues(cv::Mat(guess.R), rvec);
+    tvec = tvec.clone();
+    std::vector<int> inl;
+    const double thr = cfg.pnpReprojPx * s;
+    bool ok = false;
+    try {
+      ok = cv::solvePnPRansac(obj, img, cv::Mat(Kmat), cv::noArray(), rvec, tvec, useGuess, 100,
+                              (float)thr, 0.99, inl, useGuess ? cv::SOLVEPNP_ITERATIVE : cv::SOLVEPNP_EPNP);
+      if (ok && !useGuess && (int)inl.size() >= 6) {
+        // Refine on the inliers (EPnP's own answer is not least-squares in the image).
+        std::vector<cv::Point3f> o2;
+        std::vector<cv::Point2f> i2;
+        for (int k : inl) {
+          o2.push_back(obj[k]);
+          i2.push_back(img[k]);
+        }
+        cv::solvePnP(o2, i2, cv::Mat(Kmat), cv::noArray(), rvec, tvec, true, cv::SOLVEPNP_ITERATIVE);
+      }
+    } catch (const cv::Exception&) {
+      ok = false;
+    }
+    static const bool dbg = std::getenv("SFM_TRACK_DEBUG") != nullptr;
+    if (!ok || (int)inl.size() < std::max(12, (int)(0.3 * n))) {
+      if (dbg && state == State::Tracking) {
+        int near = 0;  // how many the guess itself already explains
+        for (int k = 0; k < n; k++) {
+          cv::Point2d uv;
+          near += project(K, guess, pts[tracks[who[k]].mp].X, uv) && cv::norm(uv - cv::Point2d(img[k])) < 4 * thr;
+        }
+        std::printf("pose failed frame %d: %d mapped, ransac %s, %zu inliers, %d within %.0f px of the guess\n", frameIdx,
+                    n, ok ? "ok" : "failed", inl.size(), near, 4 * thr);
+      }
+      return false;
+    }
+    cv::Mat R;
+    cv::Rodrigues(rvec, R);
+    Pose P;
+    P.R = cv::Matx33d(R.ptr<double>());
+    P.t = cv::Vec3d(tvec.ptr<double>());
+
+    std::vector<char> dead(tracks.size(), 0);
+    int alive = 0;
+    for (int k = 0; k < n; k++) {
+      cv::Point2d uv;
+      const Track& t = tracks[who[k]];
+      if (!project(K, P, pts[t.mp].X, uv) || cv::norm(uv - cv::Point2d(t.px)) > 2 * thr)
+        dead[who[k]] = 1;
+      else
+        alive++;
+    }
+    if (alive < 12) return false;
+    size_t k = 0;
+    for (size_t i = 0; i < tracks.size(); i++) {
+      if (dead[i]) continue;
+      if (k != i) tracks[k] = std::move(tracks[i]);
+      k++;
+    }
+    tracks.resize(k);
+    curPose = P;
+    return true;
+  }
+
+  void setLive() {
+    {
+      std::lock_guard<std::mutex> lk(liveMu);
+      livePose = curPose;
+      haveLive = true;
+    }
+    markDirty(false);
+  }
+
+  // The current frame's pose came from the map.
+  void onTracked() {
+    setLive();
+    if (vio) vio->trackedFrame(frameT, curPose);
+  }
+
+  int mappedCount() const {
+    int m = 0;
+    for (const Track& t : tracks) m += t.mp >= 0;
+    return m;
+  }
+
+  // Median angle, over the mapped tracks, between the rays from the last keyframe's camera and
+  // from the current camera to the map point: how much new depth information this view adds.
+  double medianParallaxSinceKf() const {
+    const cv::Vec3d C = curPose.center();
+    std::vector<float> a;
+    a.reserve(tracks.size());
+    for (const Track& t : tracks) {
+      if (t.mp < 0) continue;
+      const cv::Vec3d u = pts[t.mp].X - lastKfCenter, v = pts[t.mp].X - C;
+      const double c = u.dot(v) / std::max(1e-12, cv::norm(u) * cv::norm(v));
+      a.push_back((float)std::acos(std::min(1.0, std::max(-1.0, c))));
+    }
+    if (a.empty()) return 0;
+    return percentile(a, 0.5) * 180.0 / CV_PI;
+  }
+
+  // A keyframe is due when the camera has moved enough to add parallax, when the image has
+  // shifted enough that new corners are needed, or when many mapped features have been lost.
+  bool wantKeyframe() {
+    if (++framesSinceKf < cfg.minKfGap) return false;
+    if (medianParallaxSinceKf() > cfg.kfParallaxDeg) return true;
+    const double flow = medianFlowSinceKf(true), need = cfg.kfFlowPx * s;
+    if (flow > need) return true;
+    return mappedCount() < 0.6 * mappedAtKf && flow > 0.2 * need;
+  }
+
+  // ------------------------------------------------------------------ mapping
+
+  // Must hold mapMu. Turns an unmapped track into a map point if its first and latest keyframe
+  // observations have enough parallax.
+  void triangulateTrack(Track& tr, Keyframe& kf) {
+    const Obs a = tr.obs.front(), b = tr.obs.back();
+    const double maxErr = cfg.outlierPx * s;
+    cv::Vec3d X;
+    if (!triangulate(K, kfs[a.kf].pose, kf.pose, a.px, b.px, cosMinTri, maxErr, X)) return;
+    MapPoint mp;
+    mp.X = X;
+    mp.bgr = colorAt(kf.colorHalf, b.px);
+    const int id = (int)pts.size();
+    for (const Obs& o : tr.obs) {
+      cv::Point2d uv;
+      if (!project(K, kfs[o.kf].pose, X, uv) || cv::norm(uv - cv::Point2d(o.px)) > maxErr) continue;
+      mp.obs.push_back(o);
+      kfs[o.kf].mps.push_back(id);
+    }
+    pts.push_back(std::move(mp));
+    tr.mp = id;
+    std::vector<Obs>().swap(tr.obs);
+  }
+
+  // The map points seen by keyframes w0 and later: the bundle adjustment window's points.
+  std::vector<int> windowPoints(int w0) {
+    if (ptStamp.size() < pts.size()) ptStamp.resize(pts.size() + 1024, 0);
+    stamp++;
+    std::vector<int> ids;
+    for (int k = w0; k < (int)kfs.size(); k++)
+      for (int id : kfs[k].mps)
+        if (!pts[id].bad && ptStamp[id] != stamp) {
+          ptStamp[id] = stamp;
+          ids.push_back(id);
+        }
+    return ids;
+  }
+
+  // Must hold mapMu. Stores the window's adjusted points (the keyframe poses already stored) and
+  // removes observations, from keyframe `oldest` on, that still do not fit.
+  void storeWindowPoints(const std::vector<int>& ids, const std::vector<cv::Vec3d>& X, int oldest) {
+    const double maxErr = cfg.outlierPx * s;
+    static const bool dbg = std::getenv("SFM_TRACK_DEBUG") != nullptr;
+    int nowBad = 0;
+    for (size_t j = 0; j < ids.size(); j++) {
+      MapPoint& mp = pts[ids[j]];
+      mp.X = X[j];
+      nowBad -= mp.bad;
+      size_t k = 0;
+      for (size_t i = 0; i < mp.obs.size(); i++) {
+        const Obs& o = mp.obs[i];
+        cv::Point2d uv;
+        if (o.kf >= oldest &&
+            (!project(K, kfs[o.kf].pose, mp.X, uv) || cv::norm(uv - cv::Point2d(o.px)) > maxErr))
+          continue;
+        mp.obs[k++] = o;
+      }
+      mp.obs.resize(k);
+      if (k < 2) mp.bad = true;
+      nowBad += mp.bad;
+    }
+    if (dbg) std::printf("ba store frame %d: %zu points, %d dropped as outliers\n", frameIdx, ids.size(), nowBad);
+  }
+
+  // ------------------------------------------------------------------ keyframe back end
+  //
+  // At a keyframe the window's bundle adjustment (visual, or visual-inertial once Metric) and
+  // the inertial alignment or refinement (vio.hpp) used to run on the tracking thread: 25-45 ms
+  // of a 33 ms frame at p50-p99 on phone2 (up to 100 ms under load), so every keyframe frame
+  // overran. Now the problem is built from the map here (a copy; the tracking thread is the only
+  // writer of the map, so nothing changes under it) and solved on backWorker, the alignment or
+  // refinement on the Vio's worker, while tracking carries on against the unrefined map. The
+  // answer is collected kBackendFrames frames later, or before the next keyframe if that comes
+  // first, and waited for only if not done by then: a fixed point, so a replay is reproducible.
+  // Nothing moves the map in between (only a collection does), so the answer applies as is.
+  // SFM_BACKEND_FRAMES overrides the delay for diagnosis (0: collected at once, as before).
+  static constexpr int kBackendFrames = 4;
+
+  // Fills be.p with the bundle adjustment of the last cfg.baWindow keyframes and the points they
+  // see; older keyframes that see those points hold the gauge. False if there is nothing to do.
+  bool buildBA() {
+    const int n = (int)kfs.size();
+    be.w0 = std::max(0, n - cfg.baWindow);
+    be.oldest = be.w0 - 2 * cfg.baWindow;
+    be.ids = windowPoints(be.w0);
+    if (be.ids.empty()) return false;
+    BAProblem& p = be.p;
+    p = BAProblem();
+    p.K = K;
+    p.huber = cfg.baHuberPx * s;
+    std::vector<int> camOf(n, -1);
+    be.kfOf.clear();
+    auto cam = [&](int kf) {
+      if (camOf[kf] < 0) {
+        camOf[kf] = (int)p.cams.size();
+        p.cams.push_back(kfs[kf].pose);
+        p.camFixed.push_back(kf < be.w0 || kf == 0);
+        be.kfOf.push_back(kf);
+      }
+      return camOf[kf];
+    };
+    for (size_t j = 0; j < be.ids.size(); j++) {
+      const MapPoint& mp = pts[be.ids[j]];
+      p.pts.push_back(mp.X);
+      for (const Obs& o : mp.obs)
+        if (o.kf >= be.oldest) p.obs.push_back({cam(o.kf), (int)j, cv::Point2d(o.px)});
+    }
+    return true;
+  }
+
+  // Stores a solved be.p: the window's keyframe poses and points; then removes observations
+  // that still do not fit.
+  void applyBA() {
+    const BAProblem& p = be.p;
+    if (std::getenv("SFM_VIO_DEBUG"))
+      std::printf("vio: ba kf %d-%d: %zu obs [%.1f ms]\n", be.w0, be.kf, p.obs.size(), be.ms);
+    std::lock_guard<std::mutex> lk(mapMu);
+    for (size_t c = 0; c < p.cams.size(); c++)
+      if (!p.camFixed[c]) kfs[be.kfOf[c]].pose = p.cams[c];
+    storeWindowPoints(be.ids, p.pts, be.oldest);
+  }
+
+  // ------------------------------------------------------------------ inertial (vio.hpp)
+
+  // buildBA once the map is metric: the same window, points and anchoring keyframes, plus the
+  // IMU between the window's keyframes (vi_ba.hpp). Each window keyframe also has a velocity
+  // and biases. The keyframe just before the window joins with its pose fixed when an IMU
+  // factor links it to the window: velocity and biases then continue from the past through
+  // that factor and a bias prior, rather than being pinned by the stiff bias random walk to a
+  // fully fixed keyframe. Older keyframes only anchor points.
+  bool buildViBA() {
+    Vio& V = *vio;
+    const int n = be.n = (int)kfs.size();
+    // Experiment: SFM_VIBA_SPAN=S widens the window to cover S seconds (at most SFM_VIBA_MAXKF
+    // keyframes, default 20). On phone2 173050, where the map's scale drifts to x0.85 against the
+    // IMU late in the run, 3.5 s did not reduce that drift (local-scale misfit 3.9 sigma against
+    // 3.7 with 8 keyframes), nor did 16 keyframes (3.6), so the window length is not the cause.
+    static const double spanS = std::getenv("SFM_VIBA_SPAN") ? std::atof(std::getenv("SFM_VIBA_SPAN")) : 0.0;
+    static const int maxKfs = std::getenv("SFM_VIBA_MAXKF") ? std::atoi(std::getenv("SFM_VIBA_MAXKF")) : 20;
+    int w = std::max(0, n - cfg.baWindow);
+    while (w > 0 && n - w < maxKfs && V.kf[n - 1].t - V.kf[w].t < spanS && V.kf[w - 1].t >= 0) w--;
+    const int w0 = be.w0 = w;
+    const int oldest = be.oldest = w0 - 2 * cfg.baWindow;
+    be.ids = windowPoints(w0);
+    if (be.ids.empty()) return false;
+    const std::vector<int>& ids = be.ids;
+    const int a0 = be.a0 = w0 > 0 && V.linkValid(w0 - 1) && V.kf[w0 - 1].hasState ? w0 - 1 : w0;
+    std::vector<char> seen(n, 0);
+    for (int id : ids)
+      for (const Obs& o : pts[id].obs)
+        if (o.kf >= oldest) seen[o.kf] = 1;
+
+    ViBAProblem& p = be.vp;
+    p = ViBAProblem();
+    p.K = K;
+    p.imu = V.config();
+    p.gravity = V.gravity();
+    p.huber = cfg.baHuberPx * s;
+    p.pixelSigma = (std::getenv("SFM_VIO_PIXSIG") ? std::atof(std::getenv("SFM_VIO_PIXSIG")) : kViPixelSigma) * s;
+    p.refineGravity = std::getenv("SFM_VIO_NOREFG") == nullptr;
+    std::vector<int>& camOf = be.camOf;
+    camOf.assign(n, -1);
+    be.kfOf.clear();
+    for (int k = std::max(0, oldest); k < a0; k++) {
+      if (!seen[k]) continue;
+      ViKeyframe f;
+      f.t = V.kf[k].t;
+      f.pose = kfs[k].pose;
+      f.poseFixed = f.speedBiasFixed = true;
+      f.inertial = false;
+      camOf[k] = (int)p.kfs.size();
+      be.kfOf.push_back(k);
+      p.kfs.push_back(f);
+    }
+    const int first = (int)p.kfs.size();
+    for (int k = a0; k < n; k++) {
+      const Vio::Keyframe& r = V.kf[k];
+      ViKeyframe f;
+      f.t = r.t;
+      f.pose = kfs[k].pose;
+      f.v = r.v;
+      f.bg = r.bg;
+      f.ba = r.ba;
+      f.poseFixed = k < w0 || k == 0;
+      // Nothing constrains the velocity of a keyframe with no IMU factor on either side.
+      const bool linked = (k > a0 && V.linkValid(k - 1)) || (k + 1 < n && V.linkValid(k));
+      f.speedBiasFixed = !r.hasState || !linked;
+      camOf[k] = (int)p.kfs.size();
+      be.kfOf.push_back(k);
+      p.kfs.push_back(f);
+    }
+    p.preint.resize(p.kfs.size() - 1);
+    be.linkWasValid.assign(n, 0);
+    for (int k = a0; k + 1 < n; k++)
+      if (V.linkValid(k)) {
+        p.preint[camOf[k]] = V.kf[k].next;
+        be.linkWasValid[k] = 1;
+      }
+    be.td = V.td();
+    p.priors.push_back(ViPrior::biases(first, V.kf[a0].bg, V.kf[a0].ba, kGyroBiasPrior, kAccelBiasPrior));
+    for (size_t j = 0; j < ids.size(); j++) {
+      const MapPoint& mp = pts[ids[j]];
+      p.pts.push_back(mp.X);
+      for (const Obs& o : mp.obs)
+        if (o.kf >= oldest && camOf[o.kf] >= 0) p.obs.push_back({camOf[o.kf], (int)j, cv::Point2d(o.px)});
+    }
+    return true;
+  }
+
+  // Stores a solved be.vp: keyframe states and preintegrations (those of links that were valid
+  // when it started, unless a new time offset has re-cut the links since), poses and points.
+  void applyViBA() {
+    Vio& V = *vio;
+    const ViBAProblem& p = be.vp;
+    const ViBAResult& res = be.vres;
+    if (V.debug())
+      std::printf("vio: vi-ba kf %d-%d: %zu obs, cost %.1f -> %.1f (reproj %.1f imu %.1f bias %.1f prior %.2f), %d it, "
+                  "gravity %.3f deg from the map's [%.1f ms]\n",
+                  be.a0, be.n - 1, p.obs.size(), res.initialCost, res.finalCost, res.reprojCost, res.imuCost, res.biasCost,
+                  res.priorCost, res.iterations,
+                  std::acos(std::min(1.0, p.gravity.dot(V.gravity()) / (cv::norm(p.gravity) * cv::norm(V.gravity())))) * 180 / CV_PI,
+                  be.ms);
+    static const bool noNavG = std::getenv("SFM_VIO_NONAVG") != nullptr;  // A/B switch for diagnosis
+    if (p.refineGravity && !noNavG) V.setNavigationGravity(p.gravity);
+    const bool sameTd = V.td() == be.td;
+    for (int k = be.a0; k < be.n; k++) {
+      const ViKeyframe& f = p.kfs[be.camOf[k]];
+      Vio::Keyframe& r = V.kf[k];
+      if (!f.speedBiasFixed) {
+        r.v = f.v;
+        r.bg = f.bg;
+        r.ba = f.ba;
+        r.vSeeded = false;
+      }
+      if (k + 1 < be.n && be.linkWasValid[k] && sameTd && V.linkValid(k)) r.next = p.preint[be.camOf[k]];
+    }
+    std::lock_guard<std::mutex> lk(mapMu);
+    for (size_t c = 0; c < p.kfs.size(); c++)
+      if (!p.kfs[c].poseFixed) kfs[be.kfOf[c]].pose = p.kfs[c].pose;
+    storeWindowPoints(be.ids, p.pts, be.oldest);
+  }
+
+  // Starts the newest keyframe's back end: its bundle adjustment and, with `solve`, the inertial
+  // alignment or refinement. `first`: the keyframe's first back end (dense work follows it).
+  void startBackend(bool solve, bool first) {
+    be.pending = true;
+    be.kf = (int)kfs.size() - 1;
+    static const int frames = std::getenv("SFM_BACKEND_FRAMES") ? std::atoi(std::getenv("SFM_BACKEND_FRAMES")) : kBackendFrames;
+    be.collectAt = frameIdx + frames;
+    be.solve = solve && vio;
+    be.first = first;
+    be.inertial = vio && vio->metric() && vio->tightlyCoupled();
+    const bool ba = be.inertial ? buildViBA() : buildBA();
+    if (ba) {
+      const bool inertial = be.inertial;
+      const int iters = cfg.baIterations;
+      backWorker.post([this, inertial, iters] {
+        const auto c0 = std::chrono::steady_clock::now();
+        if (inertial) be.vres = viBundleAdjust(be.vp, iters);
+        else bundleAdjust(be.p, iters);
+        be.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+      });
+    } else {
+      be.ids.clear();
+    }
+    if (be.solve) {
+      std::vector<Pose> poses(kfs.size());
+      for (size_t k = 0; k < kfs.size(); k++) poses[k] = kfs[k].pose;
+      std::vector<double> zs;
+      for (int m : kfs.back().mps)
+        if (!pts[m].bad) zs.push_back(kfs.back().pose.apply(pts[m].X)[2]);
+      vio->startSolve(poses, zs.empty() ? 1.0 : percentile(zs, 0.5));
+    }
+  }
+
+  // Collects the back end started at keyframe be.kf (still the newest): stores the bundle
+  // adjustment, drops the tracks it rejected, applies the alignment or refinement's transform,
+  // and re-anchors the IMU propagation at the keyframe.
+  void finishBackend() {
+    if (!be.pending) return;
+    const auto c0 = std::chrono::steady_clock::now();
+    backWorker.wait();
+    const double waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+    be.pending = false;
+    const int id = be.kf;
+    const Pose before = kfs[id].pose;
+    if (!be.ids.empty()) be.inertial ? applyViBA() : applyBA();
+    // The camera has moved on from the keyframe: carry its pose by the keyframe's correction.
+    const Pose& after = kfs[id].pose;
+    auto carry = [&](Pose& P) {
+      const cv::Matx33d Rrel = P.R * before.R.t();
+      const cv::Vec3d trel = P.t - Rrel * before.t;
+      P.R = Rrel * after.R;
+      P.t = Rrel * after.t + trel;
+    };
+    carry(curPose);
+    carry(prevPose);
+    lastKfCenter = after.center();
+    tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+                                [&](const Track& t) {
+                                  if (t.mp < 0) return false;
+                                  const MapPoint& mp = pts[t.mp];
+                                  return mp.bad || mp.obs.empty() || (t.kf == id && mp.obs.back().kf != id);
+                                }),
+                 tracks.end());
+    bool viBA = false;
+    if (be.solve) {
+      Vio& V = *vio;
+      const bool wasMetric = V.metric();
+      Vio::Transform T;
+      if (V.finishSolve(&T)) {
+        transformMap(T);
+        // Just Metric: the window's first visual-inertial adjustment (another back end).
+        viBA = !wasMetric && V.tightlyCoupled();
+      }
+    }
+    if (vio && vio->metric()) vio->anchorAtKeyframe(id, kfs[id].pose);
+    if (vio && vio->debug())
+      std::printf("backend kf %d: collected at frame %d, waited %.1f ms\n", id, frameIdx, waitMs);
+    if (be.first) enqueueDense(id);
+    markDirty(true);
+    if (viBA) startBackend(false, false);
+  }
+
+  // Applies X' = s R X to every world coordinate the scanner holds (see scanner.hpp): keyframe
+  // poses, map points, dense points and depth grids (keyframe-relative, so only scaled), the
+  // live pose and the IMU states. A dense result being computed meanwhile is scaled when it is
+  // stored (scaleTotal).
+  void transformMap(const Vio::Transform& T) {
+    const cv::Matx33d Rt = T.R.t();
+    auto move = [&](Pose& P) {
+      P.R = P.R * Rt;
+      P.t *= T.s;
+    };
+    vio->transform(T);
+    const cv::Vec3d g = vio->gravity();
+    const float sf = (float)T.s;
+    {
+      std::lock_guard<std::mutex> lk(mapMu);
+      for (Keyframe& kf : kfs) {
+        move(kf.pose);
+        for (DensePt& dp : kf.dpts) {
+          dp.x *= sf;
+          dp.y *= sf;
+          dp.z *= sf;
+        }
+        if (!kf.zgrid.empty()) kf.zgrid *= T.s;
+      }
+      for (MapPoint& mp : pts) mp.X = T.s * (T.R * mp.X);
+      scaleTotal *= T.s;
+      metricMap = true;
+      up = -g * (1.0 / cv::norm(g));
+      // Within mapMu (lock order mapMu, then liveMu, as in buildSnapshot): a snapshot never
+      // draws the live camera in the other coordinates from the map's.
+      std::lock_guard<std::mutex> lk2(liveMu);
+      move(livePose);
+    }
+    move(curPose);
+    move(pred.P);
+    lastKfCenter = T.s * (T.R * lastKfCenter);
+    markDirty(true);
+  }
+
+  // At the start of a frame: completes what the IMU samples now allow and predicts this frame's
+  // motion. Before Metric only the rotation is known (the previous pose turned by the gyro);
+  // once Metric the whole pose is propagated from the last tracked frame.
+  void predictFrame() {
+    pred = Prediction();
+    if (!vio || frameT < 0) return;
+    vio->service(frameT);
+    if (prevFrameT >= 0 && vio->cameraRotation(prevFrameT, frameT, &pred.R)) pred.rot = true;
+    pred.Rimg = pred.R;
+    if (pred.rot) {
+      pred.cand[0] = pred.R;
+      pred.candOk[0] = true;
+      if (rp.havePrev) {
+        pred.cand[1] = rp.prevVis * rp.prevGyro.t() * pred.R;
+        pred.cand[2] = rp.prevVis;
+        pred.candOk[1] = pred.candOk[2] = true;
+        if (rp.use) pred.Rimg = pred.cand[rp.use];
+      }
+    }
+    if (vio->predict(frameT, &pred.P, &pred.sigma)) {
+      pred.pose = pred.inertial = true;
+      if (rp.use && pred.rot && state == State::Tracking) {
+        // Keep the propagated centre, turn the camera as the image is expected to turn.
+        const cv::Vec3d C = pred.P.center();
+        pred.P.R = pred.Rimg * curPose.R;
+        pred.P.t = -(pred.P.R * C);
+      }
+    } else if (pred.rot && state == State::Tracking) {
+      pred.pose = true;
+      pred.P.R = pred.Rimg * curPose.R;
+      pred.P.t = -(pred.P.R * curPose.center());
+    }
+  }
+
+  // After a frame's pose is solved (or not): scores the rotation predictors against the image's
+  // actual rotation since the previous frame and picks the one to use next (RotPredictors).
+  void scorePredictors(bool tracked) {
+    if (!tracked || !prevTracked || !pred.rot) {
+      rp.havePrev = false;
+      return;
+    }
+    const cv::Matx33d Rv = curPose.R * prevPose.R.t();
+    const double a = rp.n < 20 ? 1.0 / (rp.n + 1) : 0.05;
+    for (int c = 0; c < 3; c++) {
+      if (!pred.candOk[c]) continue;
+      rp.err[c] += a * (rotAngle(pred.cand[c].t() * Rv) - rp.err[c]);
+    }
+    if (pred.candOk[1]) rp.n++;
+    rp.prevVis = Rv;
+    rp.prevGyro = pred.R;
+    rp.havePrev = true;
+    int best = 0;
+    for (int c = 1; c < 3; c++)
+      if (rp.n >= 15 && rp.err[c] < 0.7 * rp.err[0] && rp.err[c] < rp.err[best]) best = c;
+    rp.use = best;
+  }
+
+  // Tracking just failed: coast on the IMU if the map is metric and the prediction is good.
+  bool startCoasting() {
+    if (!pred.inertial || pred.sigma > kMaxCoastSigma) return false;
+    coastFrom = vio->anchorTime();
+    curPose = pred.P;
+    setLive();
+    return true;
+  }
+
+  // One frame of coasting: keep following the IMU or give up.
+  void coast() {
+    if (pred.inertial && pred.sigma <= kMaxCoastSigma && frameT - coastFrom <= kMaxCoastS) {
+      curPose = pred.P;
+      setLive();
+    } else {
+      state = State::Lost;
+    }
+  }
+
+  void rememberKeyframe(const cv::Mat& gray, const std::vector<cv::Mat>& pyr) {
+    RelocTarget r;
+    r.pyr = pyr;
+    for (const Track& t : tracks)
+      if (t.mp >= 0) {
+        r.pts.push_back(t.px);
+        r.mps.push_back(t.mp);
+      }
+    mappedAtKf = (int)r.pts.size();
+    lastKfCenter = curPose.center();
+    framesSinceKf = 0;
+    cv::Mat small;
+    cv::resize(gray, small, cv::Size(160, 120), 0, 0, cv::INTER_AREA);
+    small.convertTo(r.small, CV_32F);
+    r.mean = cv::mean(gray)[0];
+    // Keyframes taken while tracking was failing (a few dozen mapped corners) are poor targets:
+    // one replaces the newest target if that is weak too, so a stretch of them cannot push the
+    // good views out (EuRoC V1_01 at 88 s: a fast turn, then four such keyframes, and the
+    // scanner never found the map again in the remaining 55 s).
+    const size_t kWeak = 60;
+    if (r.pts.size() < kWeak && !reloc.empty() && reloc.back().pts.size() < kWeak) reloc.pop_back();
+    reloc.push_back(std::move(r));
+    while (reloc.size() > kRelocTargets) reloc.pop_front();
+  }
+
+  void insertKeyframe(const FrameInput& in, const cv::Mat& gray, const std::vector<cv::Mat>& pyr) {
+    while (be.pending) finishBackend();
+    cv::Mat color = makeColor(in, gray);
+    int id;
+    {
+      std::lock_guard<std::mutex> lk(mapMu);
+      kfs.emplace_back();
+      Keyframe& kf = kfs.back();
+      id = kf.id = (int)kfs.size() - 1;
+      kf.frameIdx = frameIdx;
+      kf.pose = curPose;
+      kf.colorHalf = color;
+      if (cfg.dense) kf.gray = gray;
+      for (Track& tr : tracks) {
+        if (tr.mp >= 0) {
+          pts[tr.mp].obs.push_back({id, tr.px});
+          kf.mps.push_back(tr.mp);
+        } else {
+          tr.obs.push_back({id, tr.px});
+          if (tr.obs.size() >= 2) triangulateTrack(tr, kf);
+        }
+        tr.kf = id;
+        tr.kfPx = tr.px;
+      }
+      if (!cfg.dense) kf.colorHalf.release();
+    }
+    if (vio) vio->addKeyframe(frameT, curPose);
+    startBackend(true, true);
+    while (be.pending && frameIdx >= be.collectAt) finishBackend();  // SFM_BACKEND_FRAMES=0
+    // Drop tracks whose point was rejected, and corners that never gained parallax.
+    tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+                                [&](const Track& t) {
+                                  if (t.mp < 0) return t.obs.size() > 12;
+                                  const MapPoint& mp = pts[t.mp];
+                                  return mp.bad || mp.obs.empty() || mp.obs.back().kf != id;
+                                }),
+                 tracks.end());
+    detect(gray, id);
+    rememberKeyframe(gray, pyr);
+    setLive();
+    markDirty(true);
+  }
+
+  // ------------------------------------------------------------------ relocalisation
+
+  // After tracking is lost: tries to find a recent keyframe's map points in the current frame.
+  // Works once the camera looks at roughly what that keyframe saw. Each frame tries the newest
+  // keyframe and one older one in turn (RelocTarget). While coasting, the search starts where
+  // the IMU pose projects the points; otherwise (or if that fails) from the global image shift
+  // since the keyframe.
+  void relocalize(const std::vector<cv::Mat>& pyr, const cv::Mat& gray) {
+    if (reloc.empty()) return;
+    cv::Mat small, smallF;
+    cv::resize(gray, small, cv::Size(160, 120), 0, 0, cv::INTER_AREA);
+    small.convertTo(smallF, CV_32F);
+    const int nt = (int)reloc.size();
+    const int older = nt > 1 ? nt - 2 - (relocTry++ % (nt - 1)) : -1;
+    for (int ti : {nt - 1, older}) {
+      if (ti < 0) continue;
+      const RelocTarget& T = reloc[ti];
+      const size_t n = T.pts.size();
+      if (n < 20) continue;
+      const double cur = cv::mean(gray)[0];
+      std::vector<cv::Mat> gp;  // this frame at the target's exposure, if that differs
+      if (T.mean > 1 && cur > 1 && std::abs(std::log(T.mean / cur)) > 0.05) {
+        cv::Mat g2;
+        gray.convertTo(g2, CV_8U, T.mean / cur);
+        cv::buildOpticalFlowPyramid(g2, gp, kltWin, cfg.kltLevels, true);
+      }
+      const std::vector<cv::Mat>& P = gp.empty() ? pyr : gp;
+      if (pred.inertial) {
+        std::vector<cv::Point2f> guess(T.pts);
+        for (size_t i = 0; i < n; i++) {
+          cv::Point2d uv;
+          if (project(K, pred.P, pts[T.mps[i]].X, uv)) guess[i] = cv::Point2f((float)uv.x, (float)uv.y);
+        }
+        if (relocalizeFrom(T, P, guess)) return;
+      }
+      double response = 0;
+      cv::Point2d sh = cv::phaseCorrelate(T.small, smallF, hann, &response);
+      cv::Point2f shift(0, 0);
+      if (response > 0.08)
+        shift = cv::Point2f((float)(sh.x * size.width / 160.0), (float)(sh.y * size.height / 120.0));
+      std::vector<cv::Point2f> guess(n);
+      for (size_t i = 0; i < n; i++) guess[i] = T.pts[i] + shift;
+      if (relocalizeFrom(T, P, guess)) return;
+    }
+  }
+
+  // Tracks a keyframe's corners into this frame from the guessed positions and solves the pose
+  // from their points.
+  bool relocalizeFrom(const RelocTarget& T, const std::vector<cv::Mat>& pyr, std::vector<cv::Point2f> cur) {
+    const size_t n = T.pts.size();
+    std::vector<cv::Point2f> back(T.pts);
+    std::vector<uchar> st, st2;
+    std::vector<float> err;
+    const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
+    cv::calcOpticalFlowPyrLK(T.pyr, pyr, T.pts, cur, st, err, kltWin, cfg.kltLevels, crit,
+                             cv::OPTFLOW_USE_INITIAL_FLOW);
+    cv::calcOpticalFlowPyrLK(pyr, T.pyr, cur, back, st2, err, kltWin, cfg.kltLevels, crit,
+                             cv::OPTFLOW_USE_INITIAL_FLOW);
+    tracks.clear();
+    const double fb = cfg.fbThreshold * s;
+    for (size_t i = 0; i < n; i++) {
+      if (!st[i] || !st2[i] || cv::norm(back[i] - T.pts[i]) > fb || !inside(cur[i])) continue;
+      if (pts[T.mps[i]].bad) continue;
+      Track t;
+      t.px = cur[i];
+      t.kfPx = T.pts[i];
+      t.mp = T.mps[i];
+      tracks.push_back(std::move(t));
+    }
+    static const bool dbg = std::getenv("SFM_RELOC_DEBUG") != nullptr;
+    const size_t klt = tracks.size();
+    const bool posed = klt >= 30 && estimatePose();
+    if (dbg)
+      std::printf("reloc frame %d: target of %zu corners, %zu followed, pose %s (%zu inliers)\n", frameIdx, n, klt,
+                  posed ? "ok" : "failed", tracks.size());
+    if (!posed || tracks.size() < 25) {
+      tracks.clear();
+      return false;
+    }
+    state = State::Tracking;
+    framesSinceKf = 0;
+    onTracked();
+    return true;
+  }
+
+  // ------------------------------------------------------------------ dense worker
+
+  void enqueueDense(int id) {
+    if (!cfg.dense) return;
+    {
+      std::lock_guard<std::mutex> lk(qMu);
+      queue.push_back(id);
+    }
+    qCv.notify_all();
+  }
+
+  void denseLoop() {
+    for (;;) {
+      int id;
+      {
+        std::unique_lock<std::mutex> lk(qMu);
+        qCv.wait(lk, [&] { return quit.load() || !queue.empty(); });
+        if (quit) return;
+        id = queue.front();
+        queue.pop_front();
+        denseBusy = true;
+      }
+      runDense(id);
+      {
+        std::lock_guard<std::mutex> lk(qMu);
+        denseBusy = false;
+      }
+      markDirty(true);
+    }
+  }
+
+  // Must hold mapMu. Picks an earlier keyframe to pair with: sideways baseline, similar viewing
+  // direction, and a disparity near 8% of the image width at the scene's median depth.
+  int pickPartner(int id, double zMed) const {
+    const Keyframe& kf = kfs[id];
+    const cv::Vec3d Ci = kf.pose.center(), zi = row3(kf.pose.R);
+    const double f = 0.5 * (K.fx + K.fy), W = size.width, target = 0.08 * W;
+    int best = -1;
+    double bestScore = 1e18;
+    for (int c = id - 1; c >= std::max(0, id - 8); c--) {
+      const Keyframe& o = kfs[c];
+      if (o.gray.empty()) continue;
+      const cv::Vec3d b = o.pose.center() - Ci, zj = row3(o.pose.R);
+      const double B = cv::norm(b);
+      if (B < 1e-9) continue;
+      if (std::max(std::abs(b.dot(zi)), std::abs(b.dot(zj))) > 0.7 * B) continue;
+      if (zi.dot(zj) < 0.866) continue;
+      const double d = f * B / zMed;
+      if (d < 0.025 * W || d > 0.2 * W) continue;
+      const double score = std::abs(d - target);
+      if (score < bestScore) {
+        bestScore = score;
+        best = c;
+      }
+    }
+    return best;
+  }
+
+  void runDense(int id) {
+    Pose Pi, Pj;
+    cv::Mat gi, gj;
+    double zNear = 0, zFar = 0, scaleThen;
+    int partner = -1;
+    {
+      std::lock_guard<std::mutex> lk(mapMu);
+      scaleThen = scaleTotal;
+      const Keyframe& kf = kfs[id];
+      std::vector<double> zs;
+      for (int m : kf.mps) {
+        if (pts[m].bad) continue;
+        double z = kf.pose.apply(pts[m].X)[2];
+        if (z > 0) zs.push_back(z);
+      }
+      if (zs.size() >= 30 && !kf.gray.empty()) {
+        zNear = 0.75 * percentile(zs, 0.02);
+        zFar = 1.4 * percentile(zs, 0.98);
+        partner = pickPartner(id, percentile(zs, 0.5));
+      }
+      if (partner >= 0) {
+        Pi = kf.pose;
+        Pj = kfs[partner].pose;
+        gi = kf.gray;
+        gj = kfs[partner].gray;
+      }
+    }
+    cv::Mat xyz;
+    bool ok = partner >= 0 &&
+              stereoDepth(K, Pi, Pj, gi, gj, zNear, zFar, cfg.maxDisparities, xyz);
+
+    std::lock_guard<std::mutex> lk(mapMu);
+    if (ok) {
+      if (scaleTotal != scaleThen) xyz *= scaleTotal / scaleThen;  // the map was rescaled meanwhile
+      integrateDense(id, xyz);
+    }
+    // Keyframes far enough behind are never paired again.
+    for (; imagesReleased < id - 8; imagesReleased++) {
+      kfs[imagesReleased].gray.release();
+      kfs[imagesReleased].colorHalf.release();
+    }
+  }
+
+  // Must hold mapMu. Cross-checks keyframe id's raw stereo against the two previous dense
+  // keyframes and adds what is new:
+  //  - a cell whose depth matches an earlier keyframe is the same surface seen again. The earlier
+  //    point gains support, and the cell is dropped as a duplicate, unless this view samples the
+  //    surface at least three times as finely (closer, or more head-on), in which case it is
+  //    added, already confirmed;
+  //  - a cell that matches nothing is added unconfirmed and shows up once a later keyframe
+  //    agrees with it.
+  void integrateDense(int id, const cv::Mat& xyz) {
+    Keyframe& kf = kfs[id];
+    const int gw = xyz.cols, gh = xyz.rows;
+    kf.zgrid = cv::Mat(gh, gw, CV_32F, cv::Scalar(0));
+    kf.idx = cv::Mat(gh, gw, CV_32S, cv::Scalar(-1));
+    struct Rel {
+      Keyframe* kf;
+      cv::Matx33d R;
+      cv::Vec3d t;
+      std::vector<int> target;  // per cell of this keyframe: matching cell in kf, or -1
+      std::vector<int> hits;    // per cell of kf: how many of this keyframe's cells match it
+    };
+    std::vector<Rel> rel;
+    for (int r : denseRecent) {
+      Keyframe& o = kfs[r];
+      Rel e;
+      e.kf = &o;
+      e.R = o.pose.R * kf.pose.R.t();
+      e.t = o.pose.t - e.R * kf.pose.t;
+      e.target.assign((size_t)gw * gh, -1);
+      e.hits.assign((size_t)gw * gh, 0);
+      rel.push_back(std::move(e));
+    }
+    const double tol = cfg.denseDepthTolerance;
+    for (int y = 0; y < gh; y++) {
+      const cv::Vec3f* row = xyz.ptr<cv::Vec3f>(y);
+      for (int x = 0; x < gw; x++) {
+        if (row[x][2] <= 0) continue;
+        kf.zgrid.at<float>(y, x) = row[x][2];
+        const cv::Vec3d Xc(row[x][0], row[x][1], row[x][2]);
+        for (Rel& e : rel) {
+          const cv::Vec3d Xo = e.R * Xc + e.t;
+          if (Xo[2] <= 0) continue;
+          const int ox = halfCell(K.fx * Xo[0] / Xo[2] + K.cx);
+          const int oy = halfCell(K.fy * Xo[1] / Xo[2] + K.cy);
+          if (ox < 0 || oy < 0 || ox >= gw || oy >= gh) continue;
+          const float zo = e.kf->zgrid.at<float>(oy, ox);
+          if (zo <= 0 || std::abs(zo - Xo[2]) > tol * Xo[2]) continue;
+          e.target[(size_t)y * gw + x] = oy * gw + ox;
+          e.hits[(size_t)oy * gw + ox]++;
+        }
+      }
+    }
+    for (int y = 0; y < gh; y++) {
+      const cv::Vec3f* row = xyz.ptr<cv::Vec3f>(y);
+      for (int x = 0; x < gw; x++) {
+        if (row[x][2] <= 0) continue;
+        bool seen = false, finer = true;
+        for (Rel& e : rel) {
+          const int tgt = e.target[(size_t)y * gw + x];
+          if (tgt < 0) continue;
+          seen = true;
+          if (e.hits[tgt] < 3) finer = false;
+          const int k = e.kf->idx.at<int>(tgt / gw, tgt % gw);
+          if (k >= 0 && e.kf->dpts[k].support < 255) e.kf->dpts[k].support++;
+        }
+        if (seen && !finer) continue;
+        const cv::Vec3b c = kf.colorHalf.at<cv::Vec3b>(y, x);
+        kf.idx.at<int>(y, x) = (int)kf.dpts.size();
+        kf.dpts.push_back({row[x][0], row[x][1], row[x][2], c[0], c[1], c[2], (uint8_t)(seen ? 1 : 0)});
+      }
+    }
+    denseRecent.push_back(id);
+    while (denseRecent.size() > 2) {
+      Keyframe& old = kfs[denseRecent.front()];
+      denseRecent.pop_front();
+      old.zgrid.release();
+      old.idx.release();
+      old.dpts.erase(std::remove_if(old.dpts.begin(), old.dpts.end(),
+                                    [](const DensePt& d) { return d.support == 0; }),
+                     old.dpts.end());
+      old.dpts.shrink_to_fit();
+    }
+  }
+
+  // ------------------------------------------------------------------ publisher
+
+  void markDirty(bool map) {
+    {
+      std::lock_guard<std::mutex> lk(pubMu);
+      if (map) mapDirty = true;
+      liveDirty = true;
+    }
+    pubCv.notify_all();
+  }
+
+  void publishLoop() {
+    std::unique_lock<std::mutex> lk(pubMu);
+    for (;;) {
+      pubCv.wait(lk, [&] { return quit.load() || mapDirty || liveDirty; });
+      if (quit) return;
+      const bool map = mapDirty;
+      mapDirty = liveDirty = false;
+      building = true;
+      std::shared_ptr<const Snapshot> prev = current;
+      lk.unlock();
+      std::shared_ptr<Snapshot> snap = buildSnapshot(*prev, map);
+      lk.lock();
+      snap->version = ++version;
+      current = snap;
+      building = false;
+      pubCv.wait_for(lk, std::chrono::milliseconds(70), [&] { return quit.load(); });
+      if (quit) return;
+    }
+  }
+
+  // Read under mapMu, so the live pose is in the same coordinates as the map it is drawn in.
+  void readLive(Pose* live, bool* have) const {
+    std::lock_guard<std::mutex> lk(liveMu);
+    *live = livePose;
+    *have = haveLive;
+  }
+
+  std::shared_ptr<Snapshot> buildSnapshot(const Snapshot& prev, bool map) {
+    auto snap = std::make_shared<Snapshot>(prev);
+    snap->lines.clear();
+    std::vector<cv::Vec3d> centers;
+    Pose live;
+    bool have = false;
+    if (map) {
+      auto out = std::make_shared<std::vector<Vertex>>();
+      std::vector<float> xs, ys, zs;
+      {
+        std::lock_guard<std::mutex> lk(mapMu);
+        const size_t minObs = kfs.size() >= 4 ? 3 : 2;
+        size_t nd = 0;
+        for (const Keyframe& kf : kfs) nd += kf.dpts.size();
+        out->reserve(pts.size() + nd);
+        const double cosMin = std::cos(cfg.minDisplayParallaxDeg * CV_PI / 180.0);
+        for (const MapPoint& mp : pts) {
+          if (mp.bad || mp.obs.size() < minObs) continue;
+          // Show a point once its first and latest views are far enough apart to pin its depth.
+          const cv::Vec3d u = mp.X - kfs[mp.obs.front().kf].pose.center();
+          const cv::Vec3d v = mp.X - kfs[mp.obs.back().kf].pose.center();
+          if (kfs.size() >= 4 && u.dot(v) > cosMin * cv::norm(u) * cv::norm(v)) continue;
+          out->push_back(vertex(mp.X, mp.bgr[2], mp.bgr[1], mp.bgr[0]));
+        }
+        snap->numSparse = (int)out->size();
+        for (const Keyframe& kf : kfs) {
+          centers.push_back(kf.pose.center());
+          if (kf.dpts.empty()) continue;
+          const cv::Matx33d Rt = kf.pose.R.t();
+          const cv::Vec3d C = kf.pose.center();
+          for (const DensePt& dp : kf.dpts) {
+            if (!dp.support) continue;
+            out->push_back(vertex(Rt * cv::Vec3d(dp.x, dp.y, dp.z) + C, dp.r, dp.g, dp.b));
+          }
+        }
+        snap->numDense = (int)out->size() - snap->numSparse;
+        snap->numKeyframes = (int)kfs.size();
+        for (int a = 0; a < 3; a++) snap->up[a] = (float)up[a];
+        snap->metric = metricMap;
+        readLive(&live, &have);
+      }
+      // Robust centre and extent from the sparse points.
+      const int ns = snap->numSparse;
+      if (ns >= 10) {
+        xs.resize(ns);
+        ys.resize(ns);
+        zs.resize(ns);
+        for (int i = 0; i < ns; i++) {
+          xs[i] = (*out)[i].x;
+          ys[i] = (*out)[i].y;
+          zs[i] = (*out)[i].z;
+        }
+        const float cx = percentile(xs, 0.5), cy = percentile(ys, 0.5), cz = percentile(zs, 0.5);
+        for (int i = 0; i < ns; i++) {
+          const Vertex& v = (*out)[i];
+          xs[i] = std::sqrt((v.x - cx) * (v.x - cx) + (v.y - cy) * (v.y - cy) +
+                            (v.z - cz) * (v.z - cz));
+        }
+        snap->center[0] = cx;
+        snap->center[1] = cy;
+        snap->center[2] = cz;
+        snap->radius = std::max(1e-6f, percentile(xs, 0.85));
+      }
+      // Dense points are one per 2x2 pixels, so at the working distance they sit this far apart.
+      if (!centers.empty()) {
+        const cv::Vec3d c(snap->center[0], snap->center[1], snap->center[2]);
+        snap->pointSpacing = (float)(2.0 * cv::norm(centers.back() - c) / K.fx);
+      }
+      snap->points = out;
+      snap->pointsVersion = prev.pointsVersion + 1;
+      aSparse = snap->numSparse;
+      aDense = snap->numDense;
+    } else {
+      std::lock_guard<std::mutex> lk(mapMu);
+      for (const Keyframe& kf : kfs) centers.push_back(kf.pose.center());
+      readLive(&live, &have);
+    }
+
+    // Camera path, then the frustum of the camera right now.
+    for (size_t i = 1; i < centers.size(); i++) {
+      snap->lines.push_back(vertex(centers[i - 1], 255, 190, 40));
+      snap->lines.push_back(vertex(centers[i], 255, 190, 40));
+    }
+    if (have) {
+      const double L = 0.15 * snap->radius;
+      const double hx = 0.5 * size.width / K.fx * L, hy = 0.5 * size.height / K.fy * L;
+      const cv::Matx33d Rt = live.R.t();
+      const cv::Vec3d C = live.center();
+      const cv::Vec3d c[4] = {Rt * cv::Vec3d(-hx, -hy, L) + C, Rt * cv::Vec3d(hx, -hy, L) + C,
+                              Rt * cv::Vec3d(hx, hy, L) + C, Rt * cv::Vec3d(-hx, hy, L) + C};
+      for (int i = 0; i < 4; i++) {
+        snap->lines.push_back(vertex(C, 90, 220, 255));
+        snap->lines.push_back(vertex(c[i], 90, 220, 255));
+        snap->lines.push_back(vertex(c[i], 90, 220, 255));
+        snap->lines.push_back(vertex(c[(i + 1) % 4], 90, 220, 255));
+      }
+    }
+    return snap;
+  }
+};
+
+// ---------------------------------------------------------------------- public API
+
+Scanner::Scanner(const Intrinsics& K, cv::Size size, const Config& cfg)
+    : d(new Impl(K, size, cfg)) {}
+
+Scanner::~Scanner() = default;
+
+void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
+  Impl& m = *d;
+  if (overlay) overlay->clear();
+  if (m.finished || in.gray.empty() || in.gray.size() != m.size) return;
+  std::lock_guard<std::mutex> trackLock(m.trackMu);
+  if (m.finished) return;
+  m.frameIdx++;
+  m.prevFrameT = m.frameT;
+  m.frameT = in.timestamp >= 0 ? in.timestamp : -1;
+  cv::Mat gray = in.gray.clone();
+  std::vector<cv::Mat> pyr;
+  cv::buildOpticalFlowPyramid(gray, pyr, m.kltWin, m.cfg.kltLevels, true);
+  // An exposure jump between frames (auto-exposure; EuRoC V1_01 at 88 s, mean grey 108 to 85
+  // in one frame) breaks KLT's constant-brightness assumption: 307 mapped corners became 20
+  // and tracking was lost. The search then runs on a copy of the frame brought to the previous
+  // frame's mean level; the stored pyramid (next frame's reference) stays as captured.
+  const double mean = cv::mean(gray)[0];
+  std::vector<cv::Mat> gainPyr;
+  if (m.prevMean > 1 && mean > 1 && std::abs(std::log(m.prevMean / mean)) > 0.05) {
+    cv::Mat g2;
+    gray.convertTo(g2, CV_8U, m.prevMean / mean);
+    cv::buildOpticalFlowPyramid(g2, gainPyr, m.kltWin, m.cfg.kltLevels, true);
+  }
+  m.prevMean = mean;
+  const std::vector<cv::Mat>& kltPyr = gainPyr.empty() ? pyr : gainPyr;
+  if (m.be.pending && m.frameIdx >= m.be.collectAt) m.finishBackend();
+  m.predictFrame();
+
+  switch (m.state) {
+    case State::Initializing:
+      if (m.refGray.empty()) {
+        m.setReference(in, gray);
+      } else {
+        m.trackKLT(kltPyr);
+        m.initStep(in, gray, pyr);
+      }
+      break;
+    case State::Tracking: {
+      m.trackKLT(kltPyr);
+      const bool tracked = m.estimatePose();
+      if (m.vio) m.scorePredictors(tracked);
+      if (!tracked) {
+        m.tracks.clear();
+        m.state = m.startCoasting() ? State::Coasting : State::Lost;
+        m.relocalize(pyr, gray);
+      } else {
+        m.onTracked();
+        if (m.wantKeyframe()) m.insertKeyframe(in, gray, pyr);
+      }
+      break;
+    }
+    case State::Coasting:
+      m.coast();
+      m.relocalize(pyr, gray);
+      break;
+    case State::Lost:
+      m.relocalize(pyr, gray);
+      break;
+    case State::Finished:
+      break;
+  }
+  m.prevPyr = std::move(pyr);
+  m.prevTracked = m.state == State::Tracking;
+  m.prevPose = m.curPose;
+
+  {
+    std::lock_guard<std::mutex> lk(m.liveMu);
+    FramePose& f = m.lastFrame;
+    f.frame = m.frameIdx;
+    f.timestamp = in.timestamp;
+    f.source = m.state == State::Tracking && m.haveLive ? PoseSource::Vision
+               : m.state == State::Coasting           ? PoseSource::Inertial
+                                                      : PoseSource::None;
+    if (m.haveLive) f.pose = m.livePose;
+    f.metric = m.vio && m.vio->metric();
+    if (m.vio) {
+      m.istat = m.vio->status();
+      m.istat.state = m.vio->state();
+      m.istat.frameRotDeg = m.rp.n > 0 ? m.rp.err[0] * 180 / CV_PI : -1;
+      m.istat.predictor = m.rp.use;
+      for (int c = 0; c < 2; c++) m.istat.frameRotAltDeg[c] = m.rp.n > 0 ? m.rp.err[c + 1] * 180 / CV_PI : -1;
+      m.istat.td = m.vio->td();
+      m.istat.gyroBias = m.vio->gyroBias();
+      m.istat.windowGravity = m.vio->metric() ? m.vio->navigationGravity() : cv::Vec3d(0, 0, 0);
+    }
+  }
+  m.aInertial = m.vio ? (int)m.vio->state() : 0;
+  m.aState = (int)m.state;
+  m.aTracks = (int)m.tracks.size();
+  m.aMapped = m.mappedCount();
+  m.aKfs = (int)m.kfs.size();
+  if (overlay) {
+    overlay->reserve(m.tracks.size() * 3);
+    for (const Track& t : m.tracks) {
+      overlay->push_back(t.px.x);
+      overlay->push_back(t.px.y);
+      overlay->push_back(t.mp >= 0 ? 1.f : 0.f);
+    }
+  }
+}
+
+void Scanner::addGyro(double t, const cv::Vec3d& w) {
+  if (d->vio) d->vio->addGyro(t, w);
+}
+
+void Scanner::addAccel(double t, const cv::Vec3d& a) {
+  if (d->vio) d->vio->addAccel(t, a);
+}
+
+void Scanner::finish() {
+  {
+    std::lock_guard<std::mutex> lk(d->trackMu);
+    while (d->be.pending) d->finishBackend();
+  }
+  d->finished = true;
+  d->aState = (int)State::Finished;
+}
+
+void Scanner::waitIdle() {
+  Impl& m = *d;
+  for (;;) {
+    bool busy;
+    {
+      std::lock_guard<std::mutex> lk(m.qMu);
+      busy = !m.queue.empty() || m.denseBusy;
+    }
+    if (!busy) {
+      std::lock_guard<std::mutex> lk(m.pubMu);
+      busy = m.mapDirty || m.liveDirty || m.building;
+    }
+    if (!busy) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+Status Scanner::status() const {
+  Impl& m = *d;
+  Status st;
+  st.state = (State)m.aState.load();
+  st.keyframes = m.aKfs;
+  st.sparsePoints = m.aSparse;
+  st.densePoints = m.aDense;
+  st.tracks = m.aTracks;
+  st.mapped = m.aMapped;
+  st.inertial = (InertialState)m.aInertial.load();
+  {
+    std::lock_guard<std::mutex> lk(m.qMu);
+    st.denseQueue = (int)m.queue.size() + (m.denseBusy ? 1 : 0);
+  }
+  return st;
+}
+
+InertialStatus Scanner::inertialStatus() const {
+  std::lock_guard<std::mutex> lk(d->liveMu);
+  return d->istat;
+}
+
+namespace {
+// printf into a growing string; checked like printf, which the NDK's -Werror=format-security
+// insists on for every non-literal format.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+void appendf(std::string& out, const char* fmt, ...) {
+  char buf[256];
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = std::vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  if (n > 0) out.append(buf, std::min(n, (int)sizeof buf - 1));
+}
+}  // namespace
+
+std::string describe(const InertialStatus& s) {
+  if (s.state == InertialState::Off) return "inertial off";
+  std::string out;
+#define add(...) appendf(out, __VA_ARGS__)
+  const bool metric = s.state == InertialState::Metric;
+  add("inertial %s", metric ? (s.keyframeRelRotDeg >= Vio::kMaxTightRotDeg ? "Metric (loose: visual BA, images do not turn with the gyro)" : "Metric") : "Aligning");
+  if (!s.waiting.empty()) add("%s%s", metric ? ": " : ": waiting for ", s.waiting.c_str());
+  if (s.attempted) {
+    add(" | %d kf %.1f s, accel %.2f m/s2", s.keyframes, s.span, s.accelRms);
+    if (s.scaleSigma >= 0) {
+      add(", scale %s%.4g sigma %.1f%% (motion alone %.1f%%, chi2 %.1f), gravity sigma %.2f deg",
+          metric ? "x" : "", s.scale, 100 * s.scaleSigma, 100 * s.scaleSigmaMotion, s.chi2, s.gravitySigmaDeg);
+      if (std::abs(s.scaleDrift) > 1e-5) add(", map scale drift %+.2f%%/s", 100 * s.scaleDrift);
+      if (s.scaleSigmaSplit >= 0)
+        add(" (halves say %.1f%%, %.2f deg)", 100 * s.scaleSigmaSplit, s.gravitySigmaSplitDeg);
+    }
+  }
+  add("%s", " | image vs gyro:");
+  if (s.keyframeRelRotDeg >= 0) add(" %.2f deg kf-to-kf, %.2f over the chain;", s.keyframeRelRotDeg, s.keyframeRotDeg);
+  if (s.frameRotDeg >= 0) add(" %.2f deg/frame (alternatives %.2f %.2f)", s.frameRotDeg, s.frameRotAltDeg[0], s.frameRotAltDeg[1]);
+  static const char* pred[] = {"gyro", "gyro+image drift", "image only"};
+  add(" pred %s | td %+.1f ms", pred[std::max(0, std::min(2, s.predictor))], 1e3 * s.td);
+  if (s.tdSigma >= 0) add(" (sigma %.1f)", 1e3 * s.tdSigma);
+  else add("%s", " (not estimated yet)");
+  add(" bg %.4f %.4f %.4f", s.gyroBias[0], s.gyroBias[1], s.gyroBias[2]);
+  if (s.withdrawals)
+    add(" | Metric withdrawn %d time%s (the IMU said x%.3f)", s.withdrawals, s.withdrawals > 1 ? "s" : "",
+        s.withdrawnScale);
+  if (s.leverArmFitted)
+    add(" | lever arm fitted (%.1f %.1f %.1f) cm, sigma (%.1f %.1f %.1f)", 100 * s.leverArm[0], 100 * s.leverArm[1],
+        100 * s.leverArm[2], 100 * s.leverArmSigma[0], 100 * s.leverArmSigma[1], 100 * s.leverArmSigma[2]);
+#undef add
+  return out;
+}
+
+FramePose Scanner::framePose() const {
+  std::lock_guard<std::mutex> lk(d->liveMu);
+  return d->lastFrame;
+}
+
+std::shared_ptr<const Snapshot> Scanner::snapshot() const {
+  std::lock_guard<std::mutex> lk(d->pubMu);
+  return d->current;
+}
+
+bool Scanner::savePly(const std::string& path) const {
+  std::shared_ptr<const Snapshot> snap = snapshot();
+  std::ofstream f(path, std::ios::binary);
+  if (!f) return false;
+  const std::vector<Vertex>& v = *snap->points;
+  f << "ply\nformat binary_little_endian 1.0\nelement vertex " << v.size()
+    << "\nproperty float x\nproperty float y\nproperty float z\n"
+       "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+  std::vector<char> buf(v.size() * 15);
+  char* o = buf.data();
+  for (const Vertex& p : v) {
+    std::memcpy(o, &p.x, 12);
+    o[12] = (char)p.r;
+    o[13] = (char)p.g;
+    o[14] = (char)p.b;
+    o += 15;
+  }
+  f.write(buf.data(), (std::streamsize)buf.size());
+  return (bool)f;
+}
+
+std::vector<Scanner::MapObservation> Scanner::mapObservations() const {
+  std::lock_guard<std::mutex> lk(d->mapMu);
+  std::vector<MapObservation> out;
+  for (const MapPoint& mp : d->pts) {
+    if (mp.bad || mp.obs.size() < 2) continue;
+    MapObservation m;
+    m.X = mp.X;
+    for (const Obs& o : mp.obs) m.obs.emplace_back(o.kf, o.px);
+    out.push_back(std::move(m));
+  }
+  return out;
+}
+
+std::vector<std::pair<int, Pose>> Scanner::keyframePoses() const {
+  std::lock_guard<std::mutex> lk(d->mapMu);
+  std::vector<std::pair<int, Pose>> out;
+  for (const Keyframe& kf : d->kfs) out.emplace_back(kf.frameIdx, kf.pose);
+  return out;
+}
+
+}  // namespace sfm

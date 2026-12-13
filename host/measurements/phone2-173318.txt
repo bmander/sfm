@@ -1,0 +1,59 @@
+# Picks for .deps/datasets/phone2/173318 (stabilization off; the right/middle part of the
+# same desk). The mouse mat as in phone2-173213.txt, with the tape lengths (219.1 x 181.0 mm,
+# about 1.5 mm per edge; diagonal 284.2 mm). Same labels as 173213: this recording is 65 s
+# later and the mat, mouse, mug and basket sit in the same places. MBL is the corner nearest
+# the basket, MBR the next one clockwise in the stored frame (towards the mug), MFR the one
+# after, MFL the one beside the laptop.
+#
+# Each corner is where two fitted straight edges meet ('FRAME L ...' lines, from
+# `sfm_host measure quad ... --search 8 --trim 0.2 --inside dark`, started from corners
+# placed by eye). All four corners are visible in these views. A dark cable runs on the wood
+# beside the MBL-MFL edge and the laptop beside the MFR-MFL edge: an earlier set of picks
+# had locked onto the cable and the laptop (MBL on the cable in 6 of 8 views); these were
+# checked on overlays. Single-view check from K alone: the four corners in each view make a
+# right angle to within 3 deg (87.4-91.7).
+#
+# Views: 20, 30, 150, 170, 330, 360 (0.7-12 s; Metric at about 7.5 s). Frames 40, 180, 200
+# were dropped: an edge fit there follows the laptop's outline. The mat is in view again
+# around frame 680, after a blurred stretch near 550, with its front corners out of frame.
+#
+# These corners still do not triangulate: their rays miss by 5-26 px RMS, while point features
+# in the same frames (phone2-173318-features.txt) meet to 0.7-1.5 px. So the poses agree with
+# each other and the corners do not: the edges meet at shallow angles in these views, the cable
+# runs along the MBL edge and crosses it at the corner, and MFR is at the image border in frames
+# 30 and 360. Read these lengths as a check on the picks, not as this map's scale; the scale
+# comes from phone2-173318-features.txt against 173213.
+landmark MBL mouse mat, back-left corner (nearest the basket)
+20 L 433.0 378.6 377.0 223.0 378.4 224.6 488.0 98.3
+150 L 427.8 463.0 342.8 295.1 345.6 297.5 449.7 166.2
+330 L 410.7 415.3 350.4 251.1 351.9 252.9 460.3 130.4
+30 L 435.0 391.3 363.1 228.7 367.7 230.4 484.3 68.6
+170 L 406.7 450.9 340.5 297.8 340.4 297.7 452.3 147.1
+360 L 438.2 438.4 384.8 289.2 387.5 291.0 494.0 144.8
+landmark MBR mouse mat, back-right corner (towards the mug)
+20 L 378.4 224.6 488.0 98.3 489.1 99.1 615.6 300.2
+150 L 345.6 297.5 449.7 166.2 450.5 168.1 604.7 376.6
+330 L 351.9 252.9 460.3 130.4 461.7 131.3 591.1 329.7
+30 L 367.7 230.4 484.3 68.6 485.0 71.4 642.4 293.8
+170 L 340.4 297.7 452.3 147.1 452.1 147.1 608.9 361.9
+360 L 387.5 291.0 494.0 144.8 495.2 146.4 622.2 343.9
+landmark MFR mouse mat, front-right corner
+20 L 489.1 99.1 615.6 300.2 614.3 297.8 436.1 381.9
+150 L 450.5 168.1 604.7 376.6 605.4 379.7 426.4 462.7
+330 L 461.7 131.3 591.1 329.7 591.2 330.2 410.5 416.8
+30 L 485.0 71.4 642.4 293.8 640.4 297.0 432.0 394.3
+170 L 452.1 147.1 608.9 361.9 608.8 362.3 406.5 450.7
+360 L 495.2 146.4 622.2 343.9 623.3 346.7 438.0 437.8
+landmark MFL mouse mat, front-left corner (beside the laptop)
+20 L 614.3 297.8 436.1 381.9 433.0 378.6 377.0 223.0
+150 L 605.4 379.7 426.4 462.7 427.8 463.0 342.8 295.1
+330 L 591.2 330.2 410.5 416.8 410.7 415.3 350.4 251.1
+30 L 640.4 297.0 432.0 394.3 435.0 391.3 363.1 228.7
+170 L 608.8 362.3 406.5 450.7 406.7 450.9 340.5 297.8
+360 L 623.3 346.7 438.0 437.8 438.2 438.4 384.8 289.2
+length MBL MBR 0.2191+-0.0015 mat, back edge = long edge (tape)
+length MBR MFR 0.1810+-0.0015 mat, right edge = short edge (tape)
+length MFR MFL 0.2191+-0.0015 mat, front edge = long edge (tape)
+length MFL MBL 0.1810+-0.0015 mat, left edge = short edge (tape)
+length MBL MFR 0.2842+-0.0015 mat, diagonal (from the taped edges)
+length MBR MFL 0.2842+-0.0015 mat, diagonal (from the taped edges)

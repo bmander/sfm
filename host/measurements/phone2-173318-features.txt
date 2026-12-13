@@ -1,0 +1,32 @@
+# Picks for .deps/datasets/phone2/173318: the point features of phone2-173213-features.txt, with
+# that recording's lengths as the reference (see that file for the commands). Each was found in
+# frame 150, followed with `sfm_host measure track` and checked in zoomed crops. They also test
+# the poses: in this map their rays meet to 0.7-1.5 px RMS over frames 20-360, where the mouse
+# mat's edge-intersection corners miss by 5-26 px (see phone2-173318.txt).
+landmark CLIP cable clip on the desk beside the mat: where its nub meets the cable (on the desk plane)
+150 354.0 393.0
+20 382.7 328.6
+30 379.8 303.5
+170 358.8 375.2
+330 356.8 354.3
+360 400.2 370.5
+landmark TAG tip of the white tag on the grey hat (above the desk)
+150 302.5 325.5
+20 336.0 270.9
+30 333.3 248.9
+170 309.0 309.2
+330 309.6 287.4
+360 356.7 303.6
+landmark ROD end of the back-scratcher's rod at its head
+150 412.0 99.0
+170 416.7 80.2
+330 424.1 56.5
+360 461.1 76.2
+landmark BOX box top: logo stroke meets the box's near edge
+150 341.0 77.0
+170 346.2 59.4
+330 353.3 32.9
+360 394.4 55.3
+length CLIP ROD @CLIP-ROD clip to rod end
+length TAG CLIP @TAG-CLIP tag to clip
+length TAG ROD @TAG-ROD tag to rod end

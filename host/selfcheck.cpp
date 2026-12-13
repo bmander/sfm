@@ -1,0 +1,344 @@
+// IMU synthesis self-check: the conventions of scanner.hpp on hand-built cases, then noise-free
+// samples integrated from the true initial state must reproduce every trajectory, converging as
+// the rate goes up, and deliberately wrong conventions must not. Ends with how far phone-grade
+// dead reckoning drifts, which is what a visual blackout costs.
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "eval.hpp"
+#include "imusim.hpp"
+#include "trajectory.hpp"
+
+namespace {
+
+using synth::BodyState;
+using synth::Profile;
+
+int failures = 0;
+
+void check(bool ok, const char* what) {
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what);
+  if (!ok) failures++;
+}
+
+bool near(const cv::Vec3d& a, const cv::Vec3d& b, double tol) { return cv::norm(a - b) < tol; }
+
+struct Err {
+  double posMm = 0, rotDeg = 0;
+  bool ok = false;
+};
+
+// Integrates noise-free (or noisy) samples from the true state at camera time `from` and
+// compares camera poses at the frame times up to `to`.
+Err replay(const synth::Trajectory& tr, const synth::Rig& rig, const synth::ImuStream& s, double tdUsed,
+           double gravityUsed, double from, double to, double fps, const cv::Vec3d& bg = cv::Vec3d(0, 0, 0),
+           const cv::Vec3d& ba = cv::Vec3d(0, 0, 0), const cv::Vec3d& dTheta = cv::Vec3d(0, 0, 0),
+           const cv::Vec3d& dV = cv::Vec3d(0, 0, 0)) {
+  const BodyState b0 = synth::bodyState(tr, rig, from);
+  synth::NavState x0{synth::expSO3(dTheta) * b0.R_wb, b0.p, b0.v + dV};
+  std::vector<double> times;
+  for (double t = from + 1 / fps; t <= to + 1e-9; t += 1 / fps) times.push_back(t);
+  std::vector<synth::NavState> out;
+  Err e;
+  e.ok = synth::integrateImu(s, tdUsed, gravityUsed, bg, ba, from, x0, times, out);
+  if (!e.ok) return e;
+  for (size_t i = 0; i < times.size(); i++) {
+    // Camera from body: R_wc = R_wb R_cam_imu^T, C = p - R_wc p_cam_imu.
+    const cv::Matx33d Rwc = out[i].R_wb * rig.R_cam_imu.t();
+    const cv::Vec3d C = out[i].p - Rwc * rig.p_cam_imu;
+    cv::Matx33d RwcT;
+    cv::Vec3d CT;
+    tr.camera(times[i], RwcT, CT);
+    e.posMm = std::max(e.posMm, 1000 * cv::norm(C - CT));
+    e.rotDeg = std::max(e.rotDeg, synth::angleDeg(Rwc.t() * RwcT));
+  }
+  return e;
+}
+
+}  // namespace
+
+int selfCheck(int argc, char** argv) {
+  double duration = 10;
+  for (int i = 2; i < argc; i++) {
+    const std::string a = argv[i];
+    if (a == "--duration" && i + 1 < argc) duration = std::atof(argv[++i]);
+  }
+  const double g = 9.81;
+  const synth::Rig rig = synth::Rig::androidBack();
+  std::printf("IMU self-check\n\n1. Conventions (scanner.hpp)\n");
+  {
+    // Flat on a table, screen up, at rest: device axes = world axes.
+    BodyState b{cv::Matx33d::eye(), {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+    check(near(synth::specificForce(b, g), {0, 0, g}, 1e-12), "flat, screen up, at rest: accel reads (0, 0, +9.81)");
+    // Upright in portrait facing the user: device y = world up, device z = world -y (towards a
+    // user standing on the -y side), x = y cross z.
+    b.R_wb = cv::Matx33d(1, 0, 0, 0, 0, -1, 0, 1, 0);
+    check(near(synth::specificForce(b, g), {0, g, 0}, 1e-12), "upright in portrait: accel reads (0, +9.81, 0)");
+    // Free fall reads zero.
+    b.a = cv::Vec3d(0, 0, -g);
+    check(near(synth::specificForce(b, g), {0, 0, 0}, 1e-12), "free fall: accel reads 0");
+    // The back camera of a phone lying flat looks down and its image x runs along device -y.
+    const cv::Matx33d Rwc_down(0, -1, 0, -1, 0, 0, 0, 0, -1);
+    check(cv::norm(Rwc_down * rig.R_cam_imu - cv::Matx33d::eye()) < 1e-12,
+          "R_cam_imu: flat phone's back camera looks down (camera z = -device z, x = -device y)");
+    // A flat phone turning counter-clockwise seen from above: gyro z positive.
+    synth::MotionParams mp;
+    mp.profile = Profile::Gentle;
+    const synth::Trajectory tr(mp);
+    const BodyState s = synth::bodyState(tr, rig, 5.0);
+    cv::Matx33d Rwc;
+    cv::Vec3d C;
+    tr.camera(5.0, Rwc, C);
+    check((Rwc * cv::Vec3d(1, 0, 0))[2] < -0.8, "portrait trajectory: image x points down");
+    const cv::Vec3d f = synth::specificForce(s, g);
+    check(f[1] > 8 && std::abs(f[0]) < 2.5, "portrait trajectory: accel mostly along device +y");
+    // Orbit turns counter-clockwise about world +z; the phone is upright, so device +y = up.
+    const cv::Vec3d wWorld = s.R_wb * s.w;
+    check(wWorld[2] > 0.1, "counter-clockwise orbit seen from above: angular velocity about world +z is positive");
+    // Angular velocity is in body axes: w_body = log(R(t)^T R(t+h)) / h.
+    const double h = 1e-4;
+    cv::Matx33d R1, R2;
+    cv::Vec3d p1, p2;
+    synth::bodyPose(tr, rig, 5.0 - h, R1, p1);
+    synth::bodyPose(tr, rig, 5.0 + h, R2, p2);
+    check(near(synth::logSO3(R1.t() * R2) * (1 / (2 * h)), s.w, 1e-5), "gyro is body-frame angular velocity");
+    synth::MotionParams ml = mp;
+    ml.portrait = false;
+    const synth::Trajectory trl(ml);
+    const cv::Vec3d fl = synth::specificForce(synth::bodyState(trl, rig, 5.0), g);
+    check(fl[0] > 8, "landscape trajectory (phone top to the left): accel mostly along device +x");
+  }
+
+  std::printf("\n2. Profiles: motion statistics (%.0f s, from 200 Hz samples)\n", duration);
+  std::printf("  %-10s %5s %13s %10s %10s %10s %9s\n", "profile", "exc", "distance m", "acc rms", "acc peak",
+              "gyro peak", "path m");
+  const Profile profiles[] = {Profile::Legacy, Profile::Gentle, Profile::Energetic, Profile::Walk,
+                              Profile::RotateFirst, Profile::StillStart};
+  for (Profile p : profiles) {
+    synth::MotionParams mp;
+    mp.profile = p;
+    mp.duration = duration;
+    const synth::Trajectory tr(mp);
+    double dmin = 1e9, dmax = 0, a2 = 0, amax = 0, wmax = 0, path = 0;
+    cv::Vec3d prev;
+    int n = 0;
+    for (double t = 0; t <= duration; t += 0.005, n++) {
+      const BodyState b = synth::bodyState(tr, rig, t);
+      cv::Matx33d Rwc;
+      cv::Vec3d C;
+      tr.camera(t, Rwc, C);
+      const double d = cv::norm(C - cv::Vec3d(0, 0, 0.1));
+      dmin = std::min(dmin, d);
+      dmax = std::max(dmax, d);
+      a2 += b.a.dot(b.a);
+      amax = std::max(amax, cv::norm(b.a));
+      wmax = std::max(wmax, cv::norm(b.w));
+      if (n) path += cv::norm(C - prev);
+      prev = C;
+    }
+    std::printf("  %-10s %5.2f %6.2f-%-6.2f %10.2f %10.2f %10.2f %9.2f   (m/s^2, rad/s)\n", synth::profileName(p),
+                tr.excitation(), dmin, dmax, std::sqrt(a2 / n), amax, wmax, path);
+  }
+
+  std::printf("\n3. Noise-free samples integrated from the true state reproduce the camera path\n");
+  std::printf("  (quaternion RK4 on cubic-interpolated samples; worst camera error over %.0f s)\n", duration);
+  struct Case {
+    const char* name;
+    Profile p;
+    bool portrait;
+    double rate, accelRate, accelPhase, td;
+  };
+  const Case cases[] = {
+      {"gentle 200 Hz", Profile::Gentle, true, 200, 200, 0, 0},
+      {"gentle 1000 Hz", Profile::Gentle, true, 1000, 1000, 0, 0},
+      {"gentle landscape", Profile::Gentle, false, 200, 200, 0, 0},
+      {"energetic", Profile::Energetic, true, 200, 200, 0, 0},
+      {"energetic 1000 Hz", Profile::Energetic, true, 1000, 1000, 0, 0},
+      {"walk (wrist turns)", Profile::Walk, true, 200, 200, 0, 0},
+      {"walk 1000 Hz", Profile::Walk, true, 1000, 1000, 0, 0},
+      {"rotfirst", Profile::RotateFirst, true, 200, 200, 0, 0},
+      {"still", Profile::StillStart, true, 200, 200, 0, 0},
+      {"legacy", Profile::Legacy, true, 200, 200, 0, 0},
+      {"gentle, accel 197 Hz +1.7 ms, td 15 ms", Profile::Gentle, true, 200, 197, 0.0017, 0.015},
+  };
+  double err200[8] = {0}, err1000[8] = {0};
+  for (const Case& c : cases) {
+    synth::MotionParams mp;
+    mp.profile = c.p;
+    mp.portrait = c.portrait;
+    mp.duration = duration;
+    const synth::Trajectory tr(mp);
+    synth::ImuSimParams ip;
+    ip.gyroRate = c.rate;
+    ip.accelRate = c.accelRate;
+    ip.accelPhase = c.accelPhase;
+    ip.timeOffset = c.td;
+    const synth::ImuStream s = synth::simulateImu(tr, rig, ip, -0.5, duration + 0.5);
+    const Err e = replay(tr, rig, s, c.td, g, 0, duration, 30);
+    std::printf("  %-40s position %8.4f mm, rotation %8.5f deg  %s\n", c.name, e.posMm, e.rotDeg,
+                e.ok && e.posMm < 1 && e.rotDeg < 0.01 ? "ok" : "FAIL");
+    if (!(e.ok && e.posMm < 1 && e.rotDeg < 0.01)) failures++;
+    const int k = (int)c.p;
+    if (c.rate == 1000) err1000[k] = e.posMm;
+    else if (err200[k] == 0) err200[k] = e.posMm;
+  }
+  for (Profile p : {Profile::Gentle, Profile::Energetic, Profile::Walk}) {
+    const int k = (int)p;
+    char what[96];
+    std::snprintf(what, sizeof what, "%s: 1000 Hz error %.2g mm < 200 Hz error %.2g mm (converges)",
+                  synth::profileName(p), err1000[k], err200[k]);
+    check(err1000[k] < err200[k], what);
+  }
+
+  std::printf("\n4. The check has teeth: wrong conventions must fail it (gentle, 200 Hz)\n");
+  {
+    synth::MotionParams mp;
+    mp.duration = duration;
+    const synth::Trajectory tr(mp);
+    synth::ImuSimParams ip;
+    ip.timeOffset = 0.015;
+    const synth::ImuStream s = synth::simulateImu(tr, rig, ip, -0.5, duration + 0.5);
+    struct Bad {
+      const char* name;
+      double td, grav;
+      synth::Rig rig;
+    };
+    synth::Rig noLever = rig, flipped = rig;
+    noLever.p_cam_imu = cv::Vec3d(0, 0, 0);
+    flipped.R_cam_imu = cv::Matx33d(0, 1, 0, 1, 0, 0, 0, 0, -1);  // a 180-degree slip about z
+    const Bad bad[] = {{"gravity sign flipped", 0.015, -g, rig},
+                       {"time offset ignored (15 ms)", 0, g, rig},
+                       {"R_cam_imu off by 180 deg about the optical axis", 0.015, g, flipped}};
+    for (const Bad& b : bad) {
+      synth::ImuStream s2 = s;
+      const Err e = replay(tr, b.rig, s2, b.td, b.grav, 0, duration, 30);
+      std::printf("  %-48s position %10.1f mm, rotation %7.3f deg  %s\n", b.name, e.posMm, e.rotDeg,
+                  e.posMm > 10 || e.rotDeg > 0.1 ? "ok (detected)" : "FAIL (not detected)");
+      if (!(e.posMm > 10 || e.rotDeg > 0.1)) failures++;
+    }
+    // The lever arm only matters through rotation: leaving it out makes a smaller but visible error.
+    const Err e = replay(tr, noLever, s, 0.015, g, 0, duration, 30);
+    std::printf("  %-48s position %10.1f mm, rotation %7.3f deg  %s\n", "lever arm ignored", e.posMm, e.rotDeg,
+                e.posMm > 1 ? "ok (detected)" : "FAIL (not detected)");
+    if (!(e.posMm > 1)) failures++;
+  }
+
+  std::printf("\n5. Dead reckoning with phone-grade noise (what a blackout costs; gentle and walk,\n"
+              "   mean of 16 starts, from the true state unless noted)\n");
+  std::printf("  %-76s %9s %9s\n", "", "after 1 s", "after 2 s");
+  struct Dr {
+    const char* name;
+    bool knownBias;
+    double dBa, dBg, dThDeg, dV;
+  };
+  const Dr drs[] = {{"biases known, white noise and bias walk only", true, 0, 0, 0, 0},
+                    {"biases unknown (0.05 m/s^2, 2 mrad/s per axis)", false, 0, 0, 0, 0},
+                    {"biases known to 0.02 m/s^2 / 0.5 mrad/s, tilt 0.3 deg, v 2 cm/s", true, 0.02, 5e-4, 0.3, 0.02}};
+  for (Profile p : {Profile::Gentle, Profile::Walk}) {
+    synth::MotionParams mp;
+    mp.profile = p;
+    mp.duration = duration;
+    const synth::Trajectory tr(mp);
+    for (const Dr& d : drs) {
+      double sum1 = 0, sum2 = 0;
+      int n = 0;
+      for (int seed = 1; seed <= 16; seed++) {
+        synth::ImuSimParams ip;
+        ip.noise = synth::ImuNoise::phone();
+        ip.seed = seed;
+        const double from = 1.0 + 0.45 * seed;
+        const synth::ImuStream s = synth::simulateImu(tr, rig, ip, from - 0.2, from + 2.2);
+        cv::RNG rng(seed);
+        auto dir = [&](double mag) {
+          cv::Vec3d v(rng.gaussian(1), rng.gaussian(1), rng.gaussian(1));
+          return v * (mag / cv::norm(v));
+        };
+        const size_t i0 = 40;  // the sample near `from`
+        cv::Vec3d bg = d.knownBias ? s.gyroBias[i0] + dir(d.dBg) : cv::Vec3d(0, 0, 0);
+        cv::Vec3d ba = d.knownBias ? s.accelBias[i0] + dir(d.dBa) : cv::Vec3d(0, 0, 0);
+        const cv::Vec3d dth = dir(d.dThDeg * CV_PI / 180), dv = dir(d.dV);
+        const Err e1 = replay(tr, rig, s, 0, g, from, from + 1.0, 30, bg, ba, dth, dv);
+        const Err e2 = replay(tr, rig, s, 0, g, from, from + 2.0, 30, bg, ba, dth, dv);
+        if (!e1.ok || !e2.ok) continue;
+        sum1 += e1.posMm;
+        sum2 += e2.posMm;
+        n++;
+      }
+      char label[128];
+      std::snprintf(label, sizeof label, "%s: %s", synth::profileName(p), d.name);
+      std::printf("  %-76s %6.1f mm %6.1f mm\n", label, sum1 / std::max(1, n), sum2 / std::max(1, n));
+    }
+  }
+
+  std::printf("\n6. The metric evaluation, on a fake metric result with known errors\n");
+  {
+    // Keyframes of the gentle orbit, expressed in a model frame that is rotated, shifted and
+    // 3% too large, with "up" tilted 2 degrees from the truth.
+    synth::MotionParams mp;
+    mp.duration = duration;
+    const synth::Trajectory tr(mp);
+    const double eps = 0.03;
+    const cv::Matx33d R0 = synth::expSO3(cv::Vec3d(0.3, -1.2, 0.5));
+    const cv::Vec3d t0(0.4, -0.2, 1.0);
+    std::vector<cv::Vec3d> est, gt, upCam;
+    std::vector<sfm::Pose> estPoses;
+    for (int i = 0; i < 40; i++) {
+      const sfm::Pose T = tr.pose(i * duration / 40);
+      const cv::Vec3d Cm = (1 + eps) * (R0.t() * (T.center() - t0));
+      sfm::Pose E;
+      E.R = T.R * R0;
+      E.t = -(E.R * Cm);
+      est.push_back(E.center());
+      gt.push_back(T.center());
+      estPoses.push_back(E);
+      upCam.push_back(T.R * cv::Vec3d(0, 0, 1));
+    }
+    const cv::Vec3d upModel = R0.t() * (synth::expSO3(cv::Vec3d(2 * CV_PI / 180, 0, 0)) * cv::Vec3d(0, 0, 1));
+    const eval::MetricEval me = eval::evalMetric(est, gt, estPoses, upModel, upCam);
+    // With the right scale the rigid fit is exact.
+    std::vector<cv::Vec3d> estTrue;
+    for (const cv::Vec3d& c : est) estTrue.push_back(c * (1 / (1 + eps)));
+    const eval::MetricEval exact = eval::evalMetric(estTrue, gt, estPoses, R0.t() * cv::Vec3d(0, 0, 1), upCam);
+    char what[160];
+    std::snprintf(what, sizeof what, "scale error %+.3f%% for a model 3%% too large", me.scaleErrPct);
+    check(std::abs(me.scaleErrPct - 3) < 1e-6, what);
+    std::snprintf(what, sizeof what, "gravity error %.3f deg for up tilted 2 deg", me.gravDeg);
+    check(std::abs(me.gravDeg - 2) < 1e-6, what);
+    std::snprintf(what, sizeof what, "rigid-only trajectory error %.1f mm with the 3%% scale error, %.6f mm without",
+                  me.ateRmseMm, exact.ateRmseMm);
+    check(me.ateRmseMm > 5 && exact.ateRmseMm < 1e-6 && exact.gravDeg < 1e-6, what);
+    // The live pose read back from the frustum the scanner draws (same layout as scanner.cpp).
+    sfm::Snapshot snap;
+    snap.radius = 0.7f;
+    const sfm::Pose live = estPoses[17];
+    const double fx = 432, w = 640, h = 480, L = 0.15 * snap.radius;
+    const double hx = 0.5 * w / fx * L, hy = 0.5 * h / fx * L;
+    const cv::Matx33d Rt = live.R.t();
+    const cv::Vec3d C = live.center();
+    const cv::Vec3d c[4] = {Rt * cv::Vec3d(-hx, -hy, L) + C, Rt * cv::Vec3d(hx, -hy, L) + C,
+                            Rt * cv::Vec3d(hx, hy, L) + C, Rt * cv::Vec3d(-hx, hy, L) + C};
+    auto vtx = [](const cv::Vec3d& p, uint8_t r, uint8_t g, uint8_t b) {
+      return sfm::Vertex{(float)p[0], (float)p[1], (float)p[2], r, g, b, 255};
+    };
+    for (int i = 1; i < 5; i++) {
+      snap.lines.push_back(vtx(est[i - 1], 255, 190, 40));
+      snap.lines.push_back(vtx(est[i], 255, 190, 40));
+    }
+    for (int i = 0; i < 4; i++) {
+      snap.lines.push_back(vtx(C, 90, 220, 255));
+      snap.lines.push_back(vtx(c[i], 90, 220, 255));
+      snap.lines.push_back(vtx(c[i], 90, 220, 255));
+      snap.lines.push_back(vtx(c[(i + 1) % 4], 90, 220, 255));
+    }
+    sfm::Pose back;
+    const bool ok = eval::livePose(snap, back);
+    std::snprintf(what, sizeof what, "live pose from the snapshot frustum: %.3f mm, %.4f deg off",
+                  1000 * cv::norm(back.center() - live.center()), synth::angleDeg(back.R * live.R.t()));
+    check(ok && cv::norm(back.center() - live.center()) < 1e-5 && synth::angleDeg(back.R * live.R.t()) < 1e-3, what);
+  }
+
+  std::printf("\n%s\n", failures ? "SELF-CHECK FAILED" : "self-check passed");
+  return failures ? 1 : 0;
+}

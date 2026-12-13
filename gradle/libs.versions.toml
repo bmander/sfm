@@ -1,0 +1,21 @@
+[versions]
+agp = "9.4.1"
+kotlin = "2.4.21"
+activity = "1.13.0"
+coreKtx = "1.19.1"
+camerax = "1.7.0"
+# The AAR ships Prefab headers and libopencv_java4.so; only the C++ side is used.
+opencv = "4.14.0"
+
+[libraries]
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+androidx-activity = { module = "androidx.activity:activity-ktx", version.ref = "activity" }
+camerax-core = { module = "androidx.camera:camera-core", version.ref = "camerax" }
+camerax-camera2 = { module = "androidx.camera:camera-camera2", version.ref = "camerax" }
+camerax-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camerax" }
+camerax-view = { module = "androidx.camera:camera-view", version.ref = "camerax" }
+opencv = { module = "org.opencv:opencv", version.ref = "opencv" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }

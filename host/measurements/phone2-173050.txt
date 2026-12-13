@@ -1,0 +1,53 @@
+# Picks for .deps/datasets/phone2/173050 (stabilization off; the same desk as 174437, no
+# tape measure in this one). The laptop keyboard as in phone2-174437.txt; the reference
+# lengths come from that recording's result:
+#   sfm_host measure .deps/datasets/phone2/174437 host/measurements/phone2-174437.txt \
+#       --results ref-174437.txt
+#   sfm_host measure .deps/datasets/phone2/173050 host/measurements/phone2-173050.txt \
+#       --ref ref-174437.txt
+#
+# The laptop (a 15-inch MacBook Pro of 2016-2019: Touch Bar, speaker grilles beside the
+# keyboard) is rigid and the same in every recording of this desk, though it may have moved
+# between them. Its keyboard well, the black recess the keys sit in, is a rectangle with
+# sharp corners. Each corner is the meeting point of the two fitted edges of the well
+# ('FRAME L ...' lines, from `sfm_host measure quad ... --inside dark`: each line gives two
+# points on each edge). Take the edge of the black recess, not the edge of the
+# speaker grille just outside it at each end (the grille's outer edge is the same sign of
+# step and a fit seeded more than ~5 px off can lock onto it).
+#
+# Widths across the laptop (KFL-KFR, KBL-KBR) are the best-determined lengths; the depth
+# and the diagonals depend on depth along the rays and are poorly determined.
+#
+# Views from the first pass over the laptop (7.5-12 s, before the scanner goes Metric). In
+# 369 the right end of the well is at the image border, so only its left corners are used.
+# Frames 246 and 287 put the right-hand corners 15-28 px from where 226, 266 and 300 put
+# them while the left-hand ones agree to 2-5 px: the map is not rigid there (the same in the
+# full replay and in --poses mode), not a pick error (checked on crops).
+landmark KBL keyboard well, back-left corner (Touch Bar end; esc side)
+287 L 391.2 373.2 323.1 366.7 323.1 366.7 295.1 100.7
+246 L 426.9 384.4 349.0 379.1 350.6 379.4 331.2 79.1
+369 L 448.4 305.7 366.9 302.7 369.1 304.7 341.5 46.5
+226 L 425.3 338.0 351.2 332.5 351.1 332.6 333.2 60.8
+266 L 433.7 389.9 358.1 384.1 358.0 384.1 328.9 117.0
+300 L 358.2 371.3 295.4 365.1 295.3 365.2 265.4 81.2
+landmark KBR keyboard well, back-right corner (Touch Bar end; Touch ID side)
+287 L 323.1 366.7 295.1 100.7 295.4 102.0 353.0 79.8
+246 L 350.6 379.4 331.2 79.1 332.5 79.2 391.2 54.7
+226 L 351.1 332.6 333.2 60.8 333.3 61.0 399.4 36.0
+266 L 358.0 384.1 328.9 117.0 329.6 118.9 391.5 93.7
+300 L 295.3 365.2 265.4 81.2 266.0 82.6 319.6 58.2
+landmark KFR keyboard well, front-right corner (right of the arrow keys)
+287 L 295.4 102.0 353.0 79.8 353.4 80.6 391.2 373.3
+246 L 332.5 79.2 391.2 54.7 391.2 56.1 427.4 384.2
+226 L 333.3 61.0 399.4 36.0 399.3 35.9 425.3 338.0
+266 L 329.6 118.9 391.5 93.7 391.8 94.0 433.5 390.0
+300 L 266.0 82.6 319.6 58.2 319.0 57.0 358.1 371.3
+landmark KFL keyboard well, front-left corner (left of fn)
+287 L 353.4 80.6 391.2 373.3 391.2 373.2 323.1 366.7
+246 L 391.2 56.1 427.4 384.2 426.9 384.4 349.0 379.1
+369 L 392.7 20.2 448.4 304.3 448.4 305.7 366.9 302.7
+226 L 399.3 35.9 425.3 338.0 425.3 338.0 351.2 332.5
+266 L 391.8 94.0 433.5 390.0 433.7 389.9 358.1 384.1
+300 L 319.0 57.0 358.1 371.3 358.2 371.3 295.4 365.1
+length KFL KFR @KFL-KFR keyboard well, front width
+length KBL KBR @KBL-KBR keyboard well, back width

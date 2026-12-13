@@ -1,0 +1,29 @@
+# Picks for .deps/datasets/phone2/173213: point features that 173318 (65 s later, same scene)
+# also sees, to compare the two maps' scales without the mouse mat. Each was found in frame 650,
+# followed with `sfm_host measure track` and checked in zoomed crops (+-1-2 px).
+#   sfm_host measure .deps/datasets/phone2/173213 host/measurements/phone2-173213-features.txt \
+#       --results ref-173213-features.txt
+#   sfm_host measure .deps/datasets/phone2/173318 host/measurements/phone2-173318-features.txt \
+#       --ref ref-173213-features.txt
+# This assumes the cable, the hat and the rod did not move between the recordings. These lengths
+# have no tape value, so --results writes them as this map measures them.
+landmark CLIP cable clip on the desk beside the mat: where its nub meets the cable
+650 350.5 313.0
+600 272.6 374.1
+700 311.0 394.0
+722 283.8 400.2
+750 310.0 295.1
+landmark TAG tip of the white tag on the grey hat
+650 301.0 287.5
+600 230.3 337.9
+700 252.1 346.6
+722 224.8 348.9
+750 251.8 259.0
+landmark ROD end of the back-scratcher's rod at its head
+650 339.5 35.5
+600 270.2 77.5
+700 298.5 78.5
+722 269.3 68.4
+length CLIP ROD ? clip to rod end
+length TAG CLIP ? tag to clip
+length TAG ROD ? tag to rod end
