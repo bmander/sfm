@@ -21,6 +21,7 @@
 
 #include "ba.hpp"
 #include "dense.hpp"
+#include "imu_log.hpp"
 #include "vi_ba.hpp"
 #include "vio.hpp"
 
@@ -221,6 +222,9 @@ struct Scanner::Impl {
 
   // ---- inertial, tracking thread only; null without an IMU (see vio.hpp) ----
   std::unique_ptr<Vio> vio;
+  // S4a: the scan's whole raw IMU record (imu_log.hpp), kept only with the mapper on (or for
+  // the host's SFM_IMULOG_CHECK, which compares it with Vio's links at finish()).
+  std::unique_ptr<ImuLog> imuLog;
   double frameT = -1, prevFrameT = -1;  // timestamps of this frame and the previous one
   double refT = -1;                     // and of the bootstrap reference frame
   double coastFrom = -1;                // when the pose being coasted on was last seen
@@ -379,6 +383,7 @@ struct Scanner::Impl {
     empty->points = std::make_shared<std::vector<Vertex>>();
     current = empty;
     if (cfg.imu.enabled) vio.reset(new Vio(cfg.imu));
+    if (vio && (cfg.mapper.enabled || std::getenv("SFM_IMULOG_CHECK"))) imuLog.reset(new ImuLog());
     pubThread = std::thread([this] { publishLoop(); });
     if (cfg.dense) denseThread = std::thread([this] { denseLoop(); });
   }
@@ -2003,10 +2008,12 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
 
 void Scanner::addGyro(double t, const cv::Vec3d& w) {
   if (d->vio) d->vio->addGyro(t, w);
+  if (d->imuLog) d->imuLog->addGyro(t, w);
 }
 
 void Scanner::addAccel(double t, const cv::Vec3d& a) {
   if (d->vio) d->vio->addAccel(t, a);
+  if (d->imuLog) d->imuLog->addAccel(t, a);
 }
 
 void Scanner::finish() {
@@ -2017,6 +2024,15 @@ void Scanner::finish() {
     // already done.
     d->finished = true;
     d->collectDense(true);
+    if (d->imuLog && d->vio && std::getenv("SFM_IMULOG_CHECK")) {
+      const Vio::LinkCheck c = d->vio->checkLinks(*d->imuLog);
+      std::printf("imulog check: %d valid links, %d bitwise identical, %d differing at the newest end only, %d in the "
+                  "interior, %d failed to integrate from the log; first difference at most %.1f ms before a link's end; "
+                  "largest differences: rotation %.3g rad, dv %.3g m/s, dp %.3g m, Jacobian %.3g, covariance %.3g; log %zu "
+                  "samples, %.1f MB\n",
+                  c.links, c.identical, c.newestEnd, c.interior, c.failed, 1e3 * c.endSpan, c.maxRotRad, c.maxVel,
+                  c.maxPos, c.maxJac, c.maxCov, d->imuLog->sampleCount(), d->imuLog->memoryBytes() / 1e6);
+    }
   }
   d->aState = (int)State::Finished;
 }

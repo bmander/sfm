@@ -244,6 +244,11 @@ struct Config {
   // depth) then refers to that pinhole image, not to the frames as given.
   double distortion[5] = {0, 0, 0, 0, 0};
   ImuConfig imu;
+  // S4a's global mapper (design briefs s4a1-3; work in progress, OFF by default; with it off
+  // nothing in the scanner changes).
+  struct Mapper {
+    bool enabled = false;
+  } mapper;
 };
 
 struct FrameInput {
