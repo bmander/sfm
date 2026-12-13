@@ -20,6 +20,7 @@
 #include "imu.hpp"
 #include "imu_math.hpp"
 #include "vi_ba.hpp"
+#include "vi_ba_sparse.hpp"
 #include "vi_factors.hpp"
 #include "vi_init.hpp"
 #include "vi_time_offset.hpp"
@@ -1171,6 +1172,37 @@ void testViBA() {
   check("thread CPU time, median", cpu[runs / 2], 30.0, "ms");
 }
 
+void testViBASparse() {
+  section("VI bundle adjustment, sparse reduced system (vi_ba_sparse) against the dense one: same steps");
+  Scene sc = makeScene(31, 10, 1500, 0.7, 0.01);
+  for (int variant = 0; variant < 2; variant++) {
+    ViBAProblem a = makeProblem(sc, variant ? 0 : 2);
+    if (variant) {
+      a.kfs[0].poseFixed = true;
+      a.refineGravity = true;
+      a.gravity = toCv(Vec3(expSO3(Vec3(0.02, -0.015, 0)) * sc.g));
+    }
+    std::mt19937 rng(11);
+    perturb(a, rng);
+    for (int its : {1, 30}) {
+      ViBAProblem d = a, q = a;
+      const ViBAResult rd = viBundleAdjust(d, its), rq = viBundleAdjustSparse(q, its);
+      double dc = 0, dr = 0, dp = 0;
+      for (size_t k = 0; k < d.kfs.size(); k++) {
+        dc = std::max(dc, cv::norm(d.kfs[k].pose.center() - q.kfs[k].pose.center()));
+        dr = std::max(dr, rotErrDeg(toE(d.kfs[k].pose.R), toE(q.kfs[k].pose.R)));
+      }
+      for (size_t j = 0; j < d.pts.size(); j++) dp = std::max(dp, cv::norm(d.pts[j] - q.pts[j]));
+      const std::string tag = std::string(variant ? "gravity refined, " : "2 fixed, ") + std::to_string(its) + " it: ";
+      check(tag + "max keyframe centre diff", dc * 1e3, 1e-6, "mm");
+      check(tag + "max keyframe rotation diff", dr, 1e-7, "deg");
+      check(tag + "max point diff", dp * 1e3, 1e-5, "mm");
+      check(tag + "final cost (rel. diff)", std::fabs(rd.finalCost - rq.finalCost) / rd.finalCost, 1e-10, "");
+      checkTrue(tag + "same iterations", rd.iterations == rq.iterations);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1190,6 +1222,7 @@ int main() {
   testInit();
   testTimeOffset();
   testViBA();
+  testViBASparse();
   std::printf("\n%s: %d check(s) failed\n", gFailures ? "FAILED" : "PASSED", gFailures);
   return gFailures ? 1 : 0;
 }

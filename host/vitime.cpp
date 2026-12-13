@@ -21,8 +21,8 @@
 // vi_ba_sparse.cpp (block Schur complement, SimplicialLLT with AMD). Both are compiled here with
 // SFM_VIBA_PROFILE, so the tool prints per-iteration times of each phase and the flop counts.
 // --iters N runs the solver once with up to N iterations (its own stop rule: relative gain
-// < 1e-5); --converge calls it for one iteration at a time (damping restarts at 1e-3 each call)
-// until the relative cost change is below 1e-6, no step is accepted, or 50 iterations.
+// < 1e-5); --converge runs it until an iteration changes the cost by less than 1e-6 (relative),
+// no step is accepted, or 50 iterations, calling it again when its own rule stops it earlier.
 // --check runs both solvers from the same start, 1 and then 5 iterations, and prints the
 // largest differences of the results (step equivalence).
 //
@@ -57,8 +57,9 @@ double load1() {
   return l[0];
 }
 
-double angleDeg(const cv::Matx33d& R) {
-  return std::acos(std::max(-1.0, std::min(1.0, (cv::trace(R) - 1) / 2))) * 180 / CV_PI;
+double angleDeg(const cv::Matx33d& R) {  // atan2 form: accurate for tiny angles too
+  const cv::Vec3d v(R(2, 1) - R(1, 2), R(0, 2) - R(2, 0), R(1, 0) - R(0, 1));
+  return std::atan2(0.5 * cv::norm(v), 0.5 * (cv::trace(R) - 1)) * 180 / CV_PI;
 }
 
 // Similarity scale of `b` against `a` (least squares, Umeyama): how much b's spread is a's.
@@ -223,6 +224,7 @@ struct RunOut {
   double wallMs = 0, firstCost = 0;
   int iterations = 0;
   std::string stop;
+  std::vector<sfm::ViBAResult> calls;  // --converge: each solver call
 };
 
 RunOut solve(Solver fn, sfm::ViBAProblem& p, const Options& o) {
@@ -235,24 +237,35 @@ RunOut solve(Solver fn, sfm::ViBAProblem& p, const Options& o) {
     out.iterations = out.last.iterations;
     out.stop = out.iterations >= o.iters ? "iteration cap" : "solver's own stop (gain < 1e-5 or no step)";
   } else {
-    double prev = -1;
-    for (int it = 0; it < 50; it++) {
-      out.last = fn(p, 1);
-      if (it == 0) out.firstCost = out.last.initialCost;
-      out.iterations++;
-      const double c0 = out.last.initialCost, c1 = out.last.finalCost;
-      prev = c1;
-      if (!(c1 < c0)) {
+    // One call with the remaining iteration budget (damping carries over between iterations, as
+    // in the scanner); if the solver stops by its own rule (gain < 1e-5) while the last relative
+    // change is still >= 1e-6, call it again (damping restarts), up to 50 iterations in all.
+    double prevCost = -1;
+    int calls = 0;
+    while (out.iterations < 50 && out.stop.empty()) {
+      const size_t before = out.prof.it.size();
+      out.last = fn(p, 50 - out.iterations);
+      if (calls++ == 0) out.firstCost = out.last.initialCost;
+      out.prof.schurProducts /= calls > 1 ? 2 : 1;  // set up again by each call: count one build
+      if (prevCost < 0) prevCost = out.last.initialCost;
+      out.iterations += out.last.iterations;
+      out.calls.push_back(out.last);
+      if (out.last.iterations == 0 || !(out.last.finalCost < out.last.initialCost)) {
         out.stop = "no step accepted";
         break;
       }
-      if ((c0 - c1) / std::max(c0, 1e-12) < 1e-6) {
-        out.stop = "relative cost change < 1e-6";
-        break;
+      for (size_t i = before; i < out.prof.it.size(); i++) {
+        const double c = out.prof.it[i].cost;
+        if (out.stop.empty() && (prevCost - c) / std::max(prevCost, 1e-12) < 1e-6) {
+          char b[96];
+          std::snprintf(b, sizeof b, "relative cost change < 1e-6 (first at iteration %zu)", i + 1);
+          out.stop = b;
+        }
+        prevCost = c;
       }
     }
     if (out.stop.empty()) out.stop = "50 iterations";
-    (void)prev;
+    if (calls > 1) out.stop += ", " + std::to_string(calls) + " solver calls (damping restarted)";
   }
   out.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   sfm::viBAProfile() = nullptr;
@@ -275,14 +288,22 @@ void report(const char* name, const RunOut& r, const sfm::ViBAProblem& p, double
   std::printf("  it  attempts  linearize     schur    factor    update      cost   total   cost after\n");
   double prev = r.firstCost;
   bool mono = true;
+  size_t call = 0, callEnd = r.calls.empty() ? f.it.size() : r.calls[0].iterations;
   for (size_t i = 0; i < f.it.size(); i++) {
+    if (i == callEnd && call + 1 < r.calls.size()) {  // a new call starts from its own cost
+      call++;
+      callEnd += r.calls[call].iterations;
+      prev = r.calls[call].initialCost;
+      std::printf("  -- solver call %zu: starting cost %.8g (the previous call ended at %.8g)\n", call + 1, prev,
+                  r.calls[call - 1].finalCost);
+    }
     const sfm::ViBAProfileIter& q = f.it[i];
     std::printf("  %2zu  %8d %10.1f %9.1f %9.1f %9.1f %9.1f %7.0f   %.8g\n", i + 1, q.attempts, q.msLinearize, q.msSchur,
                 q.msFactor, q.msUpdate, q.msCost, q.msLinearize + q.msSchur + q.msFactor + q.msUpdate + q.msCost, q.cost);
     mono = mono && q.cost <= prev;
     prev = q.cost;
   }
-  std::printf("cost %s every iteration\n", mono ? "non-increasing" : "INCREASED in some iteration");
+  std::printf("%s\n", mono ? "cost non-increasing in every iteration" : "cost INCREASED in some iteration");
 }
 
 void oracle(const mapdump::Dump& d, const Built& B, const sfm::ViBAProblem& after) {

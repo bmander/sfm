@@ -147,6 +147,34 @@ Environment variables, read once. None changes what the app does: the app never 
 | `SFM_REPLAY_PLANECHECK="A B x0,y0,x1,y1 ..."` | replay: a plane fitted to the map's points inside the box in keyframe A; the homography it induces warps A onto B, and the remaining image shifts (phase correlation) show where the map disagrees with the images. |
 | `SFM_REPLAY_PLANEVIEW=PREFIX` | replay, with PLANECHECK: a 1 mm/px top-down view of that plane from keyframe A, `PREFIX_kfA.png`. |
 | `SFM_HARNESS_PRETEND_METRIC=1` | scenarios: score the visual result as Metric (tests the harness). |
+| `SFM_DUMPMAP=PATH` | replay, euroc, scenarios: after the run, write the map, keyframe states and raw IMU to PATH (`{name}` in it becomes the scenario's name) for `mapstats` and `sfm_vitime`. |
+
+### Whole-scene measurement tools
+
+For the streaming whole-scene design (stage S0). None of them changes what the scanner does.
+
+```sh
+build/host/sfm_host suite --group room --cache DIR -j 2   # room-scale scenarios: a table, nothing gated
+build/host/sfm_host --profile blank-return --scene 2 --duration 50 --out /tmp/br   # one of them
+SFM_DUMPMAP=/tmp/map.txt build/host/sfm_host replay DIR --out /tmp/r    # dump the final map
+build/host/sfm_host mapstats /tmp/map.txt [--ply /tmp/r/cloud.ply]      # points, span, covisibility,
+                                     # revisits, re-observation, reduced-system fill and flops
+build/host/sfm_vitime /tmp/map.txt --solver both --prefix 200            # VI-BA on the dump, timed
+host/scripts/s0_triplet.sh build/host/sfm_host /tmp/triplet             # V1_01 + desk at delays 2/4/6
+SFM_VIO_DEBUG=1 ... ; python3 -I host/scripts/s0_delaytable.py LOG2 LOG4 LOG6 --labels 2,4,6
+```
+
+The room group (`suite.cpp`, `roomScenarios`) runs a 4 x 5 x 2.5 m textured room with furniture
+(`synth::makeRoomScene`): roomloop (twice round, facing in) and a single-lap reference, roomloop
+with an accelerometer bias, a 30 ms time offset or weak excitation, excursion, pans, blank-return
+and blank-far (a blank wall long enough to go Lost, then back to a mapped place), trap and
+trap-blinds (an identical twin of a mapped station). It reports RPE over 10 and 30 s, the error
+between keyframes more than 20 s apart that see the same surface, the re-observation rate,
+duplicates (sparse per m^2 of surface, dense per 1 cm voxel) and every relocalisation with its
+pose error (over 10 cm: FALSE-RELOC). `sfm_vitime` runs vi_ba (dense reduced system) or
+`vi_ba_sparse` (block Schur complement, sparse Cholesky with AMD; host builds only) on a dump,
+with per-phase times and flop counts; `--check` compares the two solvers' steps and
+`--converge` runs to convergence and reports how much the map's scale and level move.
 
 The dumped frames can be replayed through the app on a device:
 

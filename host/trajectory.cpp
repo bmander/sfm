@@ -339,9 +339,11 @@ void Trajectory::camera(double s, cv::Matx33d& R_wc, cv::Vec3d& C) const {
   }
   if (roomProfile(p_.profile)) {
     if (p_.profile == Profile::RoomLoop) {
-      // An ellipse 0.8 m in from the walls (semi-axes 1.2 and 1.7 m), twice round in T,
-      // looking at a point that leads the room's centre a little towards the far side.
-      const double th = -0.5 * kPi + 4 * kPi * s / T;
+      // An ellipse 0.8 m in from the walls (semi-axes 1.2 and 1.7 m), twice round in T (or
+      // sweepDeg / 360 times when that is set), looking at a point that leads the room's centre
+      // a little towards the far side.
+      const double laps = p_.sweepDeg > 0 ? p_.sweepDeg / 360 : 2;
+      const double th = -0.5 * kPi + 2 * kPi * laps * s / T;
       C = cv::Vec3d(1.2 * std::cos(th), 1.7 * std::sin(th), 1.4 + 0.08 * std::sin(0.6 * s));
       target = cv::Vec3d(-0.5 * std::cos(th), -0.7 * std::sin(th), 0.9 + 0.1 * std::sin(0.45 * s + 1));
     } else {
