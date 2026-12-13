@@ -58,12 +58,10 @@ struct DenseChunk {
   // world = model * (x, y, z, 1). In float: within about 1e-6 of the exact world point.
   float model[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   std::shared_ptr<const std::vector<Vertex>> v;
-  // The same transform in double, as worldPoints() and savePly() use it.
+  // The same transform in double: world = pose^-1 (dscale * x), as worldPoints() and savePly()
+  // compute it.
   Pose pose;         // the keyframe's world-to-camera pose
   double dscale = 1; // f_k / f0_k: the keyframe's scale now over its scale when merged
-  // Transitional, see worldPoints() in scanner.cpp: the first of Snapshot::scaleSteps that
-  // applies to this chunk.
-  int stepFrom = 0;
   uint64_t epoch = 0;  // the mapEpoch `pose` and `dscale` belong to (always the snapshot's)
 };
 
@@ -75,7 +73,6 @@ struct Snapshot {
   // Dense points, one chunk per keyframe that has any, in keyframe order. worldPoints() gives
   // sparse and dense together in world coordinates, as savePly() writes them.
   std::vector<DenseChunk> dense;
-  std::shared_ptr<const std::vector<float>> scaleSteps;  // transitional, see worldPoints()
   uint64_t posesVersion = 0;  // changes when any chunk's model does
   uint64_t mapEpoch = 0;      // counts the transforms of the whole map (see the top of this file)
   std::vector<Vertex> lines;   // segment list: camera path and the current camera frustum

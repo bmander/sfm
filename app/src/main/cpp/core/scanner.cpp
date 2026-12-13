@@ -118,7 +118,6 @@ struct Keyframe {
   std::shared_ptr<const std::vector<Vertex>> frozen;
   uint64_t denseVersion = 0;  // changes with the points (0: none yet)
   double f = 1, f0 = 1;
-  int stepFrom = 0;  // scaleSteps.size() at the merge
   bool hasDense() const { return frozen || !open.empty(); }
 };
 
@@ -275,9 +274,6 @@ struct Scanner::Impl {
   int imagesReleased = 0;
   double scaleTotal = 1;   // product of every rescale so far (dense results computed before
                            // one are scaled to match)
-  // Transitional (see worldPoints): the float factor of every transformMap whose scale is not
-  // exactly 1, in order. Copied into each map snapshot: a few hundred floats at most.
-  std::vector<float> scaleSteps;
   uint64_t mapEpoch = 0;       // transformMap count
   uint64_t denseVersions = 0;  // last Keyframe::denseVersion handed out
   bool metricMap = false;  // coordinates are metres, z up
@@ -1205,7 +1201,6 @@ struct Scanner::Impl {
     };
     vio->transform(T);
     const cv::Vec3d g = vio->gravity();
-    const float sf = (float)T.s;
     {
       std::lock_guard<std::mutex> lk(mapMu);
       for (Keyframe& kf : kfs) {
@@ -1215,8 +1210,6 @@ struct Scanner::Impl {
       }
       for (MapPoint& mp : pts) mp.X = T.s * (T.R * mp.X);
       scaleTotal *= T.s;
-      // x * 1.0f == x exactly, so a pure rotation adds no step.
-      if (sf != 1.0f) scaleSteps.push_back(sf);
       mapEpoch++;
       metricMap = true;
       up = -g * (1.0 / cv::norm(g));
@@ -1683,7 +1676,6 @@ struct Scanner::Impl {
     }
     // xyz is in the map's current units (see collectDense), so it is merged at the current scale.
     kf.f0 = kf.f;
-    kf.stepFrom = (int)scaleSteps.size();
     kf.denseVersion = ++denseVersions;
     for (const Rel& e : rel)
       if (e.supported) e.kf->denseVersion = ++denseVersions;
@@ -1780,7 +1772,6 @@ struct Scanner::Impl {
           c.version = kf.denseVersion;
           c.pose = kf.pose;
           c.dscale = kf.f / kf.f0;
-          c.stepFrom = kf.stepFrom;
           c.epoch = mapEpoch;
           while (pi < prev.dense.size() && prev.dense[pi].keyframe < (int)k) pi++;
           const bool same = pi < prev.dense.size() && prev.dense[pi].keyframe == (int)k && prev.dense[pi].version == c.version;
@@ -1804,8 +1795,6 @@ struct Scanner::Impl {
         for (int a = 0; a < 3; a++) snap->up[a] = (float)up[a];
         snap->metric = metricMap;
         snap->mapEpoch = mapEpoch;
-        if (!prev.scaleSteps || prev.scaleSteps->size() != scaleSteps.size())
-          snap->scaleSteps = std::make_shared<const std::vector<float>>(scaleSteps);
         readLive(&live, &have);
         fb.holdMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tLocked).count();
       }
@@ -2142,25 +2131,11 @@ std::vector<Vertex> worldPoints(const Snapshot& snap) {
   std::vector<Vertex> out;
   out.reserve((snap.points ? snap.points->size() : 0) + (size_t)snap.numDense);
   if (snap.points) out = *snap.points;
-  const float* steps = snap.scaleSteps ? snap.scaleSteps->data() : nullptr;
-  const int nSteps = snap.scaleSteps ? (int)snap.scaleSteps->size() : 0;
   for (const DenseChunk& c : snap.dense) {
+    // The stored point scaled to the map's current units, then into the world, all in double.
     const cv::Matx33d Rt = c.pose.R.t();
     const cv::Vec3d C = c.pose.center();
-    for (const Vertex& p : *c.v) {
-      // TRANSITIONAL, the one place it lives: replays the float rounding of the scanner before
-      // dense chunks, which rescaled stored points in place at every transform
-      // (x *= (float)s), so that clouds stay byte-identical to it while chunks are introduced.
-      // Removed by the commit that switches to the exact Rt * (dscale * x) + C (DenseChunk::
-      // dscale), with Snapshot::scaleSteps, DenseChunk::stepFrom and Impl::scaleSteps.
-      float x = p.x, y = p.y, z = p.z;
-      for (int i = c.stepFrom; i < nSteps; i++) {
-        x *= steps[i];
-        y *= steps[i];
-        z *= steps[i];
-      }
-      out.push_back(vertex(Rt * cv::Vec3d(x, y, z) + C, p.r, p.g, p.b));
-    }
+    for (const Vertex& p : *c.v) out.push_back(vertex(Rt * (c.dscale * cv::Vec3d(p.x, p.y, p.z)) + C, p.r, p.g, p.b));
   }
   return out;
 }
