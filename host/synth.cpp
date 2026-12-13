@@ -54,6 +54,32 @@ void addBox(Scene& s, cv::Vec3d c, cv::Vec3d half, double yawDeg, cv::RNG& rng) 
   face(c + X - Y - Z, 2 * Y, 2 * Z);  // +x side
 }
 
+// A box with the given five face textures (top, -y, +y, -x, +x), as addBox lays them out.
+void addBoxTex(Scene& s, cv::Vec3d c, cv::Vec3d half, double yawDeg, const std::vector<cv::Mat>& tex) {
+  const double a = yawDeg * CV_PI / 180;
+  const cv::Vec3d ax(std::cos(a), std::sin(a), 0), ay(-std::sin(a), std::cos(a), 0), az(0, 0, 1);
+  const cv::Vec3d X = ax * half[0], Y = ay * half[1], Z = az * half[2];
+  s.faces.push_back({c - X - Y + Z, 2 * X, 2 * Y, tex[0]});
+  s.faces.push_back({c - X - Y - Z, 2 * X, 2 * Z, tex[1]});
+  s.faces.push_back({c - X + Y - Z, 2 * X, 2 * Z, tex[2]});
+  s.faces.push_back({c - X - Y - Z, 2 * Y, 2 * Z, tex[3]});
+  s.faces.push_back({c + X - Y - Z, 2 * Y, 2 * Z, tex[4]});
+}
+
+// Venetian blinds: horizontal slats, `slats` periods along the texture's rows, each a light face
+// shading darker towards its lower edge, then a thin dark gap. Exactly periodic, no texture
+// along a slat: the aperture problem and a repeated pattern at once.
+cv::Mat blindsTexture(int slats) {
+  const int per = 32;
+  cv::Mat tex(slats * per, 64, CV_8UC3);
+  for (int y = 0; y < tex.rows; y++) {
+    const int k = y % per;
+    const double v = k >= per - 4 ? 70 : 215 - 60.0 * k / (per - 4);
+    tex.row(y).setTo(cv::Scalar(v * 0.95, v, v * 1.02));
+  }
+  return tex;
+}
+
 inline cv::Vec3b sample(const cv::Mat& tex, double a, double b) {
   double x = a * (tex.cols - 1), y = b * (tex.rows - 1);
   int x0 = std::min((int)x, tex.cols - 2), y0 = std::min((int)y, tex.rows - 2);
@@ -83,6 +109,24 @@ double Scene::distance(const cv::Vec3d& X) const {
   return best;
 }
 
+double Scene::raycast(const cv::Vec3d& C, const cv::Vec3d& dir, int* face) const {
+  double best = 1e18;
+  for (size_t fi = 0; fi < faces.size(); fi++) {
+    const Face& f = faces[fi];
+    const cv::Vec3d n = f.eu.cross(f.ev);
+    const double dn = n.dot(dir);
+    if (std::abs(dn) < 1e-12) continue;
+    const double t = n.dot(f.origin - C) / dn;
+    if (t <= 1e-6 || t >= best) continue;
+    const cv::Vec3d q = C + t * dir - f.origin;
+    const double a = q.dot(f.eu) / f.eu.dot(f.eu), b = q.dot(f.ev) / f.ev.dot(f.ev);
+    if (a < 0 || a > 1 || b < 0 || b > 1) continue;
+    best = t;
+    if (face) *face = (int)fi;
+  }
+  return best < 1e17 ? best : -1;
+}
+
 Scene makeScene(unsigned seed) {
   cv::RNG rng(seed);
   Scene s;
@@ -91,6 +135,43 @@ Scene makeScene(unsigned seed) {
   addBox(s, cv::Vec3d(0, 0, 0.11), cv::Vec3d(0.15, 0.10, 0.11), 20, rng);
   addBox(s, cv::Vec3d(0.27, -0.16, 0.05), cv::Vec3d(0.06, 0.06, 0.05), -35, rng);
   addBox(s, cv::Vec3d(-0.2, 0.24, 0.04), cv::Vec3d(0.09, 0.05, 0.04), 60, rng);
+  return s;
+}
+
+Scene makeRoomScene(int variant, unsigned seed) {
+  cv::RNG rng(seed * 7919u + 17u);
+  Scene s;
+  const double W = 2, L = 2.5, H = 2.5;  // half width (x), half length (y), height
+  auto big = [&] { return makeTexture(2048, 128, rng); };
+  s.faces.push_back({cv::Vec3d(-W, -L, 0), cv::Vec3d(2 * W, 0, 0), cv::Vec3d(0, 2 * L, 0), big()});  // floor
+  s.faces.push_back({cv::Vec3d(-W, -L, H), cv::Vec3d(2 * W, 0, 0), cv::Vec3d(0, 2 * L, 0), big()});  // ceiling
+  s.faces.push_back({cv::Vec3d(-W, -L, 0), cv::Vec3d(2 * W, 0, 0), cv::Vec3d(0, 0, H), big()});      // y = -L
+  s.faces.push_back({cv::Vec3d(-W, L, 0), cv::Vec3d(2 * W, 0, 0), cv::Vec3d(0, 0, H), big()});       // y = +L
+  s.faces.push_back({cv::Vec3d(-W, -L, 0), cv::Vec3d(0, 2 * L, 0), cv::Vec3d(0, 0, H), big()});      // x = -W
+  s.faces.push_back({cv::Vec3d(W, -L, 0), cv::Vec3d(0, 2 * L, 0), cv::Vec3d(0, 0, H), big()});       // x = +W
+  // Furniture.
+  if (variant != kRoomTrap) addBox(s, cv::Vec3d(0.0, 2.05, 0.4), cv::Vec3d(1.0, 0.4, 0.4), 0, rng);  // sofa
+  addBox(s, cv::Vec3d(0.3, 0.0, 0.375), cv::Vec3d(0.6, 0.4, 0.375), 10, rng);   // table
+  addBox(s, cv::Vec3d(1.78, -1.0, 0.9), cv::Vec3d(0.2, 0.5, 0.9), 0, rng);      // shelf
+  addBox(s, cv::Vec3d(-1.76, 1.2, 0.5), cv::Vec3d(0.22, 0.4, 0.5), 0, rng);     // cabinet
+  if (variant != kRoomTrap) addBox(s, cv::Vec3d(-0.6, -1.6, 0.15), cv::Vec3d(0.2, 0.15, 0.15), 30, rng);
+  const cv::Mat plain(64, 64, CV_8UC3, cv::Scalar(150, 152, 155));
+  if (variant == kRoomBlank || variant == kRoomTrap)
+    s.faces.push_back({cv::Vec3d(-W + 0.01, -0.9, 0.2), cv::Vec3d(0, 1.6, 0), cv::Vec3d(0, 0, 2.1), plain, true});  // P1
+  if (variant == kRoomBlank)
+    s.faces.push_back({cv::Vec3d(W - 0.01, 0.2, 0.2), cv::Vec3d(0, 1.6, 0), cv::Vec3d(0, 0, 2.1), plain, true});    // P2
+  if (variant == kRoomTrap) {
+    // Station 1 at the y = -L end; station 2 is it turned 180 degrees about the z axis.
+    const cv::Mat rug = makeTexture(1024, 96, rng), blinds = blindsTexture(35);
+    std::vector<cv::Mat> boxTex;
+    for (int i = 0; i < 5; i++) boxTex.push_back(makeTexture(512, 48, rng));
+    for (int st = 0; st < 2; st++) {
+      const double m = st == 0 ? 1 : -1;  // (x, y) -> (m x, m y)
+      s.faces.push_back({cv::Vec3d(m * -1.6, m * -2.3, 0.003), cv::Vec3d(m * 1.2, 0, 0), cv::Vec3d(0, m * 1.2, 0), rug});
+      s.faces.push_back({cv::Vec3d(m * -1.8, m * -(L - 0.01), 2.0), cv::Vec3d(m * 1.6, 0, 0), cv::Vec3d(0, 0, -1.4), blinds});
+      addBoxTex(s, cv::Vec3d(m * -1.0, m * -1.8, 0.2), cv::Vec3d(0.25, 0.2, 0.2), 15 + (st ? 180 : 0), boxTex);
+    }
+  }
   return s;
 }
 

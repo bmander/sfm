@@ -21,7 +21,22 @@ enum class Profile {
   Walk,         // walking 300 degrees round at about 1.15 m, step bob, four quick wrist turns
   RotateFirst,  // two seconds of panning on the spot (nearly pure rotation), then the orbit
   StillStart,   // held still for 1.5 s, then eases into the gentle orbit
+  // Room scale (synth::makeRoomScene; S0 of the streaming whole-scene design). Not in the
+  // default suite. Their legs are fixed in time (see roomLegs in trajectory.cpp); duration only
+  // sets how long is rendered, except for RoomLoop, which goes round twice in `duration`.
+  RoomLoop,     // twice round the room at about 0.8 m from the walls, facing in
+  Excursion,    // corner A for 20 s, the far side for 60 s, back to corner A (100 s)
+  Pans,         // slow back-and-forth over one wall, 60 s
+  BlankReturn,  // corner A 20 s, 10 s at 0.45 m from the plain panel P1, back to A (50 s)
+  BlankFar,     // corner A 20 s, far side 60 s, 10 s at panel P2, then back to A (120 s)
+  Trap,         // station 1 for 18 s, 10 s at panel P1, then station 2 (its identical twin), 55 s
+  TrapBlinds,   // as Trap, but after the blank leg the camera faces station 2's blinds alone
 };
+// True for the room-scale profiles above.
+bool roomProfile(Profile p);
+// The camera-time window [*a, *b] of the profile's blank leg (camera facing a plain panel), or
+// false if it has none.
+bool blankLeg(Profile p, double* a, double* b);
 const char* profileName(Profile p);
 bool parseProfile(const std::string& s, Profile& p);
 double defaultExcitation(Profile p);

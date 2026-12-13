@@ -5,8 +5,12 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <algorithm>
 #include <vector>
 
+#include <opencv2/imgproc.hpp>
+
+#include "dense.hpp"
 #include "eval.hpp"
 #include "imusim.hpp"
 #include "trajectory.hpp"
@@ -337,6 +341,55 @@ int selfCheck(int argc, char** argv) {
     std::snprintf(what, sizeof what, "live pose from the snapshot frustum: %.3f mm, %.4f deg off",
                   1000 * cv::norm(back.center() - live.center()), synth::angleDeg(back.R * live.R.t()));
     check(ok && cv::norm(back.center() - live.center()) < 1e-5 && synth::angleDeg(back.R * live.R.t()) < 1e-3, what);
+  }
+
+  // Dense stereo's disparity range against the rectified canvas. A pair whose depth range asks
+  // for disparities past the canvas edge (a near outlier in the keyframe's depths) made OpenCV's
+  // 3-way SGBM size its buffers from a negative width and throw (EuRoC V1_01, back-end delay 6).
+  std::printf("\n7. Dense stereo range\n");
+  {
+    const int W = 640, H = 480;
+    const sfm::Intrinsics K{450, 450, 320, 240};
+    cv::Mat gi(H, W, CV_8U), gj;
+    cv::RNG rng(7);
+    rng.fill(gi, cv::RNG::UNIFORM, 0, 255);
+    cv::GaussianBlur(gi, gi, cv::Size(5, 5), 1.0);
+    // A fronto-parallel plane at z = 2 seen from camera j, B = 0.2 to the right of camera i:
+    // disparity f B / z = 45 px, so j's image is i's shifted left by 45.
+    const double B = 0.2, z = 2.0, dpx = K.fx * B / z;
+    const cv::Mat shift(cv::Matx23d(1, 0, -dpx, 0, 1, 0));
+    cv::warpAffine(gi, gj, shift, gi.size());
+    sfm::Pose Pi, Pj;
+    Pj.t = cv::Vec3d(-B, 0, 0);  // world-to-camera: centre at (+B, 0, 0)
+    auto run = [&](double zNear, double zFar, cv::Mat& xyz, bool& threw) {
+      threw = false;
+      try {
+        return sfm::stereoDepth(K, Pi, Pj, gi, gj, zNear, zFar, 192, xyz);
+      } catch (const cv::Exception&) {
+        threw = true;
+        return false;
+      }
+    };
+    auto medianZ = [](const cv::Mat& xyz) {
+      std::vector<float> zs;
+      for (int y = 0; y < xyz.rows; y++)
+        for (int x = 0; x < xyz.cols; x++)
+          if (xyz.at<cv::Vec3f>(y, x)[2] > 0) zs.push_back(xyz.at<cv::Vec3f>(y, x)[2]);
+      if (zs.empty()) return 0.0;
+      std::nth_element(zs.begin(), zs.begin() + zs.size() / 2, zs.end());
+      return (double)zs[zs.size() / 2];
+    };
+    cv::Mat xyz;
+    bool threw;
+    bool ok = run(1.0, 4.0, xyz, threw);
+    char what[200];
+    std::snprintf(what, sizeof what, "ordinary range (disparity 22-90 px): plane at %.3f m, true %.3f", ok ? medianZ(xyz) : 0.0, z);
+    check(ok && !threw && std::abs(medianZ(xyz) - z) < 0.02 * z, what);
+    ok = run(0.02, 4.0, xyz, threw);  // f B / zNear = 4500 px, far past the 640 px canvas
+    std::snprintf(what, sizeof what, "near end past the canvas edge: no exception, %s", ok ? "range cut at the edge" : "pair skipped");
+    check(!threw, what);
+    ok = run(0.02, 0.05, xyz, threw);  // even the far end (1800 px) is past it
+    check(!threw && !ok, "whole range past the canvas edge: no exception, pair skipped");
   }
 
   std::printf("\n%s\n", failures ? "SELF-CHECK FAILED" : "self-check passed");

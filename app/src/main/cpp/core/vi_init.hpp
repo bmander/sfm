@@ -89,6 +89,8 @@ struct ViInitOptions {
   // vi_init.cpp), instead of the visual orientations themselves. Only position comes from
   // vision then; visualRotSigma matters only when this is off.
   bool rotationsFromGyro = true;
+  // Fill ViInitResult::linkChi2 (diagnostics; a 9 x 9 solve per keyframe pair).
+  bool linkResiduals = false;
 };
 
 struct ViInitResult {
@@ -118,6 +120,9 @@ struct ViInitResult {
   double scaleMid = 1, timeMid = 0;  // the scale at the window's middle (sigma: scaleSigma), and when
   // Diagnostics.
   double chi2PerDof = 0;
+  // Per keyframe pair (k, k+1) at the solution: chi2 of the preintegration residual's rotation,
+  // velocity and position rows, each against its own block of the covariance (3 dof each).
+  std::vector<cv::Vec3d> linkChi2;
   double accelRms = 0;     // RMS of the keyframe-interval mean acceleration (gravity removed), m/s^2
   double duration = 0;     // s
   double linearScale = 0;  // stage-2 scale, and |g| it found (should be near 9.81)

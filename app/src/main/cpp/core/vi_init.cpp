@@ -339,6 +339,26 @@ struct MapProblem {
     return cost;
   }
 
+  // Per factor at x: the chi2 of its rotation, velocity and position rows, each against its own
+  // 3 x 3 block of the residual covariance (3 degrees of freedom each), for diagnostics.
+  std::vector<cv::Vec3d> linkChi2(const MapState& x) const {
+    std::vector<cv::Vec3d> out;
+    const Vec3 g = gravityFromRwg(x.R_wg, gravity, nullptr);
+    for (int k = 0; k + 1 < (int)G->size(); k++) {
+      const double s = pairScale(x, k);
+      Vec9 r;
+      imuFactor((*pre)[k], nav(x, k, s), nav(x, k + 1, s), g, &r, nullptr, nullptr, nullptr);
+      const Mat9 C = W[k].ldlt().solve(Mat9::Identity());
+      cv::Vec3d c;
+      for (int blk = 0; blk < 3; blk++) {
+        const Vec3 rb = r.segment<3>(3 * blk);
+        c[blk] = rb.dot(C.block<3, 3>(3 * blk, 3 * blk).ldlt().solve(rb));
+      }
+      out.push_back(c);
+    }
+    return out;
+  }
+
   MapState apply(const MapState& x, const Eigen::VectorXd& d) const {
     MapState y = x;
     y.ls += d[0];
@@ -498,6 +518,7 @@ ViInitResult viInitialize(const std::vector<TimedPose>& kfs,
   cost = P.linearize(x, &H, &b, &nres);
   const int dof = std::max(nres - P.dim(), 1);
   res.chi2PerDof = 2 * cost / dof;
+  if (opt.linkResiduals) res.linkChi2 = P.linkChi2(x);
   // Only the marginals of [log s, gravity (2), bg, ba] are needed: solve for those 9 columns
   // of H^-1 and keep their rows (Cov below is that 9 x 9 block, in this order).
   int sel[9] = {0, 1, 2};

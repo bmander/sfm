@@ -169,6 +169,9 @@ class Vio {
   // Sigma of the current log-scale (Metric), for diagnostics.
   double scaleSigma() const { return scaleSigma_; }
   bool debug() const { return debug_; }
+  // Heap bytes held here (keyframe records with their preintegrated samples, the IMU buffer,
+  // the tracked frames kept for the time offset), for memory accounting.
+  size_t memoryBytes() const;
   // Gyro bias used for prediction (the estimate while Aligning, the anchor's once Metric).
   cv::Vec3d gyroBias() const { return metric_ && haveAnchor_ ? anchor_.bg : bgEst_; }
 

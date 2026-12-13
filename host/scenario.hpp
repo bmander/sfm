@@ -40,7 +40,46 @@ struct Spec {
   // delivered, gyro and accel alike.
   double imuGapA = -1, imuGapB = -1, imuDelay = -1e9;
   synth::Rig rig = synth::Rig::androidBack();
+  // Scene: 0 the desk scene (synth::makeScene), else a synth::RoomVariant.
+  int scene = 0;
+  // Added to every accelerometer sample and to the true bias (a drift injector), m/s^2, body.
+  cv::Vec3d accelBiasExtra = cv::Vec3d(0, 0, 0);
   int frames() const { return (int)std::lround(motion.duration * fps); }
+};
+
+// Room-scale metrics (scenes other than 0 only; design part 7).
+struct RoomResult {
+  bool have = false;
+  eval::RpeStats rpe10, rpe30;
+  // Keyframe pairs more than 20 s apart that see the same true surface (half of the smaller
+  // one's 10 cm surface cells in common): relative-pose error.
+  eval::PairErr revisit;
+  int revisitPairs = 0;
+  // Pose-gated revisit keyframes on the true path (> 20 s, 0.5 m, 30 deg) and the
+  // re-observation rate over them (eval::Reobs::subsetRate).
+  int revisitKfs = 0, revisitStretches = 0;
+  eval::Reobs reobs;
+  double surfaceM2 = 0;      // true surface seen by the keyframes (10 cm cells x 0.01 m^2)
+  double sparsePerM2 = -1;   // sparse points within 3 cm of the true surface per m^2 of it
+  double densePerVoxel = -1; // dense points per occupied 1 cm voxel (metric or similarity units)
+  // Scale error and up error per 10 s of video, from framePose against the truth.
+  std::vector<double> winT, winScalePct, winUpDeg;
+  // Lost -> Tracking transitions (relocalisation). Pose error of the frame's pose against the
+  // truth, in the alignment of the keyframes made before the blank leg (or before the loss):
+  // similarity before Metric, rigid once Metric. inView: share of the true view (10 cm surface
+  // cells) that keyframes before the blank leg saw.
+  struct Reloc {
+    int frame = -1;
+    double cm = -1, deg = -1, inView = -1;
+    bool falseReloc = false;  // more than 10 cm off
+  };
+  std::vector<Reloc> relocs;
+  bool blank = false;
+  double blankA = -1, blankB = -1;  // seconds
+  int firstLost = -1;               // first Lost frame
+  bool reacquired = false;          // a relocalisation after the blank leg began
+  int reacqAfterBlank = 0;          // frames from the blank leg's end to it
+  int falseRelocs = 0;
 };
 
 struct Result {
@@ -78,6 +117,8 @@ struct Result {
   int lateSamples = 0;
   eval::RotCheck rot;  // gyro vs visual keyframe rotations
   cv::Vec3d trueGyroBias = cv::Vec3d(0, 0, 0);  // mid-run, for comparison with rot.gyroBias
+  cv::Vec3d trueAccelBias = cv::Vec3d(0, 0, 0);  // mid-run (printed only with an injected bias)
+  RoomResult room;
 };
 
 struct Options {
@@ -90,6 +131,7 @@ struct Options {
 };
 
 const synth::Scene& scene();
+const synth::Scene& sceneFor(int id);  // 0: scene(); else synth::makeRoomScene(id, 7)
 sfm::Intrinsics intrinsics(int width);
 // Renders the scenario's frames into the cache unless they are there already.
 void ensureFrames(const Spec& s, const std::string& cacheDir, bool verbose);
@@ -97,5 +139,7 @@ Result run(const Spec& s, const Options& o);
 const char* stateName(sfm::State s);
 // The full multi-line report of one run.
 void print(const Spec& s, const Result& r);
+// The room-scale part of it (print() calls it for room scenes).
+void printRoom(const Spec& s, const Result& r);
 
 }  // namespace scenario

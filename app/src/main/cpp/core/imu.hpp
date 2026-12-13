@@ -78,6 +78,7 @@ class ImuBuffer {
   // Forget samples older than t (keeps one sample at or before t, for interpolation).
   void dropBefore(double t);
   bool empty() const { return gyro_.empty(); }
+  size_t sampleCount() const { return gyro_.size() + accel_.size(); }
 
  private:
   bool accelAt(double t, double maxHold, cv::Vec3d* a) const;

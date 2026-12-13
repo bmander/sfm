@@ -190,6 +190,10 @@ struct Config {
   int baWindow = 8;
   int baIterations = 6;
   bool dense = true;
+  // Each keyframe's dense result is merged into the map a fixed number of frames after the
+  // keyframe. true: wait for it there if it is not ready (reproducible clouds; the host harness).
+  // false (the app): merge it at the first frame it is ready, never stalling the camera.
+  bool denseWait = false;
   int maxDisparities = 192;
   double denseDepthTolerance = 0.025;  // relative depth agreement between two keyframes' stereo
   // Lens focus at capture, for the record (logged; the scanner does not use them). The
@@ -286,6 +290,21 @@ class Scanner {
     std::vector<std::pair<int, cv::Point2f>> obs;
   };
   std::vector<MapObservation> mapObservations() const;
+  // Where the scanner's heap goes, one line per holder (bytes, and per keyframe / per dense
+  // point), for profiling long scans. Any thread; takes the map lock.
+  std::string memoryReport() const;
+
+  // The inertial state of every keyframe (indexed as keyframePoses()), for offline evaluation
+  // (host map dumps); empty without an IMU. Read-only. Call from the thread that calls
+  // processFrame(), or after finish().
+  struct KeyframeState {
+    double t = -1;  // camera timestamp
+    cv::Vec3d v = cv::Vec3d(0, 0, 0), bg = cv::Vec3d(0, 0, 0), ba = cv::Vec3d(0, 0, 0);
+    bool hasState = false;  // v, bg, ba are estimates (Metric only)
+    int link = 0;           // to the next keyframe: 0 none, 1 pending, 2 valid, 3 broken
+    double linkT0 = 0, linkT1 = 0;  // a valid link's span on the IMU clock (t + td when it was built)
+  };
+  std::vector<KeyframeState> keyframeStates() const;
 
  private:
   struct Impl;
