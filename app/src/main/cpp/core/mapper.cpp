@@ -177,7 +177,7 @@ MapperResult runMapperPass(const MapperJob& jobIn, const ImuLog& log, const Mapp
 
   out.revisit = detectRevisits(revisitInput(job), o.revisit);
   static const bool force = std::getenv("SFM_S4A_FORCE") != nullptr;  // host acceptance: report only
-  if (out.revisit.refuse && !force) {
+  if (out.revisit.refuse && o.revisitGate && !force) {
     out.refused = true;
     out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return out;

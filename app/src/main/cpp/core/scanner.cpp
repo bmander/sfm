@@ -404,6 +404,7 @@ struct Scanner::Impl {
     MapperResult res;
     MapperOptions opt;
     int passes = 0, refused = 0, rejected = 0, applied = 0, unmerged = 0;
+    double ms = 0;             // the last pass's solve
     int lastHold = 0;          // unassociated revisit pairs that held the last pass (0: not held)
     int claim = 0;             // Vio's withdrawals when the running pass was posted (its claim)
     std::vector<Vio::Transform> since;  // map transforms (transformMap) while the pass ran
@@ -518,6 +519,7 @@ struct Scanner::Impl {
     pubCv.notify_all();
     if (denseThread.joinable()) denseThread.join();
     if (pubThread.joinable()) pubThread.join();
+    mapWorker.wait();  // finishMapper's jobs use all of the scanner
   }
 
   // ------------------------------------------------------------------ front end
@@ -2492,6 +2494,7 @@ struct Scanner::Impl {
   // ks is the keyframe before the newest: the newest one's own back end is still in flight.
   void postMapper(int ks) {
     copyJob(ks);
+    mapr.opt.revisitGate = cfg.mapper.revisitGate;
     mapr.opt.outlierPx = cfg.outlierPx;
     mapr.opt.huberPx = cfg.baHuberPx;
     mapr.opt.pixelSigma = kViPixelSigma;
@@ -2559,6 +2562,7 @@ struct Scanner::Impl {
   void mapperStatus(InertialStatus* s) const {
     if (!mapr.enabled) return;
     s->mapperOn = true;
+    s->mapperMs = mapr.ms;
     s->mapperPasses = mapr.passes;
     s->mapperApplied = mapr.applied;
     s->mapperRefused = mapr.refused;
@@ -2570,10 +2574,11 @@ struct Scanner::Impl {
   // Collects the pass in flight (waiting for it), puts it through the result gate (s4a3) and
   // applies it if it passes; a refused or rejected pass changes nothing and the next one starts
   // from the map as it is.
-  void collectMapper() {
+  void collectMapper(bool wait = true) {
     if (!mapr.running) return;
-    mapWorker.wait();
+    if (wait) mapWorker.wait();
     mapr.running = false;
+    mapr.ms = mapr.res.ms;
     const MapperJob& j = mapr.job;
     const MapperResult& r = mapr.res;
     static const bool dbg = std::getenv("SFM_MAPPER_DEBUG") != nullptr;
@@ -2658,6 +2663,24 @@ struct Scanner::Impl {
     mapr.lastApplied.obs = g.obs;
     mapr.lastApplied.inlierAfter = r.inlierAfter;
     setOwner(true, "pass applied");
+  }
+
+  // After the last frame, in the app: applies the pass in flight when it is done and then one last
+  // pass over every keyframe, all on mapWorker, so that finish() does not wait for the seconds they
+  // take. trackMu is held only to copy and to apply.
+  void finishMapper(bool last = false) {
+    mapWorker.post([this, last] {
+      std::lock_guard<std::mutex> lk(trackMu);
+      if (quit) return;
+      collectMapper(false);
+      if (!last && vio && vio->metric() && (int)kfs.size() - 1 > mapr.lastKs) {
+        postMapper((int)kfs.size() - 1);
+        finishMapper(true);
+      }
+      std::lock_guard<std::mutex> lk2(liveMu);
+      mapperStatus(&istat);
+      lastFrame.mapEpoch = mapEpoch;
+    });
   }
 
   // Who corrects the map's scale and gravity (reviewer R8): Vio's refinements until a pass is
@@ -2789,6 +2812,7 @@ struct Scanner::Impl {
           if (t.mp == pid && t.kf >= newest) t.mp = nid;
         mapr.unmerged++;
       }
+      if (ctl.size() < pts.size()) ctl.resize(pts.size() + 1024);
       mapEpoch++;  // the map's transform count (Snapshot::mapEpoch), once per applied pass
       mapr.relocSinceApply = false;
       metricMap = true;
@@ -3758,7 +3782,9 @@ void Scanner::finish() {
     std::lock_guard<std::mutex> lk(d->trackMu);
     while (d->be.pending) d->finishBackend();
     // The global mapper: the pass in flight, then one last pass over every keyframe.
-    if (d->mapr.enabled) {
+    if (d->mapr.enabled && !d->cfg.denseWait) {
+      d->finishMapper();
+    } else if (d->mapr.enabled) {
       d->collectMapper();
       if (d->vio && d->vio->metric() && (int)d->kfs.size() - 1 > d->mapr.lastKs) {
         d->postMapper((int)d->kfs.size() - 1);
@@ -3795,6 +3821,7 @@ void Scanner::finish() {
 
 void Scanner::waitIdle() {
   Impl& m = *d;
+  m.mapWorker.wait();  // after finish(): the last passes (finishMapper)
   for (;;) {
     bool busy;
     {
@@ -3887,8 +3914,8 @@ std::string describe(const InertialStatus& s) {
     add(" | Metric withdrawn %d time%s (last: the IMU said x%.3f)", s.withdrawals, s.withdrawals > 1 ? "s" : "",
         s.withdrawnScale);
   if (s.mapperOn) {
-    add(" | mapper: %d passes, %d applied (epoch %llu), %d rejected, %d refused", s.mapperPasses, s.mapperApplied,
-        (unsigned long long)s.mapEpoch, s.mapperRejected, s.mapperRefused);
+    add(" | mapper: %d passes, %d applied (epoch %llu), %d rejected, %d refused, last solve %.1f s", s.mapperPasses, s.mapperApplied,
+        (unsigned long long)s.mapEpoch, s.mapperRejected, s.mapperRefused, 1e-3 * s.mapperMs);
     if (s.mapperHold > 0) add(", HELD by %d unassociated revisit pairs", s.mapperHold);
   }
   if (s.leverArmFitted)

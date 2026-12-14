@@ -51,6 +51,7 @@ struct MapperOptions {
   double pixelSigma = 1.0;
   double readoutS = 0;        // rolling-shutter readout, first to last row (Config::readoutS; 0: global shutter)
   RevisitOptions revisit;
+  bool revisitGate = true;    // refuse the pass on unassociated revisits; false: only report them
   // Cross-visit observations (S4a; the matcher that makes them is S2's): a point's observations
   // fall into visits, split where consecutive observing keyframes are more than crossVisitGap
   // apart (the revisit detector's minGap); those after its first visit are flagged, solved

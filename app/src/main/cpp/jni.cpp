@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <opencv2/imgcodecs.hpp>
@@ -90,6 +91,12 @@ void maybeLogStatus(const sfm::Scanner& s, double timestamp) {
   LOGI("%s", s.inertialSummary().c_str());
 }
 
+// Destroys a scanner on a thread of its own: its workers finish what they are doing first, and a
+// solve of the whole map can take seconds. Callers are the UI and camera threads.
+void retire(std::shared_ptr<sfm::Scanner> old) {
+  if (old) std::thread([old = std::move(old)]() mutable { old.reset(); }).detach();
+}
+
 }  // namespace
 
 extern "C" {
@@ -113,6 +120,8 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
   cfg.focusDiopters = focusDiopters;
   cfg.focalLengthMm = focalLengthMm;
   cfg.controlOnly = true;
+  cfg.mapper.enabled = true;
+  cfg.mapper.revisitGate = false;
   cfg.relocWait = false;  // the camera thread never waits for the relocalisation worker
   if (distortion && env->GetArrayLength(distortion) >= 5) {
     env->GetDoubleArrayRegion(distortion, 0, 5, cfg.distortion);
@@ -134,8 +143,9 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
        cfg.distortion[0], cfg.distortion[1], cfg.distortion[2], cfg.distortion[3], cfg.distortion[4],
        cfg.readoutS * 1e3);
   std::lock_guard<std::mutex> lk(gMu);
-  gScanner = s;
+  gScanner.swap(s);
   gScanId++;
+  retire(std::move(s));
 }
 
 // One YUV_420_888 camera frame. Returns the tracked features as (x, y, kind) triples.
@@ -280,7 +290,7 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_reset(JNIEnv*, jobject) {
     gScanId++;
   }
   resetStatusLog();
-  // `old` stops its worker threads here, outside the lock.
+  retire(std::move(old));
 }
 
 // out: state (sfm::State, 0-4 including Coasting), keyframes, sparse points, dense points,

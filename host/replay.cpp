@@ -211,6 +211,11 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   sfm::Config cfg;
   cfg.dense = o.dense;
   cfg.denseWait = true;  // reproducible clouds (see Config::denseWait)
+  if (std::getenv("SFM_REPLAY_AS_APP")) {  // the whole-map solver as the app runs it, never waited for
+    cfg.denseWait = false;
+    cfg.mapper.enabled = true;
+    cfg.mapper.revisitGate = false;
+  }
   cfg.imu = q.noise;
   cfg.imu.enabled = o.imu && !q.imu.gyro.empty() && !q.imu.accel.empty();
   cfg.imu.R_cam_imu = q.R_cam_imu;

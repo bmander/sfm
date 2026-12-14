@@ -218,6 +218,7 @@ struct InertialStatus {
   // revisit detector, rejected by the result gate; `mapperHold` > 0 while the last pass was held
   // by that many unassociated revisit pairs; the map's epoch (applied passes).
   bool mapperOn = false;
+  double mapperMs = 0;  // the last pass's solve
   int mapperPasses = 0, mapperApplied = 0, mapperRefused = 0, mapperRejected = 0, mapperHold = 0;
   uint64_t mapEpoch = 0;
 };
@@ -291,6 +292,10 @@ struct Config {
   // nothing in the scanner changes).
   struct Mapper {
     bool enabled = false;
+    // false: a pass runs although places were revisited without sharing map points (revisit.hpp).
+    // With control points most visits share them, and passes that ignored the check brought
+    // V1_01 from 51-122 mm to 32 (2 runs; the keyframes' positions, rigid alignment).
+    bool revisitGate = true;
   } mapper;
 };
 
