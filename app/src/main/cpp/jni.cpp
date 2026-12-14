@@ -215,8 +215,9 @@ JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_processBitmap(JNIEnv* env,
 
 // The control points of the last processed frame (sfm::Scanner::controlMarks), from the thread that
 // feeds frames. 7 values of sfm::ControlStatus (expected, searched, found, median offset in pixels,
-// rejoined, merged, corrections), then 5 per point: kind (sfm::ControlMark::Kind), where the map
-// puts it (x, y), where it was found (x, y).
+// rejoined, merged, corrections), then 6 per point: kind (sfm::ControlMark::Kind), where the map
+// puts it (x, y), where it was found (x, y), confidence. Of points not recognised in this frame
+// that would be drawn on top of each other or of a recognised one, only one is listed.
 JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_controlMarks(JNIEnv* env, jobject) {
   std::shared_ptr<sfm::Scanner> s = scanner();
   if (!s) return nullptr;
@@ -224,8 +225,30 @@ JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_controlMarks(JNIEnv* env, 
   const std::vector<sfm::ControlMark>& m = s->controlMarks();
   std::vector<float> v = {(float)c.expected, (float)c.searched, (float)c.found,      (float)c.offsetPx,
                           (float)c.rejoined, (float)c.merged,   (float)c.corrections};
-  v.reserve(v.size() + 5 * m.size());
-  for (const sfm::ControlMark& k : m) v.insert(v.end(), {(float)k.kind, k.at.x, k.at.y, k.found.x, k.found.y});
+  v.reserve(v.size() + 6 * m.size());
+  constexpr int kCell = 6, kNx = 1024;
+  std::vector<char> used(kNx * kNx, 0);
+  auto cell = [](const cv::Point2f& p) {
+    return std::min(kNx - 1, std::max(0, (int)(p.y / kCell))) * kNx + std::min(kNx - 1, std::max(0, (int)(p.x / kCell)));
+  };
+  for (int pass = 0; pass < 2; pass++)
+    for (const sfm::ControlMark& k : m) {
+      const bool seen = k.kind == sfm::ControlMark::Tracked || k.kind == sfm::ControlMark::Found;
+      if (seen != (pass == 0)) continue;
+      char& u = used[cell(k.found)];
+      if (!seen && u) continue;
+      u = 1;
+      v.insert(v.end(), {(float)k.kind, k.at.x, k.at.y, k.found.x, k.found.y, k.confidence});
+    }
+  return toArray(env, v);
+}
+
+// The opaque triangles in view in the last processed frame: x, y of three corners each.
+JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_meshInView(JNIEnv* env, jobject) {
+  std::shared_ptr<sfm::Scanner> s = scanner();
+  if (!s) return nullptr;
+  std::vector<float> v;
+  for (const cv::Point2f& p : s->meshInView()) v.insert(v.end(), {p.x, p.y});
   return toArray(env, v);
 }
 
@@ -337,6 +360,16 @@ JNIEXPORT jobject JNICALL Java_app_sfmscan_Native_linesBuffer(JNIEnv* env, jobje
   if (!gHeld || gHeld->lines.empty()) return nullptr;
   return env->NewDirectByteBuffer((void*)gHeld->lines.data(),
                                   (jlong)(gHeld->lines.size() * sizeof(sfm::Vertex)));
+}
+
+// The pinned snapshot's surface: opaque triangles, three vertices each, in world coordinates.
+JNIEXPORT jobject JNICALL Java_app_sfmscan_Native_meshBuffer(JNIEnv* env, jobject) {
+  if (!gHeld || !gHeld->mesh || gHeld->mesh->empty()) return nullptr;
+  return env->NewDirectByteBuffer((void*)gHeld->mesh->data(), (jlong)(gHeld->mesh->size() * sizeof(sfm::Vertex)));
+}
+
+JNIEXPORT jlong JNICALL Java_app_sfmscan_Native_meshVersion(JNIEnv*, jobject) {
+  return gHeld ? (jlong)gHeld->meshVersion : 0;
 }
 
 JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_savePly(JNIEnv* env, jobject, jstring jpath) {

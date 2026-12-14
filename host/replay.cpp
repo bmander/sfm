@@ -340,17 +340,23 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
         cv::Mat img;
         cv::cvtColor(in.gray, img, cv::COLOR_GRAY2BGR);
         cv::resize(img, img, cv::Size(), 2, 2);
+        const std::vector<cv::Point2f>& tri = scanner.meshInView();
+        cv::Mat fill = img.clone();
+        for (size_t i = 0; i + 2 < tri.size(); i += 3) {
+          const cv::Point q[3] = {tri[i] * 2, tri[i + 1] * 2, tri[i + 2] * 2};
+          cv::fillConvexPoly(fill, q, 3, cv::Scalar(230, 150, 60), cv::LINE_AA);
+        }
+        cv::addWeighted(img, 0.7, fill, 0.3, 0, img);
+        for (size_t i = 0; i + 2 < tri.size(); i += 3)
+          for (int e = 0; e < 3; e++) cv::line(img, tri[i + e] * 2, tri[i + (e + 1) % 3] * 2, cv::Scalar(255, 200, 120), 1, cv::LINE_AA);
+        // Confidence: large and thin to small and thick. Colour: recognised (green, towards red the
+        // further from where the map puts it) or not (grey).
         for (const sfm::ControlMark& k : scanner.controlMarks()) {
           const double off = cv::norm(k.found - k.at), bad = std::clamp((off - 2.5) / 7.5, 0.0, 1.0);
-          if (k.kind == sfm::ControlMark::Missed) {
-            cv::circle(img, k.at * 2, 5, cv::Scalar(150, 150, 150), 1, cv::LINE_AA);
-          } else if (k.kind == sfm::ControlMark::Found || off > 2.5) {
-            const cv::Scalar c(0, 255 * std::min(1.0, 2 - 2 * bad), 255 * std::min(1.0, 2 * bad));
-            cv::line(img, k.at * 2, k.found * 2, c, 2, cv::LINE_AA);
-            cv::circle(img, k.found * 2, 6, c, 2, cv::LINE_AA);
-          } else {
-            cv::circle(img, k.found * 2, 2, cv::Scalar(120, 200, 80), -1, cv::LINE_AA);
-          }
+          const bool seen = k.kind == sfm::ControlMark::Tracked || k.kind == sfm::ControlMark::Found;
+          const cv::Scalar c = seen ? cv::Scalar(0, 255 * std::min(1.0, 2 - 2 * bad), 255 * std::min(1.0, 2 * bad)) : cv::Scalar(170, 170, 170);
+          if (seen && off > 2.5) cv::line(img, k.at * 2, k.found * 2, c, 1, cv::LINE_AA);
+          cv::circle(img, k.found * 2, cvRound(14 - 10 * k.confidence), c, k.confidence > 0.75 ? 3 : k.confidence > 0.4 ? 2 : 1, cv::LINE_AA);
         }
         cv::imwrite(cv::format("%s/draw%05d.jpg", arg.substr(0, comma).c_str(), drawn - 1), img);
       }
@@ -1050,6 +1056,12 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   if (!o.out.empty()) {
     std::system(("mkdir -p '" + o.out + "'").c_str());
     scanner.savePly(o.out + "/cloud.ply");
+    if (const auto snap = scanner.snapshot(); snap->mesh) {  // the opaque triangles: x y z r g b per corner
+      FILE* f = std::fopen((o.out + "/mesh.txt").c_str(), "w");
+      for (const sfm::Vertex& v : *snap->mesh) std::fprintf(f, "%.5f %.5f %.5f %d %d %d\n", v.x, v.y, v.z, v.r, v.g, v.b);
+      std::fclose(f);
+      std::printf("surface: %zu opaque triangles\n", snap->mesh->size() / 3);
+    }
     eval::writeTum(o.out + "/trajectory.txt", kfTimed);
     eval::orthoViews(*snap, centers, o.out + "/view");
     std::printf("wrote %s/cloud.ply, trajectory.txt (TUM, keyframes), view_top.png, view_side.png\n", o.out.c_str());

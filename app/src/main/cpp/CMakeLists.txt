@@ -12,6 +12,7 @@ add_library(sfmscan SHARED
     core/dense.cpp
     core/reloc.cpp
     core/control.cpp
+    core/mesh.cpp
     core/scanner.cpp
     core/imu.cpp
     core/vi_factors.cpp

@@ -26,7 +26,8 @@ import kotlin.math.tan
 /**
  * Shows the model as it is built: coloured points, the camera path and the camera's current
  * frustum. The view keeps the model framed as it grows; drag to orbit around the gravity axis,
- * pinch to zoom, drag with two fingers to pan.
+ * pinch to zoom, drag with two fingers to pan. A tap switches between the opaque surface (the
+ * triangles between confident control points) and the dense points.
  *
  * Draws on demand: call requestRender() when the model may have changed.
  *
@@ -50,6 +51,14 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
     private var uPointScale = 0
     private var vboLines = 0
     private var lineCount = 0
+    private var meshProgram = 0
+    private var uMeshMvp = 0
+    private var vboMesh = 0
+    private var meshCount = 0
+    private var meshVersion = -1L
+
+    /** The opaque surface with the sparse points, or (a tap switches) all the dense points. */
+    @Volatile private var showSurface = true
     private var lastId = Long.MIN_VALUE
 
     /**
@@ -104,9 +113,14 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         program = link(VERTEX_SHADER, FRAGMENT_SHADER)
         uMvp = GLES30.glGetUniformLocation(program, "uMvp")
         uPointScale = GLES30.glGetUniformLocation(program, "uPointScale")
-        val ids = IntArray(1)
-        GLES30.glGenBuffers(1, ids, 0)
+        meshProgram = link(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER)
+        uMeshMvp = GLES30.glGetUniformLocation(meshProgram, "uMvp")
+        val ids = IntArray(2)
+        GLES30.glGenBuffers(2, ids, 0)
         vboLines = ids[0]
+        vboMesh = ids[1]
+        meshCount = 0
+        meshVersion = -1L
         lineCount = 0
         lastId = Long.MIN_VALUE
         // A new GL context: the old buffer names are gone with the old one.
@@ -131,6 +145,16 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         if (id != lastId) {
             lastId = id
             syncChunks()
+        }
+        val mv = Native.meshVersion()
+        if (newScan || mv != meshVersion) {
+            meshVersion = mv
+            val m = Native.meshBuffer()
+            meshCount = if (m == null) 0 else m.capacity() / VERTEX_BYTES
+            if (m != null) {
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboMesh)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, m.capacity(), m, GLES30.GL_DYNAMIC_DRAW)
+            }
         }
         val lines = Native.linesBuffer()
         lineCount = if (lines == null) 0 else nLines
@@ -208,8 +232,16 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         scaleBar?.update(if (meta[10] > 0.5f) focalPx / dist else 0f)
         // Each point set with its own model matrix; the point size needs nothing per set, since
         // gl_Position.w is the eye depth whatever the model matrix scales.
-        for (c in drawList) {
-            if (c.count == 0) continue
+        val surface = showSurface && meshCount > 0
+        if (surface) {
+            GLES30.glUseProgram(meshProgram)
+            GLES30.glUniformMatrix4fv(uMeshMvp, 1, false, mvp, 0)
+            draw(vboMesh, GLES30.GL_TRIANGLES, meshCount)
+            GLES30.glUseProgram(program)
+            GLES30.glUniform1f(uPointScale, spacing * focalPx)
+        }
+        for ((key, c) in chunks) {
+            if (c.count == 0 || (surface && key >= 0)) continue
             Matrix.multiplyMM(chunkMvp, 0, mvp, 0, c.model, 0)
             GLES30.glUniformMatrix4fv(uMvp, 1, false, chunkMvp, 0)
             draw(c.vbo, GLES30.GL_POINTS, c.count)
@@ -327,6 +359,9 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
     private var lastY = 0f
     private var lastSpan = 0f
     private var pointers = 0
+    private var downX = 0f
+    private var downY = 0f
+    private var tap = false
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -341,6 +376,17 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
             cx += e.getX(i)
             cy += e.getY(i)
             n++
+        }
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            downX = e.x
+            downY = e.y
+            tap = true
+        } else if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN || hypot(e.x - downX, e.y - downY) > 12f * resources.displayMetrics.density) {
+            tap = false
+        }
+        if (e.actionMasked == MotionEvent.ACTION_UP && tap && e.eventTime - e.downTime < 250) {
+            showSurface = !showSurface
+            requestRender()
         }
         if (n == 0) return true
         cx /= n
@@ -392,6 +438,29 @@ void main() {
   gl_Position = uMvp * vec4(aPos, 1.0);
   gl_PointSize = clamp(uPointScale / gl_Position.w, 2.0, 28.0);
   vCol = aCol;
+}
+"""
+        // Triangles lit from the viewer by the angle they face it at, so their shape shows.
+        const val MESH_VERTEX_SHADER = """#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec4 aCol;
+uniform mat4 uMvp;
+out vec4 vCol;
+out vec3 vPos;
+void main() {
+  gl_Position = uMvp * vec4(aPos, 1.0);
+  vPos = gl_Position.xyw;
+  vCol = aCol;
+}
+"""
+        const val MESH_FRAGMENT_SHADER = """#version 300 es
+precision highp float;
+in vec4 vCol;
+in vec3 vPos;
+out vec4 color;
+void main() {
+  vec3 n = normalize(cross(dFdx(vPos), dFdy(vPos)));
+  color = vec4(vCol.rgb * (0.4 + 0.75 * abs(n.z)), 1.0);
 }
 """
         const val FRAGMENT_SHADER = """#version 300 es

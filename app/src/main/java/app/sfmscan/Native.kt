@@ -62,11 +62,15 @@ object Native {
      * given to [processYuv]; call from the same thread. [CONTROL_HEADER] values: points expected
      * in view, looked for and found over the last second, median offset in pixels (-1 unknown),
      * rejoined, merged, drift corrections. Then [CONTROL_STRIDE] per point: kind (0 followed,
-     * 1 looked for and found, 2 not found), x, y where the map puts it, x, y where it was found.
+     * 1 looked for and found, 2 not found, 3 in view but not checked), x, y where the map puts it,
+     * x, y where it was found, confidence in its 3D position (0 to 1).
      */
     external fun controlMarks(): FloatArray?
     const val CONTROL_HEADER = 7
-    const val CONTROL_STRIDE = 5
+    const val CONTROL_STRIDE = 6
+
+    /** The opaque triangles in view in that frame: x, y of three corners each. Same thread. */
+    external fun meshInView(): FloatArray?
 
     /** One gyroscope sample: seconds, rad/s in device axes. Any thread, in time order. */
     external fun addGyro(t: Double, x: Float, y: Float, z: Float)
@@ -119,6 +123,10 @@ object Native {
     external fun chunkBuffer(i: Int): ByteBuffer?
 
     external fun linesBuffer(): ByteBuffer?
+
+    /** The held snapshot's surface (three vertices a triangle) and its version. GL thread. */
+    external fun meshBuffer(): ByteBuffer?
+    external fun meshVersion(): Long
 
     external fun savePly(path: String): Boolean
 }

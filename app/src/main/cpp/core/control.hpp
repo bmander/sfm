@@ -34,6 +34,11 @@ cv::Mat controlPatch(const cv::Mat& gray, const cv::Point2f& px);
 bool controlWarp(const Intrinsics& K, const Pose& ref, const Pose& cur, const cv::Vec3d& X, const cv::Point2f& refPx,
                  cv::Matx22d* A);
 
+// The same view from a reduced image of its keyframe (levels[l - 1] is 1 / 2^l of full size), for
+// looking from further away than the point was seen: the patch then covers 2^l times as much, and
+// A (from controlWarp) is scaled to match. Keeps `v` and `A` when full size is the right level.
+ControlView controlCoarse(const ControlView& v, const std::vector<cv::Mat>& levels, cv::Matx22d* A);
+
 struct ControlMatch {
   bool found = false;
   cv::Point2f px;      // sub-pixel position in the current image
@@ -53,7 +58,8 @@ ControlMatch findControl(const ControlView& v, const cv::Matx22d& A, const cv::M
 // Camera pose from 3D-2D matches, from a starting pose: iteratively reweighted least squares on
 // the reprojection error (Tukey's weight, scale from the residuals, at least `pixelSigma`).
 // Returns the number of matches within `inlierPx` of the result; `inlier` (optional) marks them.
+// With `up` (a world direction) the camera may only turn about it: its tilt stays as it is.
 int refinePose(const Intrinsics& K, const std::vector<cv::Vec3d>& X, const std::vector<cv::Point2f>& px, double pixelSigma,
-               double inlierPx, Pose* P, std::vector<char>* inlier = nullptr);
+               double inlierPx, Pose* P, std::vector<char>* inlier = nullptr, const cv::Vec3d* up = nullptr);
 
 }  // namespace sfm

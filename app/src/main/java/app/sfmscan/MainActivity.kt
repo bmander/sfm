@@ -1048,7 +1048,7 @@ class MainActivity : ComponentActivity() {
                 w, h, up[0], up[1], up[2], if (frameClockIsImuClock) tNs * 1e-9 else -1.0,
             )
             rec?.addFrame(image, tNs)
-            if (scanning) overlay.update(tracks, w, h, image.imageInfo.rotationDegrees, Native.controlMarks())
+            if (scanning) overlay.update(tracks, w, h, image.imageInfo.rotationDegrees, Native.controlMarks(), Native.meshInView())
         } finally {
             image.close()
         }

@@ -74,6 +74,10 @@ struct Snapshot {
   // sparse and dense together in world coordinates, as savePly() writes them.
   std::vector<DenseChunk> dense;
   uint64_t posesVersion = 0;  // changes when any chunk's model does
+  // The surface so far: opaque triangles between confident control points (mesh.hpp), three
+  // vertices each, world coordinates. Shared until it changes.
+  std::shared_ptr<const std::vector<Vertex>> mesh;
+  uint64_t meshVersion = 0;
   uint64_t mapEpoch = 0;      // counts the transforms of the whole map (see the top of this file), S4a mapper passes included
   std::vector<Vertex> lines;   // segment list: camera path and the current camera frustum
   int numSparse = 0, numDense = 0, numKeyframes = 0;
@@ -293,10 +297,13 @@ struct FrameInput {
 struct ControlMark {
   // Tracked: followed from the previous frame. Found: looked for at its projection and found.
   // Missed: looked for and not found (hidden, or the camera is not where the map says).
-  enum Kind : int { Tracked = 0, Found = 1, Missed = 2 };
+  // Unchecked: in view by the map but not looked for in this frame.
+  // Points behind the opaque surface (Snapshot::mesh) are not listed.
+  enum Kind : int { Tracked = 0, Found = 1, Missed = 2, Unchecked = 3 };
   Kind kind = Missed;
   cv::Point2f at;     // where the map and the camera pose put it
   cv::Point2f found;  // where it is (Tracked and Found)
+  float confidence = 0;  // 0 to 1: how well its 3D position is known (5% of its distance to 0.3%)
 };
 // What the control points say about the last frame's pose.
 struct ControlStatus {
@@ -356,6 +363,8 @@ class Scanner {
   // The control points of the last processed frame. Call from processFrame's thread.
   const std::vector<ControlMark>& controlMarks() const;
   ControlStatus controlStatus() const;
+  // The opaque triangles in view in the last frame, three corners each, pixels of the frame.
+  const std::vector<cv::Point2f>& meshInView() const;
   // The latest snapshot's worldPoints(), binary PLY (xyz float, rgb uchar).
   bool savePly(const std::string& path) const;
   // TEST ONLY (host selfcheck): never call from the app. Transforms the whole map by

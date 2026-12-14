@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include <opencv2/calib3d.hpp>
+#include <opencv2/imgproc.hpp>
 
 namespace sfm {
 namespace {
@@ -133,6 +134,23 @@ bool controlWarp(const Intrinsics& K, const Pose& ref, const Pose& cur, const cv
   return true;
 }
 
+ControlView controlCoarse(const ControlView& v, const std::vector<cv::Mat>& levels, cv::Matx22d* A) {
+  const double zoom = std::sqrt(std::abs((*A)(0, 0) * (*A)(1, 1) - (*A)(0, 1) * (*A)(1, 0)));
+  int l = 0;
+  while (l < (int)levels.size() && zoom * (1 << l) < 0.6) l++;
+  if (l == 0) return v;
+  const cv::Mat& img = levels[l - 1];
+  ControlView c;
+  c.kf = v.kf;
+  c.px = v.px * (1.f / (1 << l));  // cv::pyrDown keeps the even pixels
+  const int h = kControlPatch / 2, x = (int)std::lround(c.px.x) - h, y = (int)std::lround(c.px.y) - h;
+  const cv::Rect in = cv::Rect(x, y, kControlPatch, kControlPatch) & cv::Rect(0, 0, img.cols, img.rows);
+  if (in.empty()) return c;
+  cv::copyMakeBorder(img(in), c.patch, in.y - y, y + kControlPatch - in.br().y, in.x - x, x + kControlPatch - in.br().x, cv::BORDER_REPLICATE);
+  *A = *A * (double)(1 << l);
+  return c;
+}
+
 ControlMatch findControl(const ControlView& v, const cv::Matx22d& A, const cv::Mat& gray0, const cv::Mat& gray1,
                          const cv::Point2f& at, double radius) {
   ControlMatch m;
@@ -228,7 +246,7 @@ ControlMatch findControl(const ControlView& v, const cv::Matx22d& A, const cv::M
 }
 
 int refinePose(const Intrinsics& K, const std::vector<cv::Vec3d>& X, const std::vector<cv::Point2f>& px, double pixelSigma,
-               double inlierPx, Pose* P, std::vector<char>* inlier) {
+               double inlierPx, Pose* P, std::vector<char>* inlier, const cv::Vec3d* up) {
   const size_t n = X.size();
   std::vector<double> e(n), tmp;
   auto residuals = [&](const Pose& Q) {
@@ -260,7 +278,19 @@ int refinePose(const Intrinsics& K, const std::vector<cv::Vec3d>& X, const std::
         }
     }
     cv::Vec6d d;
-    if (!cv::solve(H, b, d, cv::DECOMP_CHOLESKY)) break;
+    if (up) {
+      const cv::Vec3d a = P->R * *up;
+      cv::Matx<double, 6, 4> S = cv::Matx<double, 6, 4>::zeros();
+      for (int k = 0; k < 3; k++) {
+        S(k, 0) = a[k];
+        S(3 + k, 1 + k) = 1;
+      }
+      cv::Vec4d q;
+      if (!cv::solve(S.t() * H * S, S.t() * b, q, cv::DECOMP_CHOLESKY)) break;
+      d = S * q;
+    } else if (!cv::solve(H, b, d, cv::DECOMP_CHOLESKY)) {
+      break;
+    }
     cv::Matx33d R;
     cv::Rodrigues(cv::Vec3d(d[0], d[1], d[2]), R);
     P->R = R * P->R;

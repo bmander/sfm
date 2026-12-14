@@ -22,6 +22,7 @@
 
 #include "ba.hpp"
 #include "control.hpp"
+#include "mesh.hpp"
 #include "dense.hpp"
 #include "imu_log.hpp"
 #include "mapper.hpp"
@@ -431,6 +432,7 @@ struct Scanner::Impl {
     std::vector<ControlView> views;  // at most kControlViews, from different directions
     int lastSeen = -1;               // frame it was last followed or found in
     int nextTry = 0, fails = 0;      // not looked for before this frame; misses in a row
+    float error = 1;                 // standard deviation of its position over its distance, at the last keyframe that saw it
     int copy = -1, copyN = 0;        // another point's track was found at the same place, so often in a row
   };
   std::vector<ControlPoint> ctl;     // per map point (pts), grown as needed
@@ -444,6 +446,9 @@ struct Scanner::Impl {
   int ctlWideAt = -1000;             // frame of the last wide search
   int ctlDriftN = 0;                 // frames in a row that agreed on a drift (driftFrom)
   Pose ctlDrift;                     // the last one's corrected pose relative to the tracked one
+  std::unique_ptr<Mesh> mesh;        // written by the tracking thread under mapMu
+  std::vector<std::vector<cv::Mat>> kfLevels;  // every keyframe's image at 1/2, 1/4 and 1/8 size
+  std::vector<cv::Point2f> meshPx;   // this frame's triangles in view
   int ctlHeld = 0;                   // keyframes put off while a drift is being confirmed
   static constexpr int kControlViews = 4, kControlMinObs = 3;
 
@@ -466,6 +471,7 @@ struct Scanner::Impl {
     current = empty;
     if (cfg.imu.enabled) vio.reset(new Vio(cfg.imu));
     ctlMode = cfg.control;
+    mesh.reset(new Mesh(K, size));
     if (const char* e = std::getenv("SFM_CONTROL")) ctlMode = (Config::Control)std::atoi(e);  // host: 0 off, 1 show, 2 use
     if (vio) guard.reset(new LossGuard(vio.get(), cfg.imu.gyroNoise, cfg.imu.gyroBiasWalk));  // S2.5
     if (vio && !std::getenv("SFM_NO_GLOBAL_RELOC")) {
@@ -1588,7 +1594,17 @@ struct Scanner::Impl {
                  tracks.end());
     detect(gray, id);
     rememberKeyframe(gray, pyr);
-    if (ctlMode != Config::Control::Off) addControlViews(id, gray);
+    if (ctlMode != Config::Control::Off) {
+      addControlViews(id, gray);
+      updateConfidence(id);
+      kfLevels.resize(id + 1);
+      std::vector<cv::Mat>& lv = kfLevels[id];
+      lv.resize(3);
+      lv[0] = pyr[2].clone();  // the pyramid holds derivatives in between
+      cv::pyrDown(lv[0], lv[1]);
+      cv::pyrDown(lv[1], lv[2]);
+      updateMesh(id);
+    }
     if (greloc) greloc->addKeyframe(id, frameT, gray, reloc.back().pts, reloc.back().mps);  // S2.5
     setLive();
     markDirty(true);
@@ -1610,9 +1626,36 @@ struct Scanner::Impl {
   void addControlViews(int id, const cv::Mat& gray) {
     if (ctl.size() < pts.size()) ctl.resize(pts.size() + 1024);
     const cv::Vec3d C = kfs[id].pose.center();
+    // One control point a place is enough: a new one is not made where there is one already, unless
+    // that one keeps being missed while the others around are found; then it is given up for the new.
+    const double cs = 7 * s;
+    const int nx = (int)(size.width / cs) + 1, ny = (int)(size.height / cs) + 1;
+    std::vector<std::vector<int>> cell(nx * ny);
+    for (size_t p = 0; p < pts.size(); p++) {
+      cv::Point2d uv;
+      if (!ctl[p].views.empty() && !pts[p].bad && project(K, kfs[id].pose, pts[p].X, uv) && inside(uv))
+        cell[(int)(uv.y / cs) * nx + (int)(uv.x / cs)].push_back((int)p);
+    }
+    const bool onTrack = cstat.found > 0.5 * cstat.searched;
+    auto taken = [&](const Track& t) {
+      const double z = kfs[id].pose.apply(pts[t.mp].X)[2];
+      const int cx = (int)(t.px.x / cs), cy = (int)(t.px.y / cs);
+      for (int y = std::max(0, cy - 1); y <= std::min(ny - 1, cy + 1); y++)
+        for (int x = std::max(0, cx - 1); x <= std::min(nx - 1, cx + 1); x++)
+          for (int p : cell[y * nx + x]) {
+            cv::Point2d uv;
+            double zp;
+            if (p == t.mp || ctl[p].views.empty() || !project(K, kfs[id].pose, pts[p].X, uv, &zp)) continue;
+            if (cv::norm(uv - cv::Point2d(t.px)) > cs || std::abs(zp - z) > 0.05 * z) continue;
+            if (onTrack && ctl[p].fails >= 5) std::vector<ControlView>().swap(ctl[p].views);
+            else return true;
+          }
+      return false;
+    };
     for (const Track& t : tracks) {
       if (t.mp < 0 || pts[t.mp].bad || (int)pts[t.mp].obs.size() < kControlMinObs) continue;
       ControlPoint& c = ctl[t.mp];
+      if (c.views.empty() && taken(t)) continue;
       const cv::Vec3d a = pts[t.mp].X - C;
       bool have = false;
       for (const ControlView& v : c.views) {
@@ -1627,22 +1670,83 @@ struct Scanner::Impl {
       v.patch = controlPatch(gray, t.px);
       if (v.patch.empty()) continue;
       if ((int)c.views.size() >= kControlViews) c.views.erase(c.views.begin() + 1);  // keeps the first
+      if (c.views.empty()) cell[(int)(t.px.y / cs) * nx + (int)(t.px.x / cs)].push_back(t.mp);
       c.views.push_back(std::move(v));
     }
   }
 
-  // The stored view closest to how the point is seen from P; null when none is within 45 degrees
-  // and a factor 2 of the distance, where a flat patch no longer stands for the surface.
+  // How well the positions of the points seen at this keyframe are known: the covariance of each
+  // given its views' poses, with the pixel noise its own reprojection errors show (at least 1 px).
+  // Its largest axis, nearly always the depth, over the distance is the error.
+  void updateConfidence(int id) {
+    const cv::Vec3d C = kfs[id].pose.center();
+    for (const Track& t : tracks) {
+      if (t.mp < 0 || pts[t.mp].bad) continue;
+      const MapPoint& mp = pts[t.mp];
+      cv::Matx33d H = cv::Matx33d::zeros();
+      double e2 = 0;
+      int n = 0;
+      const size_t step = std::max<size_t>(1, mp.obs.size() / 24);
+      for (size_t i = 0; i < mp.obs.size(); i += step) {
+        const Pose& P = kfs[mp.obs[i].kf].pose;
+        const cv::Vec3d c = P.R * mp.X + P.t;
+        if (c[2] <= 0) continue;
+        const double iz = 1 / c[2];
+        const cv::Matx23d J = cv::Matx23d(K.fx * iz, 0, -K.fx * c[0] * iz * iz, 0, K.fy * iz, -K.fy * c[1] * iz * iz) * P.R;
+        H += J.t() * J;
+        const double du = K.fx * c[0] * iz + K.cx - mp.obs[i].px.x, dv = K.fy * c[1] * iz + K.cy - mp.obs[i].px.y;
+        e2 += du * du + dv * dv;
+        n++;
+      }
+      cv::Vec3d w;
+      cv::Matx33d V;
+      if (n < 2 || (cv::eigen(H, w, V), !(w[2] > 0))) continue;
+      const double noise2 = std::max(s * s, e2 / (2 * n - 3));
+      ctl[t.mp].error = (float)(std::sqrt(noise2 / w[2]) / cv::norm(mp.X - C));
+    }
+  }
+  static float confidence(float error) {  // 0.3% and better: 1, 5% and worse: 0, logarithmic between
+    return std::min(1.f, std::max(0.f, std::log(0.05f / std::max(1e-6f, error)) / std::log(0.05f / 0.003f)));
+  }
+
+  Mesh::Position position() const {
+    return [this](int id, cv::Vec3d* X) {
+      *X = pts[id].X;
+      return !pts[id].bad;
+    };
+  }
+
+  // Grows and prunes the surface with what this keyframe saw (mesh.hpp).
+  void updateMesh(int id) {
+    std::vector<Mesh::Seen> seen;
+    for (const Track& t : tracks)
+      if (t.mp >= 0 && !pts[t.mp].bad && !ctl[t.mp].views.empty() && confidence(ctl[t.mp].error) >= 0.5f)
+        seen.push_back({t.mp, t.px, pts[t.mp].X});
+    std::vector<Mesh::View> earlier;
+    for (int k = std::max(0, id - 16); k < id; k++)
+      if (k < (int)kfLevels.size() && !kfLevels[k].empty()) earlier.push_back({kfs[k].pose, kfLevels[k][0]});
+    const cv::Mat half = kfLevels[id][0];
+    {
+      std::lock_guard<std::mutex> lk(mapMu);
+      mesh->addKeyframe(id, seen, {kfs[id].pose, half}, earlier, position());
+    }
+  }
+
+  // The stored view closest to how the point is seen from P; null when none is within 45 degrees,
+  // where a flat patch no longer stands for the surface, or P is nearer than half its distance or
+  // further than 10 times. From further away a reduced image of the keyframe is compared
+  // (controlCoarse): what was scanned close up is recognised after stepping back.
   const ControlView* controlView(int id, const Pose& P) const {
     const ControlView* best = nullptr;
-    double bestC = 0.7;
+    double bestC = 0;
     const cv::Vec3d a = pts[id].X - P.center();
     const double na = cv::norm(a);
     for (const ControlView& v : ctl[id].views) {
       const cv::Vec3d b = pts[id].X - kfs[v.kf].pose.center();
       const double nb = cv::norm(b), c = a.dot(b) / std::max(1e-12, na * nb);
-      if (c > bestC && na < 2 * nb && nb < 2 * na) {
-        bestC = c;
+      const double fit = c - 0.05 * std::abs(std::log2(na / nb));  // among the directions that do, the nearer scale
+      if (c > 0.7 && fit > bestC && na < 10 * nb && nb < 2 * na) {
+        bestC = fit;
         best = &v;
       }
     }
@@ -1657,6 +1761,9 @@ struct Scanner::Impl {
 
   // Looks for the candidates within `radius` of their projections; fills ctlX, ctlPx, ctlId.
   void searchControls(const std::vector<ControlCandidate>& cand, const std::vector<cv::Mat>& pyr, double radius) {
+    searchControls(cand, pyr, radius, curPose);
+  }
+  void searchControls(const std::vector<ControlCandidate>& cand, const std::vector<cv::Mat>& pyr, double radius, const Pose& from) {
     ctlX.clear();
     ctlPx.clear();
     ctlId.clear();
@@ -1665,8 +1772,8 @@ struct Scanner::Impl {
       for (int i = range.start; i < range.end; i++) {
         cv::Matx22d A;
         const ControlView& v = *cand[i].view;
-        if (controlWarp(K, kfs[v.kf].pose, curPose, pts[cand[i].id].X, v.px, &A))
-          r[i] = findControl(v, A, pyr[0], pyr[2], cand[i].at, radius);  // the pyramid holds derivatives in between
+        if (controlWarp(K, kfs[v.kf].pose, from, pts[cand[i].id].X, v.px, &A))
+          r[i] = findControl(v.kf < (int)kfLevels.size() ? controlCoarse(v, kfLevels[v.kf], &A) : v, A, pyr[0], pyr[2], cand[i].at, radius);  // the pyramid holds derivatives in between
       }
     });
     for (size_t i = 0; i < cand.size(); i++)
@@ -1690,7 +1797,7 @@ struct Scanner::Impl {
     *P = curPose;
     if (X.size() < 20) return false;
     std::vector<char> in;
-    const int n = refinePose(K, X, px, 0.5 * s, 2 * s, P, &in);
+    const int n = refinePose(K, X, px, 0.5 * s, 2 * s, P, &in, metricMap ? &up : nullptr);
     if (n < 20 || n < 0.5 * X.size()) return false;
     int quad[4] = {0, 0, 0, 0};
     std::vector<float> off;
@@ -1705,6 +1812,107 @@ struct Scanner::Impl {
     // Smaller offsets are left to rejoinControls and the bundle adjustment: against ground truth
     // (V1_01) corrections of those were as often wrong as right.
     return quads >= 3 && percentile(off, 0.5) > 4 * s;
+  }
+
+  // The old points in view are not where the pose puts them: looks for the best known of them much
+  // further away, lets the matches vote for one camera pose, and looks again from that pose within a
+  // few pixels. Only when most of them are then there (chance finds a few per cent) is the recent
+  // trajectory moved. Leaves the matches of the second look in ctlX, ctlPx, ctlId.
+  bool recoverDrift(const std::vector<ControlCandidate>& old, const std::vector<cv::Mat>& pyr) {
+    const int nx = 8, ny = 6, perCell = 5;
+    std::vector<std::vector<int>> cell(nx * ny);
+    for (size_t i = 0; i < old.size(); i++)
+      cell[std::min(ny - 1, (int)(old[i].at.y * ny / size.height)) * nx + std::min(nx - 1, (int)(old[i].at.x * nx / size.width))]
+          .push_back((int)i);
+    std::vector<ControlCandidate> cand;
+    for (std::vector<int>& q : cell) {
+      const size_t k = std::min<size_t>(perCell, q.size());
+      std::partial_sort(q.begin(), q.begin() + k, q.end(), [&](int a, int b) { return ctl[old[a].id].error < ctl[old[b].id].error; });
+      for (size_t i = 0; i < k; i++) cand.push_back(old[q[i]]);
+    }
+    const std::vector<cv::Vec3d> x0 = ctlX;
+    const std::vector<cv::Point2f> p0 = ctlPx;
+    const std::vector<int> i0 = ctlId;
+    auto fail = [&] {
+      ctlX = x0;
+      ctlPx = p0;
+      ctlId = i0;
+      return false;
+    };
+    if (cand.size() < 30) return false;
+    searchControls(cand, pyr, 60 * s);
+    const size_t nWide = ctlId.size();
+    static const bool dbg = std::getenv("SFM_CONTROL_DEBUG") != nullptr;
+    cv::Vec3d rv;
+    cv::Rodrigues(curPose.R, rv);
+    cv::Mat r(rv), t(curPose.t);
+    r = r.clone();
+    t = t.clone();
+    std::vector<int> in;
+    if (nWide >= 10)
+      cv::solvePnPRansac(std::vector<cv::Point3d>(ctlX.begin(), ctlX.end()), ctlPx, cv::Mat(K.K()), cv::noArray(), r, t, false, 500,
+                         (float)(4 * s), 0.999, in, cv::SOLVEPNP_AP3P);
+    Pose P;
+    size_t nAgain = 0, searched = 0;
+    int agree = 0, agree6 = 0;
+    double turn = 0, tilt = 0, off = 0;
+    if (in.size() >= 8) {
+      cv::Rodrigues(r, P.R);
+      P.t = cv::Vec3d(t.at<double>(0), t.at<double>(1), t.at<double>(2));
+      turn = rotAngle(P.R * curPose.R.t()) * 180 / CV_PI;
+      if (turn < 15) {
+        if (metricMap) {
+          // The accelerometer holds the tilt: only the heading and the position may differ. Found
+          // from the matches that voted, starting from the tracked pose turned as far as they ask.
+          cv::Vec3d w;
+          cv::Rodrigues(cv::Matx33d(P.R.t() * curPose.R), w);
+          tilt = cv::norm(w - up * up.dot(w)) * 180 / CV_PI;
+          const cv::Vec3d C = P.center();
+          cv::Matx33d Ry;
+          cv::Rodrigues(up * up.dot(w), Ry);
+          P.R = curPose.R * Ry.t();
+          P.t = -(P.R * C);
+          std::vector<cv::Vec3d> X;
+          std::vector<cv::Point2f> px;
+          for (int i : in) {
+            X.push_back(ctlX[i]);
+            px.push_back(ctlPx[i]);
+          }
+          refinePose(K, X, px, 2 * s, 4 * s, &P, nullptr, &up);
+        }
+        std::vector<ControlCandidate> again;
+        for (const ControlCandidate& c : cand) {
+          cv::Point2d uv;
+          const ControlView* v = controlView(c.id, P);
+          if (v && project(K, P, pts[c.id].X, uv) && inside(uv)) again.push_back({c.id, cv::Point2f((float)uv.x, (float)uv.y), v});
+        }
+        searched = again.size();
+        searchControls(again, pyr, 6 * s, P);
+        nAgain = ctlId.size();
+        std::vector<char> ok;
+        Pose Q = P;
+        agree6 = refinePose(K, ctlX, ctlPx, 0.5 * s, 2.5 * s, &Q);
+        agree = refinePose(K, ctlX, ctlPx, 0.5 * s, 2.5 * s, &P, &ok, metricMap ? &up : nullptr);
+        std::vector<float> o;
+        for (size_t i = 0; i < ok.size(); i++) {
+          cv::Point2d uv;
+          if (ok[i] && project(K, curPose, ctlX[i], uv)) o.push_back((float)cv::norm(uv - cv::Point2d(ctlPx[i])));
+        }
+        off = o.empty() ? 0 : percentile(o, 0.5);
+      }
+    }
+    const bool good = agree >= 20 && nAgain >= 0.35 * searched && agree >= 0.6 * nAgain;
+    if (dbg)
+      std::printf("control wide: frame %d t %.2f: %zu old points, %zu looked for, %zu found, %zu agree (%.2f deg away, tilt %.2f); from there %zu of "
+                  "%zu found, %d agree (%d with the tilt free), %.1f px off now%s\n",
+                  frameIdx, frameT, old.size(), cand.size(), nWide, in.size(), turn, tilt, nAgain, searched, agree, agree6, off,
+                  good ? ": moved" : "");
+    if (!good || (off > 2 * s && !correctDrift(P))) return fail();
+    for (const ControlCandidate& c : old) {
+      ctl[c.id].fails = 0;
+      ctl[c.id].nextTry = 0;
+    }
+    return true;
   }
 
   // Moves the recent trajectory back onto the old map: the camera goes to P, the keyframes since
@@ -1806,6 +2014,7 @@ struct Scanner::Impl {
     }
     std::sort(p.obs.begin(), p.obs.end(), [](const Obs& a, const Obs& b) { return a.kf < b.kf; });
     q.bad = true;
+    mesh->rename(copy, id);
     for (Track& t : tracks)
       if (t.mp == copy) {
         t.mp = id;
@@ -1890,6 +2099,22 @@ struct Scanner::Impl {
     if (old) relocAnchors = true;
   }
 
+  // The triangles that are the front surface somewhere in this frame, for drawing.
+  void meshInView(const Mesh::Depth& front) {
+    meshPx.clear();
+    std::vector<char> in(mesh->triangles().size(), 0);
+    for (int t : front.tri)
+      if (t >= 0) in[t] = 1;
+    for (size_t t = 0; t < in.size(); t++) {
+      if (!in[t]) continue;
+      for (int id : mesh->triangles()[t].v) {
+        cv::Point2d uv;
+        project(K, curPose, pts[id].X, uv);
+        meshPx.push_back(captured(cv::Point2f((float)uv.x, (float)uv.y)));
+      }
+    }
+  }
+
   // Every tracked frame, after its pose: the control points the map says are in view are either
   // being followed or looked for where the pose puts them.
   void controlStep(const std::vector<cv::Mat>& pyr) {
@@ -1901,24 +2126,38 @@ struct Scanner::Impl {
         ctl[tracks[i].mp].lastSeen = frameIdx;
       }
     const double bd = 12 * s;
-    std::vector<ControlCandidate> due;
+    const Mesh::Depth front = mesh->depth(curPose, position());
+    meshInView(front);
+    std::vector<ControlCandidate> due, old;
+    auto mark = [&](int id, ControlMark::Kind kind, const cv::Point2f& at, const cv::Point2f& found) {
+      marks.push_back({kind, captured(at), captured(found), confidence(ctl[id].error)});
+    };
     int expected = 0, away = 0;
     for (size_t id = 0; id < pts.size(); id++) {
       ControlPoint& c = ctl[id];
-      if (c.views.empty() || pts[id].bad) continue;
+      if (pts[id].bad || (c.views.empty() && followed[id] < 0)) continue;
       cv::Point2d uv;
       if (!project(K, curPose, pts[id].X, uv) || uv.x < bd || uv.y < bd || uv.x >= size.width - bd || uv.y >= size.height - bd)
         continue;
       const cv::Point2f at((float)uv.x, (float)uv.y);
       if (followed[id] >= 0) {
-        expected++;
-        marks.push_back({ControlMark::Tracked, captured(at), captured(tracks[followed[id]].px)});
+        expected += !c.views.empty();
+        mark((int)id, ControlMark::Tracked, at, tracks[followed[id]].px);
         continue;
       }
+      const float zf = front.at(at);
+      if (zf > 0 && (curPose.R * pts[id].X + curPose.t)[2] > 1.04 * zf) continue;  // behind the surface
       const ControlView* v = controlView((int)id, curPose);
-      if (!v) continue;
+      if (v && frameIdx - c.lastSeen > 60) old.push_back({(int)id, at, v});
+      if (!v) {
+        mark((int)id, ControlMark::Unchecked, at, at);
+        continue;
+      }
       expected++;
-      if (frameIdx < c.nextTry) continue;
+      if (frameIdx < c.nextTry) {
+        mark((int)id, c.fails ? ControlMark::Missed : ControlMark::Unchecked, at, at);
+        continue;
+      }
       away += frameIdx - c.lastSeen > 60;
       due.push_back({(int)id, at, v});
     }
@@ -1937,37 +2176,21 @@ struct Scanner::Impl {
         return p.fails != r.fails ? p.fails < r.fails : p.nextTry != r.nextTry ? p.nextTry < r.nextTry : due[a].id < due[b].id;
       });
       for (size_t i = 0; i < k; i++) pick.push_back(due[q[i]]);
+      for (size_t i = k; i < q.size(); i++) mark(due[q[i]].id, ControlMark::Unchecked, due[q[i]].at, due[q[i]].at);
     }
     searchControls(pick, pyr, 8 * s);
     size_t found = ctlId.size();
-    bool wide = false;
+    const bool wide = false;
     // Few of them are there: the pose may have drifted from the old part of the map by more than
-    // that search reaches. Now and then, look further (PTAM's coarse stage), for fewer.
-    if (pick.size() >= 20 && found < 0.3 * pick.size() && away >= 20 && frameIdx - ctlWideAt >= 6) {
-      ctlWideAt = frameIdx;
-      std::vector<ControlCandidate> far;
-      for (size_t i = 0; i < pick.size(); i += std::max<size_t>(1, pick.size() / 60)) far.push_back(pick[i]);
-      const std::vector<cv::Vec3d> x0 = ctlX;
-      const std::vector<cv::Point2f> p0 = ctlPx;
-      const std::vector<int> i0 = ctlId;
-      searchControls(far, pyr, 40 * s);
-      if (ctlId.size() > found && ctlId.size() >= 8) {
-        wide = true;
-        pick = far;
-        found = ctlId.size();
-      } else {
-        ctlX = x0;
-        ctlPx = p0;
-        ctlId = i0;
-      }
-    }
+    // that search reaches. Now and then, look further (PTAM's coarse stage).
+    const bool lostTouch = pick.size() >= 20 && found < 0.3 * pick.size() && away >= 20;
     std::vector<float> off;
     {
       size_t j = 0;
       for (const ControlCandidate& c : pick) {
         ControlPoint& p = ctl[c.id];
         const bool ok = j < ctlId.size() && ctlId[j] == c.id;
-        marks.push_back({ok ? ControlMark::Found : ControlMark::Missed, captured(c.at), captured(ok ? ctlPx[j] : c.at)});
+        mark(c.id, ok ? ControlMark::Found : ControlMark::Missed, c.at, ok ? ctlPx[j] : c.at);
         if (ok) {
           off.push_back((float)cv::norm(ctlPx[j] - c.at));
           j++;
@@ -1988,6 +2211,19 @@ struct Scanner::Impl {
     }
     cstat.offsetPx = off.empty() ? -1 : percentile(off, 0.5);
     static const bool dbg = std::getenv("SFM_CONTROL_DEBUG") != nullptr;
+    if (dbg && !pick.empty()) {
+      int farN = 0, farFound = 0;
+      size_t j = 0;
+      for (const ControlCandidate& c : pick) {
+        const bool ok = j < ctlId.size() && ctlId[j] == c.id;
+        j += ok;
+        const cv::Vec3d X = pts[c.id].X;
+        const bool f = cv::norm(X - curPose.center()) > 2 * cv::norm(X - kfs[c.view->kf].pose.center());
+        farN += f;
+        farFound += f && ok;
+      }
+      std::printf("control far %d t %.2f: %d of %d found from over twice as far as they were seen\n", frameIdx, frameT, farFound, farN);
+    }
     if (dbg && !pick.empty()) {
       // The chance level: the same search 30 px away from where each point should be.
       const std::vector<cv::Vec3d> x0 = ctlX;
@@ -2011,7 +2247,16 @@ struct Scanner::Impl {
                   frameIdx, frameT, expected, due.size(), away, pick.size(), wide ? " wide" : "", found, cstat.offsetPx, chance, in,
                   rotAngle(P.R * curPose.R.t()) * 180 / CV_PI, 1000 * cv::norm(P.center() - curPose.center()));
     }
-    if (ctlMode != Config::Control::Use || ctlId.empty()) return;
+    if (ctlMode != Config::Control::Use) return;
+    if (lostTouch && frameIdx - ctlWideAt >= 6) {
+      ctlWideAt = frameIdx;
+      if (recoverDrift(old, pyr)) {
+        ctlDriftN = 0;
+        rejoinControls();
+        return;
+      }
+    }
+    if (ctlId.empty()) return;
     // A drift is corrected once three frames in a row find about the same one.
     Pose P;
     if (driftFrom(&P)) {
@@ -2986,6 +3231,7 @@ struct Scanner::Impl {
     bool have = false;
     if (map) {
       auto out = std::make_shared<std::vector<Vertex>>();
+      auto surface = std::make_shared<std::vector<Vertex>>();
       std::vector<float> xs, ys, zs;
       std::vector<DenseChunk> dense;
       FeedBuild fb;
@@ -3004,6 +3250,10 @@ struct Scanner::Impl {
           out->push_back(vertex(mp.X, mp.bgr[2], mp.bgr[1], mp.bgr[0]));
         }
         snap->numSparse = (int)out->size();
+        for (const Mesh::Tri& t : mesh->triangles()) {
+          if (!t.opaque() || pts[t.v[0]].bad || pts[t.v[1]].bad || pts[t.v[2]].bad) continue;
+          for (int id : t.v) surface->push_back(vertex(pts[id].X, pts[id].bgr[2], pts[id].bgr[1], pts[id].bgr[0]));
+        }
         // Dense: the chunk list. Frozen chunks are shared as they are; an open chunk's visible
         // points (support > 0) are copied, unless the previous snapshot already holds them.
         // Matrices are made after the lock is released.
@@ -3051,6 +3301,11 @@ struct Scanner::Impl {
         snap->pointsVersion = prev.pointsVersion + 1;
         fb.bytes += out->size() * sizeof(Vertex);
         fb.sparseBytes = out->size() * sizeof(Vertex);
+      }
+      if (!prev.mesh || prev.mesh->size() != surface->size() ||
+          std::memcmp(prev.mesh->data(), surface->data(), surface->size() * sizeof(Vertex)) != 0) {
+        snap->mesh = surface;
+        snap->meshVersion = prev.meshVersion + 1;
       }
       int nd = 0;
       bool moved = false;
@@ -3148,6 +3403,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
   Impl& m = *d;
   if (overlay) overlay->clear();
   m.marks.clear();
+  m.meshPx.clear();
   if (m.finished || in.gray.empty() || in.gray.size() != m.size) return;
   std::lock_guard<std::mutex> trackLock(m.trackMu);
   if (m.finished) return;
@@ -3361,6 +3617,7 @@ Status Scanner::status() const {
 
 const std::vector<ControlMark>& Scanner::controlMarks() const { return d->marks; }
 ControlStatus Scanner::controlStatus() const { return d->cstat; }
+const std::vector<cv::Point2f>& Scanner::meshInView() const { return d->meshPx; }
 
 InertialStatus Scanner::inertialStatus() const {
   std::lock_guard<std::mutex> lk(d->liveMu);
