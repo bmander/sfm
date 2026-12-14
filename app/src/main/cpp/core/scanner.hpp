@@ -318,7 +318,7 @@ struct ControlMark {
   Kind kind = Missed;
   cv::Point2f at;     // where the map and the camera pose put it
   cv::Point2f found;  // where it is (Tracked and Found)
-  float confidence = 0;  // 0 to 1: how well its 3D position is known (to 20% of its distance: 0, to 0.1%: 1)
+  float confidence = 0;  // 0 to 1: how well its 3D position is known (to 8% of its distance: 0, to 0.1%: 1)
 };
 // What the control points say about the last frame's pose.
 struct ControlStatus {

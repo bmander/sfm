@@ -433,7 +433,8 @@ struct Scanner::Impl {
     std::vector<ControlView> views;  // at most kControlViews, from different directions
     int lastSeen = -1;               // frame it was last followed or found in
     int nextTry = 0, fails = 0;      // not looked for before this frame; misses in a row
-    float error = 1;                 // standard deviation of its position over its distance, at the last keyframe that saw it
+    float error = 1;                 // standard deviation of its position over the distance it was first seen at (updateConfidence)
+    float info = 0;                  // and the information behind it, per squared pixel: the best so far
     bool flat = false;               // merged into the surface around it, which is flat: no corner of it
     int merges = 0;                  // so often so far
     enum { Open, On, Off } surface = Open;  // against the surface, at the last keyframe that saw it: not covered or unsure
@@ -1660,12 +1661,12 @@ struct Scanner::Impl {
     for (const Track& t : tracks) {
       if (t.mp < 0 || pts[t.mp].bad) continue;
       ControlPoint& c = ctl[t.mp];
-      const double z = kfs[id].pose.apply(pts[t.mp].X)[2], zf = front.at(t.px), off = std::abs(z - zf) / z;
+      const double z = kfs[id].pose.apply(pts[t.mp].X)[2], zf = front.at(t.px), off = std::abs(z - zf) / z, e = c.error * firstDistance(pts[t.mp]) / z;
       c.surface = zf <= 0 || confidence(c.error) <= 0.1f ? ControlPoint::Open
-                  : off < std::max(0.015, 2.5 * c.error) ? ControlPoint::On
+                  : off < std::max(0.015, 2.5 * e) ? ControlPoint::On
                   : confidence(c.error) >= 0.5f          ? ControlPoint::Off
                                                          : ControlPoint::Open;
-      if (c.flat && (zf <= 0 || off > std::max(0.025, 3.0 * c.error))) c.flat = false;  // the surface needs it after all
+      if (c.flat && (zf <= 0 || off > std::max(0.025, 3.0 * e))) c.flat = false;  // the surface needs it after all
     }
     std::vector<int> beside;
     auto taken = [&](const Track& t) {
@@ -1716,39 +1717,76 @@ struct Scanner::Impl {
   }
 
   // How well the positions of the points seen at this keyframe are known: the covariance of each
-  // given its views' poses, with the pixel noise its own reprojection errors show (at least 1 px).
-  // Its largest axis, nearly always the depth, over the distance is the error.
+  // given its views' poses. Its largest axis, nearly always the depth, over the distance it was
+  // first seen at is the error; not the distance now, so that walking up to a point does not make
+  // it less certain. Calibrated on recordings, by where a point's earlier and its later sightings
+  // put it: sightings within kErrorShared keyframes share their errors (the patch slips, the poses
+  // are off together), so all of them count as one measurement of kErrorNoise times the residuals'
+  // size. More of the same adds nothing; other directions and later visits do. The residuals are
+  // the point's own, with the typical one (residual) in for kErrorPrior of them, and no
+  // single sighting counts for much: one slip does not spoil a well known point. What was once
+  // known stays known when a poor view joins the others; it fades slowly (kErrorKeep), since it
+  // may have been worked out at a wrong position.
+  static constexpr int kErrorShared = 20, kErrorPrior = 10, kErrorObs = 64;
+  static constexpr double kErrorNoise = 0.7;
+  static constexpr float kErrorKeep = 0.98f;
+  double residual = 0.6;  // pixels
   void updateConfidence(int id) {
     if (ctl.size() < pts.size()) ctl.resize(pts.size() + 1024);
-    const cv::Vec3d C = kfs[id].pose.center();
+    std::vector<int> kf;
+    std::vector<cv::Matx33d> info;
+    std::vector<double> sizes, off2, sorted;
     for (const Track& t : tracks) {
       if (t.mp < 0 || pts[t.mp].bad) continue;
       const MapPoint& mp = pts[t.mp];
-      cv::Matx33d H = cv::Matx33d::zeros();
-      double e2 = 0;
-      int n = 0;
-      const size_t step = std::max<size_t>(1, mp.obs.size() / 24);
+      kf.clear();
+      info.clear();
+      off2.clear();
+      const size_t step = 1 + mp.obs.size() / kErrorObs;
       for (size_t i = 0; i < mp.obs.size(); i += step) {
         const Pose& P = kfs[mp.obs[i].kf].pose;
         const cv::Vec3d c = P.R * mp.X + P.t;
         if (c[2] <= 0) continue;
         const double iz = 1 / c[2];
         const cv::Matx23d J = cv::Matx23d(K.fx * iz, 0, -K.fx * c[0] * iz * iz, 0, K.fy * iz, -K.fy * c[1] * iz * iz) * P.R;
-        H += J.t() * J;
+        kf.push_back(mp.obs[i].kf);
+        info.push_back(J.t() * J);
         const double du = K.fx * c[0] * iz + K.cx - mp.obs[i].px.x, dv = K.fy * c[1] * iz + K.cy - mp.obs[i].px.y;
-        e2 += du * du + dv * dv;
-        n++;
+        off2.push_back(du * du + dv * dv);
+      }
+      const int n = (int)kf.size();
+      if (n < 2) continue;
+      cv::Matx33d H = cv::Matx33d::zeros();
+      for (int i = 0, a = 0, b = 0; i < n; i++) {  // [a, b): the sightings that share errors with i
+        while (kf[i] - kf[a] > kErrorShared) a++;
+        while (b < n && kf[b] - kf[i] <= kErrorShared) b++;
+        H += info[i] * (1.0 / (b - a));
       }
       cv::Vec3d w;
       cv::Matx33d V;
-      if (n < 2 || (cv::eigen(H, w, V), !(w[2] > 0))) continue;
-      const double noise2 = std::max(s * s, e2 / (2 * n - 3));
-      ctl[t.mp].error = (float)(std::sqrt(noise2 / w[2]) / cv::norm(mp.X - C));
+      if (cv::eigen(H, w, V), !(w[2] > 0)) continue;
+      sorted = off2;
+      std::nth_element(sorted.begin(), sorted.begin() + n / 2, sorted.end());
+      const double most = 5 * std::max(residual * residual, sorted[n / 2] / 1.386);  // 1.386: the median for a variance of 1
+      double e2 = 0;
+      for (double o : off2) e2 += std::min(o, most);
+      const int free = 2 * n - 3;
+      if (n >= 5) sizes.push_back(e2 / free);
+      const double noise2 = kErrorNoise * kErrorNoise * (kErrorPrior * residual * residual + e2) / (kErrorPrior + free);
+      const double d = firstDistance(mp);
+      float& best = ctl[t.mp].info;
+      best = std::max((float)(w[2] * d * d), kErrorKeep * best);
+      ctl[t.mp].error = (float)std::sqrt(noise2 / best);
+    }
+    if (sizes.size() >= 20) {
+      std::nth_element(sizes.begin(), sizes.begin() + sizes.size() / 2, sizes.end());
+      residual += 0.2 * (std::max(0.2 * s, 1.2 * std::sqrt(sizes[sizes.size() / 2])) - residual);
     }
   }
-  // The same for display, over a wider range: 20% and worse: 0, 0.1% and better: 1.
+  double firstDistance(const MapPoint& mp) const { return cv::norm(mp.X - kfs[mp.obs.front().kf].pose.center()); }
+  // The same for display, over a wider range: 8% and worse: 0, 0.1% and better: 1.
   static float shownConfidence(float error) {
-    return std::min(1.f, std::max(0.f, std::log(0.2f / std::max(1e-6f, error)) / std::log(0.2f / 0.001f)));
+    return std::min(1.f, std::max(0.f, std::log(0.08f / std::max(1e-6f, error)) / std::log(0.08f / 0.001f)));
   }
   static float confidence(float error) {  // 0.3% and better: 1, 5% and worse: 0, logarithmic between
     return std::min(1.f, std::max(0.f, std::log(0.05f / std::max(1e-6f, error)) / std::log(0.05f / 0.003f)));
@@ -1808,8 +1846,7 @@ struct Scanner::Impl {
       Mesh::Point q;
       q.id = (int)p;
       q.X = mp.X;
-      // The error was measured over the distance at the last keyframe that saw it.
-      q.sigma = std::max(0.001, (double)ctl[p].error) * cv::norm(mp.X - kfs[mp.obs.back().kf].pose.center());
+      q.sigma = std::max(0.001, (double)ctl[p].error) * firstDistance(mp);
       q.corner = c >= (corner[p] ? 0.35f : 0.5f) && !ctl[p].views.empty() && !ctl[p].flat;  // one of the sheet so far stays longer
       q.weight = c;
       const int n = (int)mp.obs.size();
