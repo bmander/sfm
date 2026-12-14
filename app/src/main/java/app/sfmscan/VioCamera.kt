@@ -107,6 +107,17 @@ object VioCamera {
     val DISTORTION_NAMES = mapOf(0 to "OFF", 1 to "FAST", 2 to "HIGH_QUALITY")
     val AF_NAMES = mapOf(0 to "OFF", 1 to "AUTO", 2 to "MACRO", 3 to "CONTINUOUS_VIDEO", 4 to "CONTINUOUS_PICTURE", 5 to "EDOF")
     val AUTOFRAMING_NAMES = mapOf(0 to "OFF", 1 to "ON", 2 to "AUTO")
+    val NOISE_REDUCTION_NAMES = mapOf(
+        CameraMetadata.NOISE_REDUCTION_MODE_OFF to "OFF", CameraMetadata.NOISE_REDUCTION_MODE_FAST to "FAST",
+        CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY to "HIGH_QUALITY", CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL to "MINIMAL",
+        CameraMetadata.NOISE_REDUCTION_MODE_ZERO_SHUTTER_LAG to "ZERO_SHUTTER_LAG",
+    )
+    val EDGE_NAMES = mapOf(
+        CameraMetadata.EDGE_MODE_OFF to "OFF", CameraMetadata.EDGE_MODE_FAST to "FAST",
+        CameraMetadata.EDGE_MODE_HIGH_QUALITY to "HIGH_QUALITY", CameraMetadata.EDGE_MODE_ZERO_SHUTTER_LAG to "ZERO_SHUTTER_LAG",
+    )
+    // Launch-setting spellings (`--es noise_reduction X`, `--es edge X`), lower case.
+    private val PROCESSING_SPELLINGS = mapOf("off" to "OFF", "fast" to "FAST", "minimal" to "MINIMAL", "hq" to "HIGH_QUALITY", "high_quality" to "HIGH_QUALITY")
 
     fun names(map: Map<Int, String>, values: IntArray?) =
         values?.joinToString(",", "[", "]") { map[it] ?: "$it" } ?: "not reported"
@@ -163,6 +174,7 @@ object VioCamera {
     fun plan(
         manager: CameraManager, logicalId: String, pinnedId: String?, preferredLensId: String?,
         keepOis: Boolean, lockFocus: Boolean, undistort: Boolean = true,
+        noiseReduction: String? = null, edge: String? = null,
     ): VioCameraPlan {
         val lc = manager.getCameraCharacteristics(logicalId)
         val sc = pinnedId?.let { runCatching { manager.getCameraCharacteristics(it) }.getOrNull() } ?: lc
@@ -306,15 +318,57 @@ object VioCamera {
             FocusLock.NONE -> if (!lockFocus) "continuous AF (--ez lockfocus false)" else "not locked (fixed focus or no AF control)"
         }
 
+        // Noise reduction and edge enhancement: the template defaults unless asked otherwise
+        // (`--es noise_reduction off|minimal|fast|hq`, `--es edge off|fast|hq`; "default" or
+        // absent: neither key is set, as before). With the exposure capped, the gain runs to
+        // ISO 3000-6000 in dim rooms and the default denoiser visibly smears fine texture; these
+        // settings let a recording compare. A mode the camera does not list is refused (warning,
+        // left at the default); what each frame actually used is recorded either way (frame_meta
+        // noise_reduction_mode, edge_mode).
+        processingSetting(
+            "noise_reduction", noiseReduction, CaptureRequest.NOISE_REDUCTION_MODE, NOISE_REDUCTION_NAMES,
+            lc.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES), { it.noiseReductionMode },
+        )?.let { (s, note) -> s?.let { settings += it }; notes += note }
+        processingSetting(
+            "edge", edge, CaptureRequest.EDGE_MODE, EDGE_NAMES,
+            lc.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES), { it.edgeMode },
+        )?.let { (s, note) -> s?.let { settings += it }; notes += note }
+
         // Deliberately left at the template defaults, which do not move the image geometrically:
         // AE/AWB (brightness and colour only; manual exposure would cut blur further but makes
-        // the preview unusable across lighting), noise reduction and edge enhancement
-        // (photometric), antibanding, scene mode. Physical streams cannot be given per-camera
+        // the preview unusable across lighting; see Exposure.kt for the optional cap),
+        // antibanding, scene mode. Physical streams cannot be given per-camera
         // settings through CameraX; the logical request's values apply to them.
         if (streamOisModes != null && pinnedId != null) {
             notes += "pinned physical camera $pinnedId OIS modes ${names(OIS_NAMES, streamOisModes)}"
         }
         return VioCameraPlan(logicalId, pinnedId, settings, focusLock, notes)
+    }
+
+    /**
+     * A processing-mode setting asked for at launch ([asked], e.g. "off"), or null when left at
+     * the default ([asked] null or "default"). Otherwise the setting (null when refused) and a
+     * note; a refusal is also logged as a warning.
+     */
+    private fun processingSetting(
+        name: String, asked: String?, key: CaptureRequest.Key<Int>, modeNames: Map<Int, String>,
+        available: IntArray?, actual: (FrameMeta) -> Any?,
+    ): Pair<Setting<Int>?, String>? {
+        val a = asked?.lowercase(Locale.US)
+        if (a == null || a == "" || a == "default") return null
+        val wantName = PROCESSING_SPELLINGS[a]
+        val mode = modeNames.entries.firstOrNull { it.value == wantName }?.key
+        val refusal = when {
+            mode == null -> "--es $name $asked is not one of ${PROCESSING_SPELLINGS.keys.filter { k -> modeNames.containsValue(PROCESSING_SPELLINGS[k]) }.joinToString("|")}|default"
+            available?.contains(mode) != true -> "--es $name $asked: the camera lists ${names(modeNames, available)}"
+            else -> null
+        }
+        if (refusal != null) {
+            val note = "$refusal; $name left at the default"
+            Log.w(TAG, "camera settings: $note")
+            return Pair(null, note)
+        }
+        return Pair(Setting(name, key, mode!!, actual, modeNames), "$name ${modeNames[mode]} on request (--es $name $asked)")
     }
 
     /** A camera's static facts as "key value..." lines; [prefix] goes before every key. */
@@ -354,6 +408,8 @@ object VioCamera {
         line("available_ois_data_modes", ints(c.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES)))
         line("available_distortion_correction_modes", ints(c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)))
         line("available_af_modes", ints(c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)))
+        line("available_noise_reduction_modes", ints(c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)) ?: "not_reported")
+        line("available_edge_modes", ints(c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)) ?: "not_reported")
         line("available_fps_ranges", c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.joinToString(" ") { "${it.lower}-${it.upper}" })
         if (Build.VERSION.SDK_INT >= 30) {
@@ -369,6 +425,19 @@ object VioCamera {
         line("lens_pose_translation", floats(c.get(CameraCharacteristics.LENS_POSE_TRANSLATION)))
         line("lens_pose_rotation", floats(c.get(CameraCharacteristics.LENS_POSE_ROTATION)))  // quaternion x y z w
         line("physical_camera_ids", c.physicalCameraIds.takeIf { it.isNotEmpty() }?.joinToString(" "))
+        // Exposure and gain (see Exposure.kt): what a capped exposure can be traded against.
+        line("sensitivity_range", c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { "${it.lower} ${it.upper}" })
+        line("max_analog_sensitivity", c.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY))
+        line("exposure_time_range_ns", c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { "${it.lower} ${it.upper}" })
+        line("max_frame_duration_ns", c.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION))
+        line("available_ae_modes", ints(c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)))
+        line("available_ae_antibanding_modes", ints(c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)))
+        line("available_scene_modes", ints(c.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)))
+        line(
+            "available_ae_priority_modes",
+            if (Build.VERSION.SDK_INT >= 36) ints(c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)) ?: "not_reported"
+            else "api_${Build.VERSION.SDK_INT}",
+        )
         return sb.toString()
     }
 }
@@ -412,6 +481,17 @@ class FrameMeta(
     val intrinsics: FloatArray? = null,
     val distortion: FloatArray? = null,
     val poseTranslation: FloatArray? = null,
+    // Exposure control (see Exposure.kt): the exposure time the request asked for when the app
+    // held it (AE off, or AE exposure-time priority), else null; the AE mode and AE priority mode
+    // the result reports; the camera's flicker reading (0 none, 1 50 Hz, 2 60 Hz).
+    val exposureCapNs: Long? = null,
+    val aeMode: Int? = null,
+    val aePriorityMode: Int? = null,
+    val sceneFlicker: Int? = null,
+    // Image processing the result reports (0 off, 1 fast, 2 high quality, 3 minimal / for edge
+    // zero shutter lag, 4 zero shutter lag): what the frame went through, asked for or not.
+    val noiseReductionMode: Int? = null,
+    val edgeMode: Int? = null,
 ) {
     fun csvRow(sb: StringBuilder) {
         fun f(v: Any?) {
@@ -426,6 +506,8 @@ class FrameMeta(
         for (i in 0 until 5) f(intrinsics?.getOrNull(i))
         for (i in 0 until 5) f(distortion?.getOrNull(i))
         for (i in 0 until 3) f(poseTranslation?.getOrNull(i))
+        f(exposureCapNs); f(aeMode); f(aePriorityMode); f(sceneFlicker)
+        f(noiseReductionMode); f(edgeMode)
         sb.append('\n')
     }
 
@@ -438,7 +520,11 @@ class FrameMeta(
             // Appended later (existing readers index the columns above): per-capture lens calibration.
             "lens_intrinsic_fx,lens_intrinsic_fy,lens_intrinsic_cx,lens_intrinsic_cy,lens_intrinsic_s," +
             "lens_distortion_k1,lens_distortion_k2,lens_distortion_k3,lens_distortion_p1,lens_distortion_p2," +
-            "lens_pose_tx,lens_pose_ty,lens_pose_tz"
+            "lens_pose_tx,lens_pose_ty,lens_pose_tz," +
+            // Appended later: exposure control.
+            "exposure_cap_ns,ae_mode,ae_priority_mode,scene_flicker," +
+            // Appended later: image processing.
+            "noise_reduction_mode,edge_mode"
 
         /** Timestamp-only row for a recorded frame whose capture result never arrived. */
         fun missingRow(tNs: Long, sb: StringBuilder) {
@@ -490,7 +576,22 @@ class FrameMeta(
                 intrinsics = lens(CaptureResult.LENS_INTRINSIC_CALIBRATION),
                 distortion = lens(CaptureResult.LENS_DISTORTION),
                 poseTranslation = lens(CaptureResult.LENS_POSE_TRANSLATION),
+                exposureCapNs = heldExposure(result),
+                aeMode = pick(CaptureResult.CONTROL_AE_MODE),
+                aePriorityMode = if (Build.VERSION.SDK_INT >= 36) pick(CaptureResult.CONTROL_AE_PRIORITY_MODE) else null,
+                sceneFlicker = pick(CaptureResult.STATISTICS_SCENE_FLICKER),
+                noiseReductionMode = pick(CaptureResult.NOISE_REDUCTION_MODE),
+                edgeMode = pick(CaptureResult.EDGE_MODE),
             )
+        }
+
+        /** The exposure time the app held in this capture's request (AE off or exposure-time priority), else null. */
+        private fun heldExposure(result: TotalCaptureResult): Long? {
+            val req = result.request
+            val held = req.get(CaptureRequest.CONTROL_AE_MODE) == CaptureRequest.CONTROL_AE_MODE_OFF ||
+                (Build.VERSION.SDK_INT >= 36 &&
+                    req.get(CaptureRequest.CONTROL_AE_PRIORITY_MODE) == CaptureRequest.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)
+            return if (held) req.get(CaptureRequest.SENSOR_EXPOSURE_TIME) else null
         }
     }
 }

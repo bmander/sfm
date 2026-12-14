@@ -80,7 +80,17 @@ import kotlin.math.min
  *                     lens_intrinsic_fx, _fy, _cx, _cy, _s (LENS_INTRINSIC_CALIBRATION,
  *                     pre-correction active-array pixels), lens_distortion_k1, _k2, _k3, _p1, _p2
  *                     (LENS_DISTORTION), lens_pose_tx, _ty, _tz (LENS_POSE_TRANSLATION, m); from the
- *                     pinned camera's own result only when pinned
+ *                     pinned camera's own result only when pinned,
+ *                     then, appended after those, exposure control (see Exposure.kt):
+ *                     exposure_cap_ns (the exposure time the request held: AE off or AE
+ *                     exposure-time priority; empty when the camera's AE chose it), ae_mode,
+ *                     ae_priority_mode (0 off, 1 sensitivity, 2 exposure time; Android 16+),
+ *                     scene_flicker (0 none, 1 50 Hz, 2 60 Hz). exposure_ns and iso stay what
+ *                     the frame actually used, and timestamp_ns the start of the first row's
+ *                     exposure, in every mode;
+ *                     then noise_reduction_mode (0 OFF, 1 FAST, 2 HIGH_QUALITY, 3 MINIMAL, 4
+ *                     ZERO_SHUTTER_LAG) and edge_mode (0 OFF, 1 FAST, 2 HIGH_QUALITY, 3
+ *                     ZERO_SHUTTER_LAG) as the result reports them, asked for or not
  *                   The skew is over the whole active-array height, which the 4:3 stream covers.
  *                   A frame whose capture result never arrived has only its timestamp.
  *   ois.csv         "#frame_timestamp_ns,timestamp_ns,x_shift_px,y_shift_px": every OIS position
@@ -90,10 +100,18 @@ import kotlin.math.min
  *                   clock. Absent when the camera has no OIS data.
  *   camera_info.txt "key value..." lines: the static camera facts (camera ids, which physical
  *                   camera was streamed, the requested capture settings, focus lock, available OIS /
- *                   stabilization / distortion / AF modes and frame-rate ranges, pixel, active and
+ *                   stabilization / distortion / AF / noise reduction / edge modes and frame-rate
+ *                   ranges, pixel, active and
  *                   pre-correction arrays, reported intrinsic calibration [fx fy cx cy s] and
  *                   distortion [k1 k2 k3 p1 p2] (pre-correction active-array pixels), lens pose
- *                   reference / translation / rotation (quaternion x y z w), timestamp source).
+ *                   reference / translation / rotation (quaternion x y z w), timestamp source,
+ *                   sensitivity_range, max_analog_sensitivity, exposure_time_range_ns,
+ *                   max_frame_duration_ns, available AE / antibanding / scene / AE priority
+ *                   modes), and the exposure setting: exposure_policy (auto | cap | manual),
+ *                   exposure_route (none | priority | manual), exposure_cap_ns (first cap; 0 with
+ *                   the camera's AE), exposure_cap_steps_ns, exposure_gain_step (largest gain change per send
+ *                   of the manual route, or none), exposure_flicker_hz (50 | 60 and
+ *                   whether forced, from the camera, or the default), scene_flicker_at_start.
  *                   Keys without a prefix describe the camera the frames came from; "logical_"
  *                   keys the logical camera when that is a different one.
  *

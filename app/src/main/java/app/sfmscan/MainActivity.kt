@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
@@ -25,6 +26,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.Gravity
 import android.view.View
@@ -42,6 +44,7 @@ import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.CameraControl
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -100,6 +103,30 @@ class MainActivity : ComponentActivity() {
     private val undistort by lazy { intent.getBooleanExtra("undistort", true) }
     private val lockFocus by lazy { intent.getBooleanExtra("lockfocus", true) }
     private val lensChoice by lazy { intent.getStringExtra("lens") }
+    // `--es noise_reduction off|minimal|fast|hq|default`, `--es edge off|fast|hq|default` (see
+    // VioCamera.plan): default (or absent) sets neither key.
+    private val noiseReductionChoice by lazy { intent.getStringExtra("noise_reduction") }
+    private val edgeChoice by lazy { intent.getStringExtra("edge") }
+    // Exposure (see Exposure.kt): `--es exposure auto|cap|manual` (default auto: the camera's own
+    // AE), `--ei exposure_cap_us N` (first cap; default one flicker period), `--ei flicker_hz 50|60`
+    // (mains frequency; default: what the camera reports, else 60), `--ef exposure_gain_step X`
+    // (largest gain change per send of the manual loop; default 1.25, <= 1 for no limit).
+    private val exposurePolicy by lazy {
+        val s = intent.getStringExtra("exposure")
+        ExposurePolicy.parse(s) ?: ExposurePolicy.AUTO.also {
+            Log.w(TAG, "exposure: --es exposure $s is not auto, cap or manual; using auto")
+        }
+    }
+    private val exposureCapNs by lazy {
+        intent.getIntExtra("exposure_cap_us", 0).takeIf { it > 0 }?.let { it * 1000L }
+    }
+    private val flickerHz by lazy {
+        intent.getIntExtra("flicker_hz", 0).takeIf { it == 50 || it == 60 }
+    }
+    private val exposureGainStep by lazy {
+        intent.getFloatExtra("exposure_gain_step", ExposureLogic.DEFAULT_GAIN_STEP.toFloat()).toDouble()
+    }
+    private val meterHist = IntArray(256)  // analysis thread only
 
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
@@ -131,6 +158,9 @@ class MainActivity : ComponentActivity() {
     @Volatile private var resultsSinceBind = 0
     private var bindGeneration = 0                    // UI thread
     private var camera2Control: Camera2CameraControl? = null  // UI thread
+    @Volatile private var exposure: ExposureControl? = null    // per binding
+    private var focusOptions: List<Pair<CaptureRequest.Key<*>, Any>> = emptyList()  // UI thread
+    @Volatile private var sceneFlicker: Int? = null            // latest STATISTICS_SCENE_FLICKER
     private var focusLockMode: Int? = null            // AF mode the current scan's focus lock asked for
     @Volatile private var focusLockText = "none"
     @Volatile private var focusLockDiopters: Float? = null  // the distance a MANUAL lock holds
@@ -387,6 +417,10 @@ class MainActivity : ComponentActivity() {
         Native.reset()
         endRecording()
         cloud.resetView()
+        // The exposure cap goes to the step the light allows now; it goes out in the same
+        // options as the focus lock, so the frames the scan waits for under the lock (see
+        // analyze) are already taken at it.
+        if (!replayMode) exposure?.scanStart()?.log?.let { Log.i(TAG, "exposure: $it") }
         lockFocus()
         monitor.beginScan(focusLockMode)
         if (capture) recorder = newRecorder()
@@ -411,6 +445,7 @@ class MainActivity : ComponentActivity() {
         Log.i(TAG, String.format(Locale.US, "scan finish: UI thread blocked %.1f ms", (System.nanoTime() - finishStart) / 1e6))
         endRecording()
         if (!replayMode) {
+            exposure?.scanStop()
             unlockFocus()
             monitor.endScan(scanLens?.focalPx)?.let { Log.i(TAG, it) }
             Log.i(TAG, monitor.lensCalibrationSummary())
@@ -543,7 +578,8 @@ class MainActivity : ComponentActivity() {
     private fun bindCamera(provider: ProcessCameraProvider, logicalId: String, pin: String?, main: String?) {
         val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val p = try {
-            VioCamera.plan(manager, logicalId, pin, if (lensChoice == "logical") null else main, keepOis, lockFocus, undistort)
+            VioCamera.plan(manager, logicalId, pin, if (lensChoice == "logical") null else main, keepOis, lockFocus, undistort,
+                noiseReductionChoice, edgeChoice)
         } catch (e: Exception) {
             Log.e(TAG, "camera settings: cannot read camera $logicalId", e)
             hint.text = "Could not open the camera."
@@ -552,6 +588,17 @@ class MainActivity : ComponentActivity() {
         plan = p
         monitor.reset(p.settings)
         logCameraSupport(manager, logicalId, pin)
+        exposure = try {
+            val lc = manager.getCameraCharacteristics(logicalId)
+            val sc = pin?.let { runCatching { manager.getCameraCharacteristics(it) }.getOrNull() } ?: lc
+            @Suppress("UNCHECKED_CAST")
+            val fps = p.settings.firstOrNull { it.request == CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE }?.value as Range<Int>?
+            ExposureControl(exposurePolicy, exposureCapNs, flickerHz, exposureGainStep).also { it.configure(lc, sc, fps) }
+        } catch (e: Exception) {
+            Log.w(TAG, "exposure: cannot read camera $logicalId; auto exposure", e)
+            null
+        }
+        exposure?.let { Log.i(TAG, "exposure: ${it.routeNote}; ${it.describe()}") }
         Log.i(TAG, "camera settings requested for every frame: ${p.settings.joinToString()}" +
             (if (pin != null) "; stream pinned to physical camera $pin" else "; stream from the logical camera"))
         for (n in p.notes) Log.i(TAG, "camera settings: $n")
@@ -649,7 +696,9 @@ class MainActivity : ComponentActivity() {
             c.get(CameraCharacteristics.LENS_POSE_TRANSLATION),
         )
         updateLens(pin, null)
-        if (mode == Mode.SCANNING) lockFocus()  // a rebind drops Camera2CameraControl options
+        // A rebind drops Camera2CameraControl options: the exposure options, and during a scan
+        // the focus lock, are sent again.
+        if (mode == Mode.SCANNING) lockFocus() else applyCameraOptions("camera bound")
 
         // A physical stream that the camera accepted at bind time but never delivers (session
         // configuration failing later) shows up as no capture results at all.
@@ -706,6 +755,38 @@ class MainActivity : ComponentActivity() {
         if (underLock(m)) synchronized(lockedResults) { if (lockedResults.size < LOCK_RESULTS) lockedResults += m }
         monitor.add(m)
         recorder?.addMeta(m)
+        sceneFlicker = m.sceneFlicker
+        val ex = exposure
+        ex?.onResult(m.tNs, m.exposureNs, m.iso, m.sceneFlicker)?.let { u ->
+            if (u.resend) ui.post { if (exposure === ex) applyCameraOptions(u.log) }
+        }
+        if (resultsSinceBind % EXPOSURE_STATUS_RESULTS == 0) exposureStatus(m)
+    }
+
+    /**
+     * The status line for exposure: route and cap, what the last capture used, and whether the
+     * focus lock is still in force (the exposure options and the lock share one
+     * Camera2CameraControl request, see applyCameraOptions). Every EXPOSURE_STATUS_RESULTS
+     * results; camera thread.
+     */
+    private fun exposureStatus(m: FrameMeta) {
+        val ex = exposure ?: return
+        val lockMode = focusLockMode
+        val lock = when {
+            lockMode == null -> "no focus lock"
+            m.afMode == lockMode -> "focus lock kept (${VioCamera.AF_NAMES[lockMode]}" +
+                (focusLockDiopters?.let { d -> ", ${m.focusDiopters ?: "?"} dpt for $d" } ?: "") + ")"
+            else -> "FOCUS LOCK LOST (AF mode ${VioCamera.AF_NAMES[m.afMode] ?: m.afMode}, asked ${VioCamera.AF_NAMES[lockMode]})"
+        }
+        Log.i(
+            TAG,
+            "exposure status: ${ex.describe()}; since the last status: ${ex.takeStatus()}; last frame exposure ${m.exposureNs?.let { ExposureControl.ms(it) } ?: "?"} ms, " +
+                "ISO ${m.iso ?: "?"}, frame ${m.frameDurationNs?.let { ExposureControl.ms(it) } ?: "?"} ms, AE mode ${m.aeMode ?: "?"}, " +
+                "scene flicker ${m.sceneFlicker ?: "not reported"}; noise reduction " +
+                "${m.noiseReductionMode?.let { "${VioCamera.NOISE_REDUCTION_NAMES[it] ?: "?"}($it)" } ?: "not reported"}, " +
+                "edge ${m.edgeMode?.let { "${VioCamera.EDGE_NAMES[it] ?: "?"}($it)" } ?: "not reported"} (asked " +
+                "${noiseReductionChoice ?: "default"} / ${edgeChoice ?: "default"}); $lock",
+        )
     }
 
     /**
@@ -765,48 +846,81 @@ class MainActivity : ComponentActivity() {
         synchronized(lockedResults) { lockedResults.clear() }
         lockRequestedNs = SystemClock.elapsedRealtimeNanos()
         lockWaitLogged = false
+        focusOptions = emptyList()
         val p = plan ?: return
-        val control = camera2Control ?: return
+        if (camera2Control == null) return
         val distance = latestMeta?.focusDiopters
-        val options = CaptureRequestOptions.Builder()
         when {
             p.focusLock == FocusLock.MANUAL && distance != null -> {
-                options.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                options.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
+                focusOptions = listOf(
+                    CaptureRequest.CONTROL_AF_MODE to CaptureRequest.CONTROL_AF_MODE_OFF,
+                    CaptureRequest.LENS_FOCUS_DISTANCE to distance,
+                )
                 focusLockMode = CaptureRequest.CONTROL_AF_MODE_OFF
                 focusLockText = "manual $distance"
                 focusLockDiopters = distance
             }
             p.focusLock != FocusLock.NONE -> {
-                options.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                focusOptions = listOf(CaptureRequest.CONTROL_AF_MODE to CaptureRequest.CONTROL_AF_MODE_AUTO)
                 focusLockMode = CaptureRequest.CONTROL_AF_MODE_AUTO
                 focusLockText = "auto"
             }
             else -> {
                 Log.i(TAG, "focus lock: none (${p.focusLock}; lockfocus=$lockFocus)")
+                applyCameraOptions(null)
                 return
             }
         }
         Log.i(TAG, "focus lock: requesting AF mode ${VioCamera.AF_NAMES[focusLockMode]}" +
             (if (focusLockMode == CaptureRequest.CONTROL_AF_MODE_OFF) " at $distance dpt" else "") +
             " (AF state was ${latestMeta?.afState})")
-        val future = control.setCaptureRequestOptions(options.build())
-        future.addListener({
-            try {
-                future.get()
-                Log.i(TAG, "focus lock: request submitted")
-            } catch (e: Exception) {
-                Log.w(TAG, "focus lock: request failed", e)
-            }
-        }, ContextCompat.getMainExecutor(this))
+        applyCameraOptions("focus lock")
     }
 
     /** Back to continuous AF for framing. UI thread. */
     private fun unlockFocus() {
         if (focusLockMode == null) return
         focusLockMode = null
-        camera2Control?.clearCaptureRequestOptions()
+        focusOptions = emptyList()
+        applyCameraOptions(null)
         Log.i(TAG, "focus lock: released")
+    }
+
+    /**
+     * Sends the session's changing request options: the focus lock (during a scan) and the
+     * exposure route's (see Exposure.kt). setCaptureRequestOptions replaces every option set
+     * before through Camera2CameraControl, so both always go together; dropping one would undo
+     * the focus lock or the exposure cap. [why]: logged with the result when not null. UI thread.
+     */
+    private fun applyCameraOptions(why: String?) {
+        val control = camera2Control ?: return
+        val ex = exposure
+        val all = focusOptions + (ex?.requestOptions() ?: emptyList())
+        if (all.isEmpty()) {
+            control.clearCaptureRequestOptions()
+            return
+        }
+        val options = CaptureRequestOptions.Builder()
+        @Suppress("UNCHECKED_CAST")
+        for ((k, v) in all) options.setCaptureRequestOption(k as CaptureRequest.Key<Any>, v)
+        if (why != null) Log.i(TAG, "camera options ($why): " + all.joinToString(", ") { (k, v) -> "${k.name}=$v" })
+        val future = control.setCaptureRequestOptions(options.build())
+        future.addListener({
+            try {
+                future.get()
+            } catch (e: Exception) {
+                // The future completes when a capture result shows these options. A newer set sent
+                // before that (the gain loop re-sends every few frames) cancels it; the options in
+                // force are then the newer set, which always carries the focus lock and the
+                // exposure state as they are now (see above), so nothing is lost.
+                val superseded = generateSequence<Throwable>(e) { it.cause }.any { it is CameraControl.OperationCanceledException }
+                if (superseded) {
+                    if (why != null) Log.i(TAG, "camera options ($why): superseded by a newer options set before taking effect (it carries these too)")
+                } else {
+                    Log.w(TAG, "camera options${if (why != null) " ($why)" else ""}: request failed", e)
+                }
+            }
+        }, ContextCompat.getMainExecutor(this))
     }
 
     /**
@@ -869,6 +983,12 @@ class MainActivity : ComponentActivity() {
 
     private fun analyze(image: ImageProxy) {
         try {
+            exposure?.let {
+                if (it.route != ExposureRoute.NONE) {
+                    val t0 = System.nanoTime()
+                    frameMeter(image, meterHist)?.let { m -> it.setMeter(image.imageInfo.timestamp, m, System.nanoTime() - t0) }
+                }
+            }
             if (!scanning) return
             val rec = recorder
             val w = image.width
@@ -1393,6 +1513,8 @@ class MainActivity : ComponentActivity() {
             append("focus_lock $focusLockText\n")
             append("ois_left_on_requested $keepOis\n")
             append("distortion_correction_requested ${if (undistort) "default" else "off"}\n")
+            exposure?.let { append(it.infoLines()) }
+            append("scene_flicker_at_start ${sceneFlicker?.let { flickerName(it) } ?: "not_reported"}\n")
             scanIntrinsics?.let { append(geometryLines(it)) }
             append("device ${Build.MANUFACTURER} ${Build.MODEL} android ${Build.VERSION.SDK_INT}\n")
             append(VioCamera.describeCamera(manager, stream))
@@ -1736,6 +1858,40 @@ class MainActivity : ComponentActivity() {
         const val STATUS_IMU_CHARS = 64  // the inertial status line: one line, cut with an ellipsis
         const val LOCK_RESULTS = 5  // capture results under the focus lock that the intrinsics are taken from
         const val LOCK_WAIT_NS = 1_000_000_000L  // how long a scan start waits for them
+        const val EXPOSURE_STATUS_RESULTS = 300  // capture results between exposure status lines (10 s)
+
+        fun flickerName(f: Int) = when (f) {
+            CameraMetadata.STATISTICS_SCENE_FLICKER_NONE -> "none"
+            CameraMetadata.STATISTICS_SCENE_FLICKER_50HZ -> "50hz"
+            CameraMetadata.STATISTICS_SCENE_FLICKER_60HZ -> "60hz"
+            else -> "$f"
+        }
+
+        /**
+         * Brightness of the whole luma plane, every 8th pixel of every 8th row (4800 samples at
+         * 640x480), through a 256-bin histogram [hist] (overwritten): what the exposure loop meters
+         * (see ExposureLogic).
+         */
+        fun frameMeter(image: ImageProxy, hist: IntArray): Meter? {
+            val plane = image.planes[0]
+            val buf = plane.buffer
+            val rs = plane.rowStride
+            val ps = plane.pixelStride
+            hist.fill(0)
+            var n = 0
+            var y = 4
+            while (y < image.height) {
+                var x = 4
+                val row = y * rs
+                while (x < image.width) {
+                    hist[buf.get(row + x * ps).toInt() and 0xff]++
+                    n++
+                    x += 8
+                }
+                y += 8
+            }
+            return ExposureLogic.meterOf(hist, n)
+        }
         val IDENTITY = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
         /**
