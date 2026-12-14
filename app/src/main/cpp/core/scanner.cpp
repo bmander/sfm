@@ -1,6 +1,7 @@
 #include "scanner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,6 +21,7 @@
 #include <opencv2/video/tracking.hpp>
 
 #include "ba.hpp"
+#include "control.hpp"
 #include "dense.hpp"
 #include "imu_log.hpp"
 #include "mapper.hpp"
@@ -424,6 +426,23 @@ struct Scanner::Impl {
   } mapr;
   Worker mapWorker;  // after `mapr`, which its job writes: destroyed (joined) first
   static constexpr int kMapperMinNewKfs = 10, kMapperCollectAfter = 5;
+  // ---- control points (control.hpp; Config::control). Tracking thread only. ----
+  struct ControlPoint {
+    std::vector<ControlView> views;  // at most kControlViews, from different directions
+    int lastSeen = -1;               // frame it was last followed or found in
+    int nextTry = 0, fails = 0;      // not looked for before this frame; misses in a row
+  };
+  std::vector<ControlPoint> ctl;     // per map point (pts), grown as needed
+  Config::Control ctlMode = Config::Control::Off;
+  std::vector<ControlMark> marks;    // this frame's
+  ControlStatus cstat;
+  std::deque<std::array<int, 3>> ctlRecent;  // (frame, searched, found), the last second
+  std::vector<cv::Vec3d> ctlX;       // this frame's found points and positions, with their ids
+  std::vector<cv::Point2f> ctlPx;
+  std::vector<int> ctlId;
+  int ctlWideAt = -1000;             // frame of the last wide search
+  static constexpr int kControlViews = 4, kControlMinObs = 3;
+
   // Held by processFrame, and by finish() to collect the last back end: the app calls finish()
   // from its UI thread while frames may still be in processFrame on the camera's.
   std::mutex trackMu;
@@ -442,6 +461,8 @@ struct Scanner::Impl {
     empty->points = std::make_shared<std::vector<Vertex>>();
     current = empty;
     if (cfg.imu.enabled) vio.reset(new Vio(cfg.imu));
+    ctlMode = cfg.control;
+    if (const char* e = std::getenv("SFM_CONTROL")) ctlMode = (Config::Control)std::atoi(e);  // host: 0 off, 1 show, 2 use
     if (vio) guard.reset(new LossGuard(vio.get(), cfg.imu.gyroNoise, cfg.imu.gyroBiasWalk));  // S2.5
     if (vio && !std::getenv("SFM_NO_GLOBAL_RELOC")) {
       greloc.reset(new RelocDriver(K, size, cfg, undistValid, vio.get()));  // S2.5
@@ -1563,6 +1584,7 @@ struct Scanner::Impl {
                  tracks.end());
     detect(gray, id);
     rememberKeyframe(gray, pyr);
+    if (ctlMode != Config::Control::Off) addControlViews(id, gray);
     if (greloc) greloc->addKeyframe(id, frameT, gray, reloc.back().pts, reloc.back().mps);  // S2.5
     setLive();
     markDirty(true);
@@ -1573,6 +1595,204 @@ struct Scanner::Impl {
       } else {
         postMapper(id - 1);
       }
+    }
+  }
+
+  // ------------------------------------------------------------------ control points
+
+  // At a keyframe: the mapped corners that have proven themselves (seen at kControlMinObs
+  // keyframes, as SVO promotes its candidates) keep the image around them, one view per direction
+  // they are seen from.
+  void addControlViews(int id, const cv::Mat& gray) {
+    if (ctl.size() < pts.size()) ctl.resize(pts.size() + 1024);
+    const cv::Vec3d C = kfs[id].pose.center();
+    for (const Track& t : tracks) {
+      if (t.mp < 0 || pts[t.mp].bad || (int)pts[t.mp].obs.size() < kControlMinObs) continue;
+      ControlPoint& c = ctl[t.mp];
+      const cv::Vec3d a = pts[t.mp].X - C;
+      bool have = false;
+      for (const ControlView& v : c.views) {
+        const cv::Vec3d b = pts[t.mp].X - kfs[v.kf].pose.center();
+        const double na = cv::norm(a), nb = cv::norm(b);
+        have |= a.dot(b) > 0.94 * na * nb && na < 1.5 * nb && nb < 1.5 * na;  // within 20 degrees
+      }
+      if (have) continue;
+      ControlView v;
+      v.kf = id;
+      v.px = t.px;
+      v.patch = controlPatch(gray, t.px);
+      if (v.patch.empty()) continue;
+      if ((int)c.views.size() >= kControlViews) c.views.erase(c.views.begin() + 1);  // keeps the first
+      c.views.push_back(std::move(v));
+    }
+  }
+
+  // The stored view closest to how the point is seen from P; null when none is within 45 degrees
+  // and a factor 2 of the distance, where a flat patch no longer stands for the surface.
+  const ControlView* controlView(int id, const Pose& P) const {
+    const ControlView* best = nullptr;
+    double bestC = 0.7;
+    const cv::Vec3d a = pts[id].X - P.center();
+    const double na = cv::norm(a);
+    for (const ControlView& v : ctl[id].views) {
+      const cv::Vec3d b = pts[id].X - kfs[v.kf].pose.center();
+      const double nb = cv::norm(b), c = a.dot(b) / std::max(1e-12, na * nb);
+      if (c > bestC && na < 2 * nb && nb < 2 * na) {
+        bestC = c;
+        best = &v;
+      }
+    }
+    return best;
+  }
+
+  struct ControlCandidate {
+    int id;
+    cv::Point2f at;
+    const ControlView* view;
+  };
+
+  // Looks for the candidates within `radius` of their projections; fills ctlX, ctlPx, ctlId.
+  void searchControls(const std::vector<ControlCandidate>& cand, const std::vector<cv::Mat>& pyr, double radius) {
+    ctlX.clear();
+    ctlPx.clear();
+    ctlId.clear();
+    std::vector<ControlMatch> r(cand.size());
+    cv::parallel_for_(cv::Range(0, (int)cand.size()), [&](const cv::Range& range) {
+      for (int i = range.start; i < range.end; i++) {
+        cv::Matx22d A;
+        const ControlView& v = *cand[i].view;
+        if (controlWarp(K, kfs[v.kf].pose, curPose, pts[cand[i].id].X, v.px, &A))
+          r[i] = findControl(v, A, pyr[0], pyr[2], cand[i].at, radius);  // the pyramid holds derivatives in between
+      }
+    });
+    for (size_t i = 0; i < cand.size(); i++)
+      if (r[i].found && inside(r[i].px)) {
+        ctlX.push_back(pts[cand[i].id].X);
+        ctlPx.push_back(r[i].px);
+        ctlId.push_back(cand[i].id);
+      }
+  }
+
+  // Every tracked frame, after its pose: the control points the map says are in view are either
+  // being followed or looked for where the pose puts them.
+  void controlStep(const std::vector<cv::Mat>& pyr) {
+    if (ctl.size() < pts.size()) ctl.resize(pts.size() + 1024);
+    std::vector<int> followed(pts.size(), -1);
+    for (size_t i = 0; i < tracks.size(); i++)
+      if (tracks[i].mp >= 0) {
+        followed[tracks[i].mp] = (int)i;
+        ctl[tracks[i].mp].lastSeen = frameIdx;
+      }
+    const double bd = 12 * s;
+    std::vector<ControlCandidate> due;
+    int expected = 0, away = 0;
+    for (size_t id = 0; id < pts.size(); id++) {
+      ControlPoint& c = ctl[id];
+      if (c.views.empty() || pts[id].bad) continue;
+      cv::Point2d uv;
+      if (!project(K, curPose, pts[id].X, uv) || uv.x < bd || uv.y < bd || uv.x >= size.width - bd || uv.y >= size.height - bd)
+        continue;
+      const cv::Point2f at((float)uv.x, (float)uv.y);
+      if (followed[id] >= 0) {
+        expected++;
+        marks.push_back({ControlMark::Tracked, captured(at), captured(tracks[followed[id]].px)});
+        continue;
+      }
+      const ControlView* v = controlView((int)id, curPose);
+      if (!v) continue;
+      expected++;
+      if (frameIdx < c.nextTry) continue;
+      away += frameIdx - c.lastSeen > 60;
+      due.push_back({(int)id, at, v});
+    }
+    cstat.expected = expected;
+    // Spread over the image: a few per cell, those never missed first, then the longest waiting.
+    const int nx = 8, ny = 6, perCell = 4;
+    std::vector<std::vector<int>> cell(nx * ny);
+    for (size_t i = 0; i < due.size(); i++)
+      cell[std::min(ny - 1, (int)(due[i].at.y * ny / size.height)) * nx + std::min(nx - 1, (int)(due[i].at.x * nx / size.width))]
+          .push_back((int)i);
+    std::vector<ControlCandidate> pick;
+    for (std::vector<int>& q : cell) {
+      const size_t k = std::min<size_t>(perCell, q.size());
+      std::partial_sort(q.begin(), q.begin() + k, q.end(), [&](int a, int b) {
+        const ControlPoint &p = ctl[due[a].id], &r = ctl[due[b].id];
+        return p.fails != r.fails ? p.fails < r.fails : p.nextTry != r.nextTry ? p.nextTry < r.nextTry : due[a].id < due[b].id;
+      });
+      for (size_t i = 0; i < k; i++) pick.push_back(due[q[i]]);
+    }
+    searchControls(pick, pyr, 8 * s);
+    size_t found = ctlId.size();
+    bool wide = false;
+    // Few of them are there: the pose may have drifted from the old part of the map by more than
+    // that search reaches. Now and then, look further (PTAM's coarse stage), for fewer.
+    if (pick.size() >= 20 && found < 0.3 * pick.size() && away >= 20 && frameIdx - ctlWideAt >= 6) {
+      ctlWideAt = frameIdx;
+      std::vector<ControlCandidate> far;
+      for (size_t i = 0; i < pick.size(); i += std::max<size_t>(1, pick.size() / 60)) far.push_back(pick[i]);
+      const std::vector<cv::Vec3d> x0 = ctlX;
+      const std::vector<cv::Point2f> p0 = ctlPx;
+      const std::vector<int> i0 = ctlId;
+      searchControls(far, pyr, 40 * s);
+      if (ctlId.size() > found && ctlId.size() >= 8) {
+        wide = true;
+        pick = far;
+        found = ctlId.size();
+      } else {
+        ctlX = x0;
+        ctlPx = p0;
+        ctlId = i0;
+      }
+    }
+    std::vector<float> off;
+    {
+      size_t j = 0;
+      for (const ControlCandidate& c : pick) {
+        ControlPoint& p = ctl[c.id];
+        const bool ok = j < ctlId.size() && ctlId[j] == c.id;
+        marks.push_back({ok ? ControlMark::Found : ControlMark::Missed, captured(c.at), captured(ok ? ctlPx[j] : c.at)});
+        if (ok) {
+          off.push_back((float)cv::norm(ctlPx[j] - c.at));
+          j++;
+          p.fails = 0;
+          p.nextTry = frameIdx + 1;
+        } else {
+          p.fails++;
+          p.nextTry = frameIdx + std::min(30, 2 << std::min(4, p.fails));
+        }
+      }
+    }
+    ctlRecent.push_back({frameIdx, (int)pick.size(), (int)found});
+    while (ctlRecent.front()[0] <= frameIdx - 30) ctlRecent.pop_front();
+    cstat.searched = cstat.found = 0;
+    for (const auto& r : ctlRecent) {
+      cstat.searched += r[1];
+      cstat.found += r[2];
+    }
+    cstat.offsetPx = off.empty() ? -1 : percentile(off, 0.5);
+    static const bool dbg = std::getenv("SFM_CONTROL_DEBUG") != nullptr;
+    if (dbg && !pick.empty()) {
+      // The chance level: the same search 30 px away from where each point should be.
+      const std::vector<cv::Vec3d> x0 = ctlX;
+      const std::vector<cv::Point2f> p0 = ctlPx;
+      const std::vector<int> i0 = ctlId;
+      std::vector<ControlCandidate> null;
+      for (ControlCandidate c : pick) {
+        c.at.x += (c.at.x < size.width / 2 ? 30 : -30) * (float)s;
+        null.push_back(c);
+      }
+      searchControls(null, pyr, 8 * s);
+      const size_t chance = ctlId.size();
+      ctlX = x0;
+      ctlPx = p0;
+      ctlId = i0;
+      // Is what was found consistent with one camera pose, and how far is that from the tracked one?
+      Pose P = curPose;
+      const int in = refinePose(K, ctlX, ctlPx, 0.5 * s, 2 * s, &P);
+      std::printf("control frame %d t %.3f: %d expected, %zu due (%d away over 2 s), searched %zu%s, found %zu, median offset %.2f px, %zu by chance; "
+                  "own pose: %d agree, %.3f deg and %.1f (1/1000 unit) from the tracked one\n",
+                  frameIdx, frameT, expected, due.size(), away, pick.size(), wide ? " wide" : "", found, cstat.offsetPx, chance, in,
+                  rotAngle(P.R * curPose.R.t()) * 180 / CV_PI, 1000 * cv::norm(P.center() - curPose.center()));
     }
   }
 
@@ -2694,6 +2914,7 @@ Scanner::~Scanner() = default;
 void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
   Impl& m = *d;
   if (overlay) overlay->clear();
+  m.marks.clear();
   if (m.finished || in.gray.empty() || in.gray.size() != m.size) return;
   std::lock_guard<std::mutex> trackLock(m.trackMu);
   if (m.finished) return;
@@ -2757,6 +2978,7 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
         m.relocalize(pyr, gray);
       } else {
         m.onTracked();
+        if (m.ctlMode != Config::Control::Off) m.controlStep(pyr);
         if (m.wantKeyframe()) m.insertKeyframe(in, gray, pyr);
       }
       break;
@@ -2900,6 +3122,9 @@ Status Scanner::status() const {
   st.denseQueue = m.densePending;
   return st;
 }
+
+const std::vector<ControlMark>& Scanner::controlMarks() const { return d->marks; }
+ControlStatus Scanner::controlStatus() const { return d->cstat; }
 
 InertialStatus Scanner::inertialStatus() const {
   std::lock_guard<std::mutex> lk(d->liveMu);

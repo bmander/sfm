@@ -262,6 +262,12 @@ struct Config {
   // frame as given. Only the rotation is taken out: 1 rad/s over the Pixel's 15.5 ms is 7 px from
   // the first row to the last, translation at scanning speed and distance well under one.
   double readoutS = 0;
+  // Control points (control.hpp): map points seen from several keyframes are kept as landmarks,
+  // projected into every tracked frame and looked for there. Show: only that, with what was found
+  // reported (Scanner::controlMarks). Use: what is found also re-enters tracking as the old
+  // point, so a second look at a place extends the map there instead of copying it.
+  enum class Control : int { Off = 0, Show = 1, Use = 2 };
+  Control control = Control::Use;
   ImuConfig imu;
   // S4a's global mapper (design briefs s4a1-3; work in progress, OFF by default; with it off
   // nothing in the scanner changes).
@@ -281,6 +287,25 @@ struct FrameInput {
   // frame's time on the IMU clock is timestamp + td, see ImuConfig). Must be >= 0 for the IMU
   // to be used with this frame; frames without one are tracked visually only.
   double timestamp = -1;
+};
+
+// A control point expected in the last frame (Config::control), pixels of the frame as given.
+struct ControlMark {
+  // Tracked: followed from the previous frame. Found: looked for at its projection and found.
+  // Missed: looked for and not found (hidden, or the camera is not where the map says).
+  enum Kind : int { Tracked = 0, Found = 1, Missed = 2 };
+  Kind kind = Missed;
+  cv::Point2f at;     // where the map and the camera pose put it
+  cv::Point2f found;  // where it is (Tracked and Found)
+};
+// What the control points say about the last frame's pose.
+struct ControlStatus {
+  int expected = 0;   // in view, by the map
+  int searched = 0, found = 0;  // of those not already followed, over the last second
+  double offsetPx = -1;  // median distance between projection and position of those found; -1 none
+  int rejoined = 0;   // points picked up again so far (Control::Use)
+  int merged = 0;     // copies merged into the control point they duplicated
+  int corrections = 0;  // drift corrections of the recent trajectory
 };
 
 // Where FramePose::pose came from.
@@ -328,6 +353,9 @@ class Scanner {
   // The pose of the last processed frame. Any thread.
   FramePose framePose() const;
   std::shared_ptr<const Snapshot> snapshot() const;
+  // The control points of the last processed frame. Call from processFrame's thread.
+  const std::vector<ControlMark>& controlMarks() const;
+  ControlStatus controlStatus() const;
   // The latest snapshot's worldPoints(), binary PLY (xyz float, rgb uchar).
   bool savePly(const std::string& path) const;
   // TEST ONLY (host selfcheck): never call from the app. Transforms the whole map by
