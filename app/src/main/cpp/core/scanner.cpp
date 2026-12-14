@@ -431,6 +431,7 @@ struct Scanner::Impl {
     std::vector<ControlView> views;  // at most kControlViews, from different directions
     int lastSeen = -1;               // frame it was last followed or found in
     int nextTry = 0, fails = 0;      // not looked for before this frame; misses in a row
+    int copy = -1, copyN = 0;        // another point's track was found at the same place, so often in a row
   };
   std::vector<ControlPoint> ctl;     // per map point (pts), grown as needed
   Config::Control ctlMode = Config::Control::Off;
@@ -441,6 +442,8 @@ struct Scanner::Impl {
   std::vector<cv::Point2f> ctlPx;
   std::vector<int> ctlId;
   int ctlWideAt = -1000;             // frame of the last wide search
+  int ctlDriftN = 0;                 // frames in a row that agreed on a drift (driftFrom)
+  Pose ctlDrift;                     // the last one's corrected pose relative to the tracked one
   static constexpr int kControlViews = 4, kControlMinObs = 3;
 
   // Held by processFrame, and by finish() to collect the last back end: the app calls finish()
@@ -1673,6 +1676,219 @@ struct Scanner::Impl {
       }
   }
 
+  // The camera pose the old points found in this frame agree on, when it differs from the tracked
+  // one: the recent trajectory has drifted from the part of the map they belong to.
+  bool driftFrom(Pose* P) {
+    std::vector<cv::Vec3d> X;
+    std::vector<cv::Point2f> px;
+    for (size_t i = 0; i < ctlId.size(); i++)
+      if (frameIdx - ctl[ctlId[i]].lastSeen > 60) {
+        X.push_back(ctlX[i]);
+        px.push_back(ctlPx[i]);
+      }
+    *P = curPose;
+    if (X.size() < 20) return false;
+    std::vector<char> in;
+    const int n = refinePose(K, X, px, 0.5 * s, 2 * s, P, &in);
+    if (n < 20 || n < 0.5 * X.size()) return false;
+    int quad[4] = {0, 0, 0, 0};
+    std::vector<float> off;
+    for (size_t i = 0; i < X.size(); i++) {
+      if (!in[i]) continue;
+      quad[(px[i].x > size.width / 2) + 2 * (px[i].y > size.height / 2)]++;
+      cv::Point2d uv;
+      if (project(K, curPose, X[i], uv)) off.push_back((float)cv::norm(uv - cv::Point2d(px[i])));
+    }
+    int quads = 0;
+    for (int q : quad) quads += q >= 3;
+    // Smaller offsets are left to rejoinControls and the bundle adjustment: against ground truth
+    // (V1_01) corrections of those were as often wrong as right.
+    return quads >= 3 && percentile(off, 0.5) > 4 * s;
+  }
+
+  // Moves the recent trajectory back onto the old map: the camera goes to P, the keyframes since
+  // the old points were last seen follow in proportion to the path travelled since (the linear
+  // answer of a pose graph whose only loop constraint is P), and each point follows the keyframe it
+  // was made at. Once metric only the heading and the position are corrected: the accelerometer
+  // holds the other two angles. Dense points are stored relative to their keyframes and follow.
+  bool correctDrift(const Pose& P) {
+    while (be.pending) finishBackend();
+    if (mapr.running) return false;
+    const int n = (int)kfs.size();
+    std::vector<int> last;
+    for (int id : ctlId)
+      if (frameIdx - ctl[id].lastSeen > 60 && !pts[id].obs.empty()) last.push_back(pts[id].obs.back().kf);
+    if (last.size() < 12) return false;
+    const int k0 = std::min(percentile(last, 0.8), n - 4);
+    if (k0 < 0) return false;
+    cv::Vec3d w;
+    cv::Rodrigues(cv::Matx33d(P.R.t() * curPose.R), w);
+    if (metricMap) w = up * up.dot(w);
+    const cv::Vec3d C = curPose.center(), d = P.center() - C;
+    std::vector<double> a(n, 0);
+    for (int k = k0 + 1; k < n; k++) a[k] = a[k - 1] + cv::norm(kfs[k].pose.center() - kfs[k - 1].pose.center());
+    const double total = a[n - 1] + cv::norm(C - kfs[n - 1].pose.center());
+    if (!(total > 0)) return false;
+    for (double& x : a) x /= total;
+    std::vector<cv::Matx33d> R(n);
+    std::vector<cv::Vec3d> Ck(n);
+    for (int k = 0; k < n; k++) {
+      cv::Rodrigues(a[k] * w, R[k]);
+      Ck[k] = kfs[k].pose.center();
+    }
+    cv::Matx33d Rl;
+    cv::Rodrigues(w, Rl);
+    const cv::Vec3d tl = C + d - Rl * C;  // the live camera's world correction, X' = Rl X + tl
+    auto live = [&](Pose& Q) {
+      Q.R = Q.R * Rl.t();
+      Q.t = Q.t - Q.R * tl;
+    };
+    {
+      std::lock_guard<std::mutex> lk(mapMu);
+      for (int k = k0 + 1; k < n; k++) {
+        Pose& Q = kfs[k].pose;
+        Q.R = Q.R * R[k].t();
+        Q.t = -(Q.R * (Ck[k] + a[k] * d));
+      }
+      for (MapPoint& mp : pts) {
+        if (mp.obs.empty() || mp.obs.front().kf <= k0) continue;
+        const int k = mp.obs.front().kf;
+        mp.X = R[k] * (mp.X - Ck[k]) + Ck[k] + a[k] * d;
+      }
+      mapEpoch++;
+      std::lock_guard<std::mutex> lk2(liveMu);
+      live(livePose);
+    }
+    live(curPose);
+    live(prevPose);
+    live(pred.P);
+    for (RelocTarget& r : reloc) live(r.pose);
+    lastKfCenter = kfs[n - 1].pose.center();
+    if (vio) {
+      for (int k = k0 + 1; k < n && k < (int)vio->kf.size(); k++) vio->kf[k].v = R[k] * vio->kf[k].v;
+      vio->mapperApplied(1, Rl, tl, vio->gravity());
+    }
+    if (guard) guard->transformWorld(Rl);
+    if (greloc) greloc->transformWorld(1, Rl, tl);
+    cstat.corrections++;
+    markDirty(true);
+    if (std::getenv("SFM_CONTROL_DEBUG")) {
+      // For a check against ground truth: keyframe k0, and the camera before and after.
+      const Pose& A = kfs[k0].pose;
+      const cv::Vec3d a0 = A.R * C + A.t, a1 = A.R * (C + d) + A.t;
+      const cv::Matx33d r1 = curPose.R * A.R.t(), r0 = r1 * (A.R * Rl * A.R.t());
+      std::printf("control correction: f0 %d f1 %d before %.5f %.5f %.5f after %.5f %.5f %.5f Rbefore", kfs[k0].frameIdx, frameIdx, a0[0], a0[1],
+                  a0[2], a1[0], a1[1], a1[2]);
+      for (int i = 0; i < 9; i++) std::printf(" %.6f", r0.val[i]);
+      std::printf(" Rafter");
+      for (int i = 0; i < 9; i++) std::printf(" %.6f", r1.val[i]);
+      std::printf("\n");
+    }
+    std::printf("control: frame %d (t %.2f): recent trajectory moved back onto the old map, %.2f deg and %.1f (1/1000 unit), over "
+                "keyframes %d-%d\n",
+                frameIdx, frameT, cv::norm(w) * 180 / CV_PI, 1000 * cv::norm(d), k0 + 1, n - 1);
+    return true;
+  }
+
+  // Point `copy` is the same corner as `id`, mapped a second time: its observations become the
+  // older point's (those that fit it) and it is dropped.
+  void mergeInto(int id, int copy) {
+    std::lock_guard<std::mutex> lk(mapMu);
+    MapPoint &p = pts[id], &q = pts[copy];
+    for (const Obs& o : q.obs) {
+      bool have = false;
+      for (const Obs& e : p.obs) have |= e.kf == o.kf;
+      cv::Point2d uv;
+      if (have || !project(K, kfs[o.kf].pose, p.X, uv) || cv::norm(uv - cv::Point2d(o.px)) > 2 * cfg.outlierPx * s) continue;
+      p.obs.push_back(o);
+      kfs[o.kf].mps.push_back(id);
+    }
+    std::sort(p.obs.begin(), p.obs.end(), [](const Obs& a, const Obs& b) { return a.kf < b.kf; });
+    q.bad = true;
+    for (Track& t : tracks)
+      if (t.mp == copy) {
+        t.mp = id;
+        if (p.obs.empty() || p.obs.back().kf != t.kf) t.kf = -1;
+      }
+    for (RelocTarget& r : reloc)
+      for (int& m : r.mps)
+        if (m == copy) m = id;
+    std::vector<ControlView>().swap(ctl[copy].views);
+    cstat.merged++;
+  }
+
+  // The control points found where the pose puts them re-enter tracking under their old identity:
+  // from here on the pose, the next keyframes and the bundle adjustment see the old point.
+  void rejoinControls() {
+    const double maxOff = cfg.pnpReprojPx * s;
+    const int cs = 16, nx = size.width / cs + 1, ny = size.height / cs + 1;
+    std::vector<std::vector<int>> cell(nx * ny);
+    for (size_t i = 0; i < tracks.size(); i++)
+      cell[std::min(ny - 1, std::max(0, (int)tracks[i].px.y / cs)) * nx + std::min(nx - 1, std::max(0, (int)tracks[i].px.x / cs))]
+          .push_back((int)i);
+    std::vector<std::pair<int, int>> merge;
+    bool old = false;
+    for (size_t i = 0; i < ctlId.size(); i++) {
+      const int id = ctlId[i];
+      ControlPoint& c = ctl[id];
+      cv::Point2d uv;
+      const cv::Point2f q = ctlPx[i];
+      if (!project(K, curPose, pts[id].X, uv) || cv::norm(uv - cv::Point2d(q)) > maxOff) continue;
+      int near = -1;
+      double bd = 5 * s;
+      const int cx = (int)q.x / cs, cy = (int)q.y / cs;
+      for (int y = std::max(0, cy - 1); y <= std::min(ny - 1, cy + 1); y++)
+        for (int x = std::max(0, cx - 1); x <= std::min(nx - 1, cx + 1); x++)
+          for (int t : cell[y * nx + x])
+            if (cv::norm(tracks[t].px - q) < bd) {
+              bd = cv::norm(tracks[t].px - q);
+              near = t;
+            }
+      if (near >= 0 && tracks[near].mp >= 0 && tracks[near].mp != id) {
+        // Followed already as another point. The same corner (not a neighbour) when they stay
+        // together: then the older point takes it over.
+        const int other = tracks[near].mp;
+        if (bd > 1.5 * s) continue;
+        c.copyN = c.copy == other ? c.copyN + 1 : 1;
+        c.copy = other;
+        if (c.copyN >= 3) merge.push_back({std::min(id, other), std::max(id, other)});
+        continue;
+      }
+      if (near >= 0 && bd > 1.5 * s) continue;  // a different corner next to it
+      old |= !pts[id].obs.empty() && pts[id].obs.back().kf < (int)kfs.size() - cfg.baWindow;
+      if (near >= 0) {
+        tracks[near].mp = id;
+        tracks[near].kf = -1;
+        tracks[near].px = q;
+        std::vector<Obs>().swap(tracks[near].obs);
+      } else {
+        Track t;
+        t.px = q;
+        cv::Point2d k;
+        t.kfPx = project(K, kfs.back().pose, pts[id].X, k) ? cv::Point2f((float)k.x, (float)k.y) : q;
+        t.mp = id;
+        tracks.push_back(std::move(t));
+      }
+      c.lastSeen = frameIdx;
+      cstat.rejoined++;
+    }
+    for (const auto& m : merge)
+      if (!pts[m.first].bad && !pts[m.second].bad) {
+        mergeInto(m.first, m.second);
+        old |= true;
+      }
+    // Two tracks may now follow one point (both its copies were tracked): keep the first.
+    if (!merge.empty()) {
+      std::vector<char> seen(pts.size(), 0);
+      tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+                                  [&](const Track& t) { return t.mp >= 0 && (seen[t.mp] || !(seen[t.mp] = 1)); }),
+                   tracks.end());
+    }
+    // From now on the window's bundle adjustment holds the old keyframes that see its points
+    // fixed, which is what ties the new keyframes to the old map (see relocAnchors).
+    if (old) relocAnchors = true;
+  }
+
   // Every tracked frame, after its pose: the control points the map says are in view are either
   // being followed or looked for where the pose puts them.
   void controlStep(const std::vector<cv::Mat>& pyr) {
@@ -1794,6 +2010,22 @@ struct Scanner::Impl {
                   frameIdx, frameT, expected, due.size(), away, pick.size(), wide ? " wide" : "", found, cstat.offsetPx, chance, in,
                   rotAngle(P.R * curPose.R.t()) * 180 / CV_PI, 1000 * cv::norm(P.center() - curPose.center()));
     }
+    if (ctlMode != Config::Control::Use || ctlId.empty()) return;
+    // A drift is corrected once three frames in a row find about the same one.
+    Pose P;
+    if (driftFrom(&P)) {
+      Pose rel;  // P = rel * curPose
+      rel.R = P.R * curPose.R.t();
+      rel.t = P.t - rel.R * curPose.t;
+      const bool same = ctlDriftN > 0 && rotAngle(rel.R * ctlDrift.R.t()) < 0.5 * std::max(2e-3, rotAngle(rel.R)) &&
+                        cv::norm(rel.t - ctlDrift.t) < 0.5 * cv::norm(rel.t);
+      ctlDriftN = same ? ctlDriftN + 1 : 1;
+      ctlDrift = rel;
+      if (ctlDriftN >= 3 && correctDrift(P)) ctlDriftN = 0;
+    } else {
+      ctlDriftN = 0;
+    }
+    rejoinControls();
   }
 
   // ------------------------------------------------------------------ global mapper (S4a)
