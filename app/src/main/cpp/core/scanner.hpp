@@ -255,8 +255,12 @@ struct Config {
   // tracking thread never waits (app).
   bool relocWait = true;
   // Rolling-shutter readout: seconds from the first row to the last (the frame's timestamp is at
-  // mid-readout); 0: global shutter or unknown. Used only by S4a's mapper (Config::mapper); the
-  // app's camera code sets it per session (SENSOR_ROLLING_SHUTTER_SKEW).
+  // mid-readout); 0: global shutter or unknown. With an IMU every frame is straightened at input:
+  // resampled, with the gyro's rotation over the readout, to what a camera exposing every row at
+  // mid-readout would have seen (Impl::straighten). Everything after that, and everything the
+  // scanner outputs, refers to the straightened image; `overlay` points are mapped back to the
+  // frame as given. Only the rotation is taken out: 1 rad/s over the Pixel's 15.5 ms is 7 px from
+  // the first row to the last, translation at scanning speed and distance well under one.
   double readoutS = 0;
   ImuConfig imu;
   // S4a's global mapper (design briefs s4a1-3; work in progress, OFF by default; with it off

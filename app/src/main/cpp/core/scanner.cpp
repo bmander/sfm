@@ -498,11 +498,90 @@ struct Scanner::Impl {
     return out;
   }
 
+  // ---- rolling shutter (Config::readoutS) ----
+  // This frame's map from straightened to captured pixels (CV_32FC2), empty when the frame is used
+  // as captured (global shutter, no IMU, or the camera hardly turned during the readout).
+  cv::Mat rsMap;
+  int rsFrames = 0;          // frames straightened
+  double rsMaxPx = 0;        // the largest shift applied
+  // Row v of the image is read (v / h - 0.5) readoutS after mid-readout, with the camera turned
+  // by then: the pixel a straightened pixel comes from is its ray, turned by the gyro from
+  // mid-readout to the time of the row it lands on.
+  void makeRsMap() {
+    static const bool off = std::getenv("SFM_NO_STRAIGHTEN") != nullptr;
+    rsMap.release();
+    if (off || !vio || cfg.readoutS <= 0 || frameT < 0) return;
+    constexpr int N = 8;  // rotations on 2N+1 rows, linear in between
+    cv::Vec3d th[2 * N + 1];
+    for (int k = 0; k <= 2 * N; k++) {
+      const double dt = (0.5 * k / N - 0.5) * cfg.readoutS;
+      th[k] = cv::Vec3d(0, 0, 0);
+      if (k == N) continue;
+      cv::Matx33d R;
+      if (!vio->cameraRotation(std::min(frameT, frameT + dt), std::max(frameT, frameT + dt), &R)) return;
+      cv::Vec3d r;
+      cv::Rodrigues(R, r);
+      th[k] = dt > 0 ? r : -r;
+    }
+    const int W = size.width, H = size.height, step = 32, nc = (W - 1) / step + 2;
+    cv::Mat m(size, CV_32FC2);
+    std::vector<cv::Point2f> g(nc);
+    double maxD = 0;
+    for (int y = 0; y < H; y++) {
+      const double Y = (y - K.cy) / K.fy;
+      for (int c = 0; c < nc; c++) {
+        const double x = c * step, X = (x - K.cx) / K.fx;
+        double u = x, v = y;
+        for (int it = 0; it < 3; it++) {
+          const double q = std::min(2.0 * N, std::max(0.0, v / H * 2 * N));
+          const int k = std::min(2 * N - 1, (int)q);
+          const cv::Vec3d w = th[k] + (q - k) * (th[k + 1] - th[k]);
+          // R X for a rotation of a few hundredths of a radian, to second order.
+          const cv::Vec3d r(X, Y, 1), a = w.cross(r), p = r + a + 0.5 * w.cross(a);
+          u = K.fx * p[0] / p[2] + K.cx;
+          v = K.fy * p[1] / p[2] + K.cy;
+        }
+        g[c] = cv::Point2f((float)u, (float)v);
+        if (x < W) maxD = std::max(maxD, std::hypot(u - x, v - y));
+      }
+      cv::Point2f* o = m.ptr<cv::Point2f>(y);
+      for (int c = 0; c + 1 < nc; c++) {
+        const cv::Point2f a = g[c], d = (g[c + 1] - g[c]) * (1.f / step);
+        for (int x = c * step, e = std::min(W, x + step), j = 0; x < e; x++, j++) o[x] = a + d * (float)j;
+      }
+    }
+    if (maxD < 0.1) return;  // not worth a resampling
+    rsFrames++;
+    rsMaxPx = std::max(rsMaxPx, maxD);
+    rsMap = m;
+  }
+  cv::Mat straighten(const cv::Mat& img, bool half) const {
+    cv::Mat out;
+    if (!half) {
+      cv::remap(img, out, rsMap, cv::noArray(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+      return out;
+    }
+    cv::Mat m;
+    cv::resize(rsMap, m, cv::Size(size.width / 2, size.height / 2), 0, 0, cv::INTER_AREA);
+    m = (m + cv::Scalar(0.5, 0.5)) * 0.5 - cv::Scalar(0.5, 0.5);
+    cv::remap(img, out, m, cv::noArray(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    return out;
+  }
+  // A straightened pixel's place in the frame as captured, for drawing on it.
+  cv::Point2f captured(const cv::Point2f& p) const {
+    if (rsMap.empty()) return p;
+    const int x = std::min(size.width - 1, std::max(0, (int)std::lround(p.x)));
+    const int y = std::min(size.height - 1, std::max(0, (int)std::lround(p.y)));
+    return p + rsMap.at<cv::Point2f>(y, x) - cv::Point2f((float)x, (float)y);
+  }
+
   cv::Mat makeColor(const FrameInput& in, const cv::Mat& gray) {
     cv::Mat c;
     if (in.colorHalf) c = in.colorHalf();
     if (!undistMap[0].empty() && c.type() == CV_8UC3 && c.cols == size.width / 2 && c.rows == size.height / 2)
       c = undistort(c, true);
+    if (!rsMap.empty() && c.type() == CV_8UC3 && c.cols == size.width / 2 && c.rows == size.height / 2)
+      c = straighten(c, true);
     if (c.empty() || c.type() != CV_8UC3 || c.cols != size.width / 2 || c.rows != size.height / 2) {
       cv::Mat g;
       cv::resize(gray, g, cv::Size(size.width / 2, size.height / 2), 0, 0, cv::INTER_AREA);
@@ -1529,7 +1608,7 @@ struct Scanner::Impl {
     mapr.opt.outlierPx = cfg.outlierPx;
     mapr.opt.huberPx = cfg.baHuberPx;
     mapr.opt.pixelSigma = kViPixelSigma;
-    mapr.opt.readoutS = cfg.readoutS;
+    mapr.opt.readoutS = std::getenv("SFM_NO_STRAIGHTEN") ? cfg.readoutS : 0;  // else straightened at input
     mapr.opt.firstBiasSigmaG = kGyroBiasPrior;
     mapr.opt.firstBiasSigmaA = kAccelBiasPrior;
     mapr.opt.fixFirstState = std::getenv("SFM_MAPPER_GAUGE_A") != nullptr;  // the pre-ruling gauge, for comparison
@@ -2622,6 +2701,8 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
   m.prevFrameT = m.frameT;
   m.frameT = in.timestamp >= 0 ? in.timestamp : -1;
   cv::Mat gray = m.undistMap[0].empty() ? in.gray.clone() : m.undistort(in.gray, false);
+  m.makeRsMap();
+  if (!m.rsMap.empty()) gray = m.straighten(gray, false);
   std::vector<cv::Mat> pyr;
   cv::buildOpticalFlowPyramid(gray, pyr, m.kltWin, m.cfg.kltLevels, true);
   // An exposure jump between frames (auto-exposure; EuRoC V1_01 at 88 s, mean grey 108 to 85
@@ -2731,8 +2812,9 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
   if (overlay) {
     overlay->reserve(m.tracks.size() * 3);
     for (const Track& t : m.tracks) {
-      overlay->push_back(t.px.x);
-      overlay->push_back(t.px.y);
+      const cv::Point2f q = m.captured(t.px);
+      overlay->push_back(q.x);
+      overlay->push_back(q.y);
       overlay->push_back(t.mp >= 0 ? 1.f : 0.f);
     }
   }
