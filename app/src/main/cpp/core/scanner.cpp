@@ -433,6 +433,8 @@ struct Scanner::Impl {
     int lastSeen = -1;               // frame it was last followed or found in
     int nextTry = 0, fails = 0;      // not looked for before this frame; misses in a row
     float error = 1;                 // standard deviation of its position over its distance, at the last keyframe that saw it
+    bool flat = false;               // merged into the surface around it, which is flat: no corner of it
+    int merges = 0;                  // so often so far
     enum { Open, On, Off } surface = Open;  // against the surface, at the last keyframe that saw it: not covered or unsure
     int copy = -1, copyN = 0;        // another point's track was found at the same place, so often in a row
   };
@@ -1660,6 +1662,7 @@ struct Scanner::Impl {
                   : off < std::max(0.015, 2.5 * c.error) ? ControlPoint::On
                   : confidence(c.error) >= 0.5f          ? ControlPoint::Off
                                                          : ControlPoint::Open;
+      if (c.flat && (zf <= 0 || off > std::max(0.025, 3.0 * c.error))) c.flat = false;  // the surface needs it after all
     }
     std::vector<int> beside;
     auto taken = [&](const Track& t) {
@@ -1774,7 +1777,7 @@ struct Scanner::Impl {
       q.X = mp.X;
       // The error was measured over the distance at the last keyframe that saw it.
       q.sigma = std::max(0.001, (double)ctl[p].error) * cv::norm(mp.X - kfs[mp.obs.back().kf].pose.center());
-      q.corner = c >= (corner[p] ? 0.35f : 0.5f) && !ctl[p].views.empty();  // one of the sheet so far stays longer
+      q.corner = c >= (corner[p] ? 0.35f : 0.5f) && !ctl[p].views.empty() && !ctl[p].flat;  // one of the sheet so far stays longer
       q.weight = c;
       const int n = (int)mp.obs.size();
       q.n = std::min(n, Mesh::kViews);
@@ -1804,8 +1807,9 @@ struct Scanner::Impl {
     cstat.meshBuilds++;
     static const bool dbg = std::getenv("SFM_CONTROL_DEBUG") != nullptr;
     if (dbg)
-      std::printf("control points: frame %d, %d in all, %d expected in view\n", frameIdx,
-                  (int)std::count_if(ctl.begin(), ctl.end(), [](const ControlPoint& c) { return !c.views.empty(); }), cstat.expected);
+      std::printf("control points: frame %d, %d in all and %d merged into the surface, %d expected in view\n", frameIdx,
+                  (int)std::count_if(ctl.begin(), ctl.end(), [](const ControlPoint& c) { return !c.views.empty() && !c.flat; }),
+                  (int)std::count_if(ctl.begin(), ctl.end(), [](const ControlPoint& c) { return c.flat; }), cstat.expected);
     if (dbg)
       std::printf("mesh faces: %d; no view %d, too long %d, different %d, unclear %d; kept %d, connected %zu\n", o.faces, o.noView,
                   o.tooLong, o.different, o.unclear, o.kept, o.tris.size());
@@ -1817,6 +1821,11 @@ struct Scanner::Impl {
       std::lock_guard<std::mutex> lk(mapMu);
       mesh->set(std::move(mjob.out.tris));
       for (const auto& r : mjob.renamed) mesh->rename(r[0], r[1]);
+      for (int id : mjob.out.flat)
+        if (!pts[id].bad && ctl[id].merges < 3) {
+          ctl[id].flat = true;
+          ctl[id].merges++;
+        }
     }
     if (dbg) {
       const Mesh::Depth is = mesh->depth(curPose, position());
@@ -2226,6 +2235,7 @@ struct Scanner::Impl {
     meshInView(front);
     std::vector<ControlCandidate> due, old;
     auto mark = [&](int id, ControlMark::Kind kind, const cv::Point2f& at, const cv::Point2f& found) {
+      if (ctl[id].flat) return;  // part of the surface now
       marks.push_back({kind, captured(at), captured(found), confidence(ctl[id].error)});
     };
     int expected = 0, away = 0;
@@ -3352,7 +3362,7 @@ struct Scanner::Impl {
         for (size_t p = 0; p < pts.size(); p++) {
           const MapPoint& mp = pts[p];
           if (mp.bad || mp.obs.size() < minObs) continue;
-          if (cfg.controlOnly && (p >= ctl.size() || ctl[p].views.empty())) continue;
+          if (cfg.controlOnly && (p >= ctl.size() || ctl[p].views.empty() || ctl[p].flat)) continue;
           // Show a point once its first and latest views are far enough apart to pin its depth.
           const cv::Vec3d u = mp.X - kfs[mp.obs.front().kf].pose.center();
           const cv::Vec3d v = mp.X - kfs[mp.obs.back().kf].pose.center();

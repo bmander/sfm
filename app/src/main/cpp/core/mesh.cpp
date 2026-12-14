@@ -25,6 +25,10 @@ constexpr double kPlainEdge = 0.2;   // and where it is too plain to tell
 constexpr double kSmallEdge = 0.06;  // shorter ones hold too few pixels to judge: the labels decide
 constexpr double kMinFacing = 0.17;  // cosine between the view ray and the normal (80 degrees)
 constexpr double kSameLook = 0.65, kOtherLook = 0.2;   // correlation of the interior in two views
+constexpr int kSupport = 6;           // lines of sight ending on a triangle that make up for its look
+constexpr double kMergeOff = 0.012;   // how far from their common plane a corner to merge and its neighbours may be
+constexpr double kMergeTilt = 0.9;    // cosine between that plane and the triangles there
+constexpr double kMergeEdge = 0.4;    // across the hole it leaves, of the image width
 constexpr size_t kPiece = 10;        // triangles in a part of the old sheet worth keeping when cut off
 constexpr size_t kSettled = 40;      // a smaller sheet gives way to a larger one elsewhere
 
@@ -186,6 +190,67 @@ Mesh::Tri sameStart(const Mesh::Tri& t) {
   return {t[k], t[(k + 1) % 3], t[(k + 2) % 3]};
 }
 
+// The corners inside the sheet that lie in one plane with all their neighbours, no two of them
+// neighbours themselves. X, reach: of a corner, and how far across the hole it leaves may be.
+struct Corner {
+  Vec3d X;
+  double dist, reach;
+};
+std::vector<int> flatCorners(const std::vector<Mesh::Tri>& tris, const std::map<int, Corner>& corner) {
+  std::map<int, std::map<int, int>> around;  // corner -> its neighbours, each with the next one
+  std::set<int> bad;
+  for (const Mesh::Tri& t : tris)
+    for (int i = 0; i < 3; i++)
+      if (!around[t[i]].emplace(t[(i + 1) % 3], t[(i + 2) % 3]).second) bad.insert(t[i]);
+  std::vector<std::pair<double, int>> flat;
+  for (const auto& a : around) {
+    const int v = a.first;
+    const std::map<int, int>& next = a.second;
+    if (bad.count(v) || next.size() < 3) continue;
+    std::vector<Vec3d> ring;
+    int q = next.begin()->first;
+    for (size_t i = 0; i < next.size(); i++) {
+      const auto it = next.find(q);
+      if (it == next.end()) break;  // on the sheet's border
+      ring.push_back(corner.at(q).X);
+      q = it->second;
+    }
+    if (ring.size() != next.size() || q != next.begin()->first) continue;
+    const Corner& c = corner.at(v);
+    double across = 0;
+    for (size_t i = 0; i < ring.size(); i++)
+      for (size_t j = 0; j < i; j++) across = std::max(across, cv::norm(ring[i] - ring[j]));
+    if (across > c.reach) continue;
+    Vec3d mid = c.X;
+    for (const Vec3d& x : ring) mid += x;
+    mid *= 1.0 / (ring.size() + 1);
+    cv::Matx33d S = (c.X - mid) * (c.X - mid).t(), V;
+    for (const Vec3d& x : ring) S += (x - mid) * (x - mid).t();
+    Vec3d w;
+    cv::eigen(S, w, V);
+    const Vec3d n(V(2, 0), V(2, 1), V(2, 2));
+    double off = std::abs(n.dot(c.X - mid)), turn = 0;
+    bool ok = true;
+    for (size_t i = 0; i < ring.size() && ok; i++) {
+      off = std::max(off, std::abs(n.dot(ring[i] - mid)));
+      const Vec3d m = (ring[i] - c.X).cross(ring[(i + 1) % ring.size()] - c.X);
+      const double co = n.dot(m) / std::max(1e-300, cv::norm(m));
+      ok = std::abs(co) > kMergeTilt && co * turn >= 0;
+      turn = co;
+    }
+    if (ok && off < kMergeOff * c.dist) flat.push_back({off / c.dist, v});
+  }
+  std::sort(flat.begin(), flat.end());
+  std::set<int> held;
+  std::vector<int> out;
+  for (const auto& f : flat) {
+    if (held.count(f.second)) continue;
+    out.push_back(f.second);
+    for (const auto& n : around[f.second]) held.insert(n.first);
+  }
+  return out;
+}
+
 enum class Look { Same, Different, Unclear };  // a triangle's interior in two views
 
 // Carries the triangle's interior from one view to the other by its plane.
@@ -294,6 +359,7 @@ Mesh::Output Mesh::build(const Input& in) {
   const size_t nc = dt.cell.size();
   std::vector<float> empty(nc, 0.f), solid(nc, 0.f);
   std::vector<std::array<float, 4>> pass(nc, {0, 0, 0, 0});  // from the cell out through each face
+  std::vector<std::array<int, 4>> on(nc, {0, 0, 0, 0});  // lines of sight that end at each face, crossing it from the cell
   std::vector<int> viewCell(in.views.size(), -2);
   std::mt19937 rng(1);
   std::uniform_real_distribution<double> jitter(-1, 1);
@@ -311,6 +377,7 @@ Mesh::Output Mesh::build(const Input& in) {
       const double end = known ? 1 + kBehind / k : 1;
       const int c = dt.walk(vc, C, d, end, [&](int cell, int face, double t) {
         const double e = (1 - t) * k;
+        if (known && !q.corner && std::abs(e) < kBehind) on[cell][face]++;
         if (e > 0) pass[cell][face] += (float)(w * (1 - std::exp(-0.5 * e * e)));
       });
       if (known && c >= 0) solid[c] += (float)w;
@@ -425,7 +492,9 @@ Mesh::Output Mesh::build(const Input& in) {
         out.tooLong++;
         continue;
       }
-      const Look l = b && edge > kSmallEdge ? look(in.K, X, *a, *b) : Look::Unclear;
+      const int of = (int)(std::find(dt.cell[o].n.begin(), dt.cell[o].n.end(), c) - dt.cell[o].n.begin());
+      const bool shown = on[o][of] >= kSupport;  // other points lie on it
+      const Look l = shown ? Look::Same : b && edge > kSmallEdge ? look(in.K, X, *a, *b) : Look::Unclear;
       if (l == Look::Different || (l == Look::Unclear && edge > kPlainEdge && !had)) {
         (l == Look::Different ? out.different : out.unclear)++;
         continue;
@@ -435,6 +504,14 @@ Mesh::Output Mesh::build(const Input& in) {
   }
   out.kept = (int)tris.size();
   out.tris = onePart(tris, before);
+  std::map<int, Corner> corner;
+  for (size_t v = 4; v < dt.p.size(); v++) {
+    const Point& q = in.points[point[v]];
+    double near = 1e300;
+    for (int i = 0; i < q.n; i++) near = std::min(near, cv::norm(in.views[q.view[i]].pose.center() - q.X));
+    corner[q.id] = {q.X, near, kMergeEdge * in.size.width / in.K.fx * near};
+  }
+  out.flat = flatCorners(out.tris, corner);
   out.ms = ms();
   return out;
 }

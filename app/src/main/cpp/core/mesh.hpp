@@ -10,8 +10,11 @@
 // The other points count too, with room for the triangles between the few corners to be flatter than
 // what they stand for: near a triangle they support it, well behind it they carve it away.
 //
+// Corners in one plane with all their neighbours are reported as such (Output::flat): as ordinary
+// points at the next rebuild they leave larger triangles, which they then support.
+//
 // What the labels leave open is where nothing was seen: a triangle between an empty and a solid
-// cell is kept if its interior looks the same in two views, or is small. Of those the part
+// cell is kept if other points lie on it, its interior looks the same in two views, or it is small. Of those the part
 // connected to the sheet so far is the surface.
 //
 // The sheet so far counts as evidence, so that a triangle stays until lines of sight contradict it.
@@ -56,6 +59,7 @@ class Mesh {
   };
   struct Output {
     std::vector<Tri> tris;
+    std::vector<int> flat;  // corners the surface can do without: in one plane with all around them
     int corners = 0, rays = 0, cells = 0;
     // Triangles between an empty and a solid cell; those refused, by reason; those left, connected or not.
     int faces = 0, noView = 0, tooLong = 0, different = 0, unclear = 0, kept = 0;
