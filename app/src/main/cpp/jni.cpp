@@ -222,6 +222,9 @@ JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_controlMarks(JNIEnv* env, 
   std::shared_ptr<sfm::Scanner> s = scanner();
   if (!s) return nullptr;
   const sfm::ControlStatus c = s->controlStatus();
+  static int builds = 0;
+  if (c.meshBuilds != builds && (builds = c.meshBuilds) % 10 == 0)
+    LOGI("surface: rebuild %d, %d corners, %.0f ms", c.meshBuilds, c.meshCorners, c.meshMs);
   const std::vector<sfm::ControlMark>& m = s->controlMarks();
   std::vector<float> v = {(float)c.expected, (float)c.searched, (float)c.found,      (float)c.offsetPx,
                           (float)c.rejoined, (float)c.merged,   (float)c.corrections};

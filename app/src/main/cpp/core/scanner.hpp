@@ -313,6 +313,8 @@ struct ControlStatus {
   int rejoined = 0;   // points picked up again so far (Control::Use)
   int merged = 0;     // copies merged into the control point they duplicated
   int corrections = 0;  // drift corrections of the recent trajectory
+  int meshBuilds = 0, meshCorners = 0;  // rebuilds of the surface so far; corners of the last
+  double meshMs = 0;    // and the time it took, on its own thread
 };
 
 // Where FramePose::pose came from.

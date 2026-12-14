@@ -447,6 +447,16 @@ struct Scanner::Impl {
   int ctlDriftN = 0;                 // frames in a row that agreed on a drift (driftFrom)
   Pose ctlDrift;                     // the last one's corrected pose relative to the tracked one
   std::unique_ptr<Mesh> mesh;        // written by the tracking thread under mapMu
+  // A rebuild of the surface in flight, on a copy of what it needs.
+  struct MeshJob {
+    bool pending = false;
+    int at = 0;                // frame it was started at
+    std::atomic<bool> done{false};
+    Mesh::Input in;
+    Mesh::Output out;
+    std::vector<std::array<int, 2>> renamed;  // points merged since: (from, to)
+  } mjob;
+  Worker meshWorker;                 // after `mjob`, which its job writes: destroyed (joined) first
   std::vector<std::vector<cv::Mat>> kfLevels;  // every keyframe's image at 1/2, 1/4 and 1/8 size
   std::vector<cv::Point2f> meshPx;   // this frame's triangles in view
   int ctlHeld = 0;                   // keyframes put off while a drift is being confirmed
@@ -1603,7 +1613,7 @@ struct Scanner::Impl {
       lv[0] = pyr[2].clone();  // the pyramid holds derivatives in between
       cv::pyrDown(lv[0], lv[1]);
       cv::pyrDown(lv[1], lv[2]);
-      updateMesh(id);
+      startMesh();
     }
     if (greloc) greloc->addKeyframe(id, frameT, gray, reloc.back().pts, reloc.back().mps);  // S2.5
     setLive();
@@ -1710,27 +1720,71 @@ struct Scanner::Impl {
   }
 
   Mesh::Position position() const {
-    return [this](int id, cv::Vec3d* X, double* sigma) {
+    return [this](int id, cv::Vec3d* X) {
       *X = pts[id].X;
-      if (sigma) *sigma = ctl[id].error * cv::norm(pts[id].X - curPose.center());
       return !pts[id].bad;
     };
   }
 
-  // Grows and prunes the surface with what this keyframe saw (mesh.hpp).
-  void updateMesh(int id) {
-    std::vector<Mesh::Seen> seen;
-    for (const Track& t : tracks)
-      if (t.mp >= 0 && !pts[t.mp].bad && !ctl[t.mp].views.empty() && confidence(ctl[t.mp].error) >= 0.5f)
-        seen.push_back({t.mp, t.px, pts[t.mp].X});
-    std::vector<Mesh::View> earlier;
-    for (int k = std::max(0, id - 16); k < id; k++)
-      if (k < (int)kfLevels.size() && !kfLevels[k].empty()) earlier.push_back({kfs[k].pose, kfLevels[k][0]});
-    const cv::Mat half = kfLevels[id][0];
+  // At a keyframe: starts a rebuild of the surface from the whole map, unless one is running
+  // (mesh.hpp). Corners are the confident control points; the other points known at all well carve.
+  void startMesh() {
+    if (mjob.pending) return;
+    Mesh::Input& in = mjob.in;
+    in.K = K;
+    in.size = size;
+    in.before = mesh->triangles();
+    in.points.clear();
+    in.views.clear();
+    for (size_t k = 0; k < kfs.size(); k++)
+      in.views.push_back({kfs[k].pose, k < kfLevels.size() && !kfLevels[k].empty() ? kfLevels[k][0] : cv::Mat()});
+    for (size_t p = 0; p < pts.size() && p < ctl.size(); p++) {
+      const MapPoint& mp = pts[p];
+      const float c = confidence(ctl[p].error);
+      if (mp.bad || (int)mp.obs.size() < kControlMinObs || c <= 0.05f) continue;
+      Mesh::Point q;
+      q.id = (int)p;
+      q.X = mp.X;
+      // The error was measured over the distance at the last keyframe that saw it.
+      q.sigma = std::max(0.001, (double)ctl[p].error) * cv::norm(mp.X - kfs[mp.obs.back().kf].pose.center());
+      q.corner = c >= 0.5f && !ctl[p].views.empty();
+      q.weight = c;
+      const int n = (int)mp.obs.size();
+      q.n = std::min(n, Mesh::kViews);
+      for (int i = 0; i < q.n; i++) q.view[i] = mp.obs[q.n == n ? i : i * (n - 1) / (q.n - 1)].kf;
+      in.points.push_back(q);
+    }
+    mjob.pending = true;
+    mjob.done = false;
+    mjob.at = frameIdx;
+    mjob.renamed.clear();
+    meshWorker.post([this] {
+      mjob.out = Mesh::build(mjob.in);
+      mjob.done = true;
+    });
+  }
+
+  // Takes over a finished rebuild. SFM_MESH_FRAMES (host replays, for repeatable results): exactly
+  // so many frames after its start.
+  void collectMesh() {
+    static const int frames = std::getenv("SFM_MESH_FRAMES") ? std::atoi(std::getenv("SFM_MESH_FRAMES")) : 0;
+    if (!mjob.pending || (frames ? frameIdx < mjob.at + frames : !mjob.done)) return;
+    meshWorker.wait();
+    mjob.pending = false;
+    const Mesh::Output& o = mjob.out;
+    cstat.meshCorners = o.corners;
+    cstat.meshMs = o.ms;
+    cstat.meshBuilds++;
+    static const bool dbg = std::getenv("SFM_CONTROL_DEBUG") != nullptr;
+    if (dbg)
+      std::printf("mesh: frame %d, %zu points, %d corners, %d cells, %d rays, %zu triangles; cells %.0f rays %.0f cut %.0f all %.0f ms\n",
+                  mjob.at, mjob.in.points.size(), o.corners, o.cells, o.rays, o.tris.size(), o.msCells, o.msRays, o.msCut, o.ms);
     {
       std::lock_guard<std::mutex> lk(mapMu);
-      mesh->addKeyframe(seen, {kfs[id].pose, half}, earlier, position());
+      mesh->set(std::move(mjob.out.tris));
+      for (const auto& r : mjob.renamed) mesh->rename(r[0], r[1]);
     }
+    markDirty(true);
   }
 
   // The stored view closest to how the point is seen from P; null when none is within 45 degrees,
@@ -2016,6 +2070,7 @@ struct Scanner::Impl {
     std::sort(p.obs.begin(), p.obs.end(), [](const Obs& a, const Obs& b) { return a.kf < b.kf; });
     q.bad = true;
     mesh->rename(copy, id);
+    if (mjob.pending) mjob.renamed.push_back({copy, id});
     for (Track& t : tracks)
       if (t.mp == copy) {
         t.mp = id;
@@ -2108,7 +2163,7 @@ struct Scanner::Impl {
       if (t >= 0) in[t] = 1;
     for (size_t t = 0; t < in.size(); t++) {
       if (!in[t]) continue;
-      for (int id : mesh->triangles()[t].v) {
+      for (int id : mesh->triangles()[t]) {
         cv::Point2d uv;
         project(K, curPose, pts[id].X, uv);
         meshPx.push_back(captured(cv::Point2f((float)uv.x, (float)uv.y)));
@@ -2127,6 +2182,7 @@ struct Scanner::Impl {
         ctl[tracks[i].mp].lastSeen = frameIdx;
       }
     const double bd = 12 * s;
+    collectMesh();
     const Mesh::Depth front = mesh->depth(curPose, position());
     meshInView(front);
     std::vector<ControlCandidate> due, old;
@@ -3252,8 +3308,8 @@ struct Scanner::Impl {
         }
         snap->numSparse = (int)out->size();
         for (const Mesh::Tri& t : mesh->triangles()) {
-          if (pts[t.v[0]].bad || pts[t.v[1]].bad || pts[t.v[2]].bad) continue;
-          for (int id : t.v) surface->push_back(vertex(pts[id].X, pts[id].bgr[2], pts[id].bgr[1], pts[id].bgr[0]));
+          if (pts[t[0]].bad || pts[t[1]].bad || pts[t[2]].bad) continue;
+          for (int id : t) surface->push_back(vertex(pts[id].X, pts[id].bgr[2], pts[id].bgr[1], pts[id].bgr[0]));
         }
         // Dense: the chunk list. Frozen chunks are shared as they are; an open chunk's visible
         // points (support > 0) are copied, unless the previous snapshot already holds them.
