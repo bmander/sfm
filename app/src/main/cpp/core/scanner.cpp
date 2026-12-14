@@ -466,7 +466,7 @@ struct Scanner::Impl {
   std::vector<cv::Point2f> meshPx;   // this frame's triangles in view
   int ctlHeld = 0;                   // keyframes put off while a drift is being confirmed
   static constexpr int kControlViews = 4, kControlMinObs = 3;
-  static constexpr double kControlApart = 36;  // pixels between control points (640 wide)
+  static constexpr double kControlApart = 21;  // pixels between control points (640 wide)
 
   // Held by processFrame, and by finish() to collect the last back end: the app calls finish()
   // from its UI thread while frames may still be in processFrame on the camera's.
@@ -1695,7 +1695,7 @@ struct Scanner::Impl {
     for (const Track* tp : order) {
       const Track& t = *tp;
       ControlPoint& c = ctl[t.mp];
-      if (c.views.empty() && (confidence(c.error) <= 0.1f || c.surface == ControlPoint::On || taken(t))) continue;
+      if (c.views.empty() && (c.error > 0.12f || c.surface == ControlPoint::On || taken(t))) continue;
       const cv::Vec3d a = pts[t.mp].X - C;
       bool have = false;
       for (const ControlView& v : c.views) {
@@ -1745,6 +1745,10 @@ struct Scanner::Impl {
       const double noise2 = std::max(s * s, e2 / (2 * n - 3));
       ctl[t.mp].error = (float)(std::sqrt(noise2 / w[2]) / cv::norm(mp.X - C));
     }
+  }
+  // The same for display, over a wider range: 20% and worse: 0, 0.1% and better: 1.
+  static float shownConfidence(float error) {
+    return std::min(1.f, std::max(0.f, std::log(0.2f / std::max(1e-6f, error)) / std::log(0.2f / 0.001f)));
   }
   static float confidence(float error) {  // 0.3% and better: 1, 5% and worse: 0, logarithmic between
     return std::min(1.f, std::max(0.f, std::log(0.05f / std::max(1e-6f, error)) / std::log(0.05f / 0.003f)));
@@ -2265,7 +2269,7 @@ struct Scanner::Impl {
     std::vector<ControlCandidate> due, old;
     auto mark = [&](int id, ControlMark::Kind kind, const cv::Point2f& at, const cv::Point2f& found) {
       if (ctl[id].flat) return;  // part of the surface now
-      marks.push_back({kind, captured(at), captured(found), confidence(ctl[id].error)});
+      marks.push_back({kind, captured(at), captured(found), shownConfidence(ctl[id].error)});
     };
     int expected = 0, away = 0;
     std::vector<char> behind(pts.size(), 0);
@@ -2273,7 +2277,7 @@ struct Scanner::Impl {
       ControlPoint& c = ctl[id];
       if (pts[id].bad) continue;
       if (c.views.empty()) {  // a candidate: shown while the surface does not explain it
-        if (followed[id] >= 0 && c.surface != ControlPoint::On && confidence(c.error) > 0.1f) {
+        if (followed[id] >= 0 && c.surface != ControlPoint::On && c.error < 0.2f) {
           const cv::Point2f& p = tracks[followed[id]].px;
           mark((int)id, ControlMark::Candidate, p, p);
         }
@@ -2293,7 +2297,8 @@ struct Scanner::Impl {
       const float zf = front.at(at);
       const bool hidden = zf > 0 && (curPose.R * pts[id].X + curPose.t)[2] > 1.04 * zf;
       behind[id] = hidden;
-      const ControlView* v = controlView((int)id, curPose);
+      // One whose position is hardly known yet is only followed: it says little about the pose.
+      const ControlView* v = confidence(c.error) > 0.1f ? controlView((int)id, curPose) : nullptr;
       if (v && frameIdx - c.lastSeen > 60) old.push_back({(int)id, at, v});
       if (!v) {
         if (!hidden) mark((int)id, ControlMark::Unchecked, at, at);

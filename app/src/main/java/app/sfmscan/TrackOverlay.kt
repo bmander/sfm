@@ -11,11 +11,12 @@ import kotlin.math.hypot
 /**
  * Draws what the scanner knows on top of the camera preview.
  *
- * Every control point that should be in view is a circle ([Native.controlMarks]): large and thin while
- * its position is uncertain, small and thick once it is well known. Green: recognised in this
- * frame where the map puts it, turning red over [BAD_PX] pixels off, with a line from where it was
- * expected. Grey: not recognised in this frame. Small amber dots are candidates: corners
- * the surface does not explain yet. Blue triangles are the opaque surface; points behind it are not drawn.
+ * Every control point that should be in view is a circle ([Native.controlMarks]): large and thin
+ * while its position is uncertain, small and thick once it is well known, and its colour says the
+ * same from red over yellow and green to cyan. Faint: not recognised in this frame. A white line
+ * leads from where the map puts it when that is over [GOOD_PX] pixels off. Small dots are
+ * candidates: corners the surface does not explain yet. Blue triangles are the opaque surface;
+ * points behind it are not drawn.
  *
  * The preview underneath shows the upright camera image scaled to fill this view's width and
  * centred vertically; the features arrive in sensor-image pixels and are mapped the same way.
@@ -31,6 +32,7 @@ class TrackOverlay(context: Context) : View(context) {
     private val edge = Paint().apply { color = 0x9978C8FF.toInt(); strokeWidth = 0.7f * resources.displayMetrics.density; isAntiAlias = true }
     private val pending = Paint().apply { color = 0xFFFFC043.toInt(); isAntiAlias = true }
 
+    private val dot = Paint().apply { isAntiAlias = true }
     private val ring = Paint().apply { style = Paint.Style.STROKE; isAntiAlias = true }
     private val label = Paint().apply {
         color = 0xFFFFFFFF.toInt()
@@ -116,22 +118,22 @@ class TrackOverlay(context: Context) : View(context) {
             val kind = c[j].toInt()
             val fx = vx(c[j + 3], c[j + 4])
             val fy = vy(c[j + 3], c[j + 4])
+            val confidence = c[j + 5]
+            val seen = kind == FOLLOWED || kind == FOUND || kind == CANDIDATE
+            val color = Color.HSVToColor(if (seen) 255 else 90, floatArrayOf(MAX_HUE * confidence, 0.85f, 1f))
             if (kind == CANDIDATE) {
-                canvas.drawCircle(fx, fy, 1.5f * dp, pending)
+                dot.color = color
+                canvas.drawCircle(fx, fy, 1.5f * dp, dot)
                 j += Native.CONTROL_STRIDE
                 continue
             }
-            val confidence = c[j + 5]
-            val radius = (7f - 5f * confidence) * dp
+            val radius = (6f - 4f * confidence) * dp
             ring.strokeWidth = (0.6f + 1.6f * confidence) * dp
-            if (kind == FOLLOWED || kind == FOUND) {
-                val off = hypot(c[j + 3] - c[j + 1], c[j + 4] - c[j + 2])
-                val bad = ((off - GOOD_PX) / (BAD_PX - GOOD_PX)).coerceIn(0f, 1f)
-                ring.color = if (bad == 0f) GOOD else Color.HSVToColor(floatArrayOf(140f * (1f - bad), 0.8f, 1f))
-                if (bad > 0f) canvas.drawLine(vx(c[j + 1], c[j + 2]), vy(c[j + 1], c[j + 2]), fx, fy, ring)
-            } else {
-                ring.color = 0x99B0B0B0.toInt()
+            if (seen && hypot(c[j + 3] - c[j + 1], c[j + 4] - c[j + 2]) > GOOD_PX) {
+                ring.color = Color.WHITE
+                canvas.drawLine(vx(c[j + 1], c[j + 2]), vy(c[j + 1], c[j + 2]), fx, fy, ring)
             }
+            ring.color = color
             canvas.drawCircle(fx, fy, radius, ring)
             j += Native.CONTROL_STRIDE
         }
@@ -146,8 +148,7 @@ class TrackOverlay(context: Context) : View(context) {
         const val CANDIDATE = 4
         const val FOUND = 1
         const val FOLLOWED = 0
-        const val GOOD = 0xFF41E08A.toInt()
         const val GOOD_PX = 2.5f
-        const val BAD_PX = 10f
+        const val MAX_HUE = 190f  // cyan: best known; 0, red: hardly known
     }
 }

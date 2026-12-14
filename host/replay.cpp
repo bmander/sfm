@@ -349,18 +349,24 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
         cv::addWeighted(img, 0.7, fill, 0.3, 0, img);
         for (size_t i = 0; i + 2 < tri.size(); i += 3)
           for (int e = 0; e < 3; e++) cv::line(img, tri[i + e] * 2, tri[i + (e + 1) % 3] * 2, cv::Scalar(255, 200, 120), 1, cv::LINE_AA);
-        // Confidence: large and thin to small and thick. Colour: recognised (green, towards red the
-        // further from where the map puts it) or not (grey).
-        for (const sfm::ControlMark& k : scanner.controlMarks()) {
-          if (k.kind == sfm::ControlMark::Candidate) {
-            cv::circle(img, k.found * 2, 2, cv::Scalar(67, 192, 255), cv::FILLED, cv::LINE_AA);
-            continue;
+        // Confidence: large and thin to small and thick, red over yellow and green to cyan. Faint:
+        // not recognised. A white line from where the map puts it when that is off.
+        const cv::Mat under = img.clone();
+        for (int pass = 0; pass < 2; pass++) {
+          for (const sfm::ControlMark& k : scanner.controlMarks()) {
+            const bool seen = k.kind != sfm::ControlMark::Missed && k.kind != sfm::ControlMark::Unchecked;
+            if (seen != (pass == 1)) continue;
+            cv::Mat c(1, 1, CV_8UC3, cv::Scalar(95 * k.confidence, 215, 255));
+            cv::cvtColor(c, c, cv::COLOR_HSV2BGR);
+            const cv::Scalar color(c.at<cv::Vec3b>(0, 0));
+            if (k.kind == sfm::ControlMark::Candidate) {
+              cv::circle(img, k.found * 2, 2, color, cv::FILLED, cv::LINE_AA);
+              continue;
+            }
+            if (seen && cv::norm(k.found - k.at) > 2.5) cv::line(img, k.at * 2, k.found * 2, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+            cv::circle(img, k.found * 2, cvRound(12 - 8 * k.confidence), color, k.confidence > 0.75 ? 3 : k.confidence > 0.4 ? 2 : 1, cv::LINE_AA);
           }
-          const double off = cv::norm(k.found - k.at), bad = std::clamp((off - 2.5) / 7.5, 0.0, 1.0);
-          const bool seen = k.kind == sfm::ControlMark::Tracked || k.kind == sfm::ControlMark::Found;
-          const cv::Scalar c = seen ? cv::Scalar(0, 255 * std::min(1.0, 2 - 2 * bad), 255 * std::min(1.0, 2 * bad)) : cv::Scalar(170, 170, 170);
-          if (seen && off > 2.5) cv::line(img, k.at * 2, k.found * 2, c, 1, cv::LINE_AA);
-          cv::circle(img, k.found * 2, cvRound(14 - 10 * k.confidence), c, k.confidence > 0.75 ? 3 : k.confidence > 0.4 ? 2 : 1, cv::LINE_AA);
+          if (pass == 0) cv::addWeighted(under, 0.6, img, 0.4, 0, img);
         }
         cv::imwrite(cv::format("%s/draw%05d.jpg", arg.substr(0, comma).c_str(), drawn - 1), img);
       }
