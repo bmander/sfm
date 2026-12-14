@@ -657,6 +657,59 @@ int selfCheck(int argc, char** argv) {
     scenario::run(spec, o);
   }
 
+  // S2.5: the loss guard's state follows a transform of the map. A gentle run blacked out for a
+  // second after reaching Metric; twice in the blackout a candidate pose is judged, the map is
+  // transformed, and the same candidate moved with it is judged again. The rotation check and the
+  // bias measurement must not change. The position check must not change under a rotation (s 1,
+  // 10.7 deg); under a scale change (s 1.05, as in 8) it is only reported: the IMU's prediction is
+  // in metres whatever the map's scale, so a scaled map is no longer consistent with it.
+  std::printf("\n9. Loss guard across a map transform (S2.5)\n");
+  {
+    const std::string exe = argv[0];
+    const size_t slash = exe.find_last_of('/');
+    const std::string cache = (slash == std::string::npos ? std::string(".") : exe.substr(0, slash)) + "/frame-cache";
+    scenario::Spec spec;
+    spec.name = "selfcheck-guard";
+    spec.blackA = 150;
+    spec.blackB = 180;
+    scenario::Options o;
+    o.cacheDir = cache;
+    o.verbose = false;
+    scenario::ensureFrames(spec, cache, false);
+    const cv::Matx33d RT = synth::expSO3(cv::Vec3d(0.1, -0.05, 0.15));
+    const double sT[2] = {1.0, 1.05};
+    const int at[2] = {160, 170};
+    sfm::Scanner::GuardProbe pr[2];
+    bool probed[2] = {false, false};
+    o.afterFrame = [&](sfm::Scanner& sc, int k) {
+      for (int i = 0; i < 2; i++)
+        if (k == at[i] && !probed[i]) probed[i] = sc.testGuardAcrossTransform(sT[i], RT, &pr[i]);
+    };
+    scenario::run(spec, o);
+    char what[300];
+    for (int i = 0; i < 2; i++) {
+      const sfm::Scanner::GuardProbe& p = pr[i];
+      std::snprintf(what, sizeof what, "transform s %.2f, %.1f deg at frame %d, %.2f s into a loss:", sT[i], synth::angleDeg(RT), at[i],
+                    p.lossS);
+      check(probed[i], what);
+      std::snprintf(what, sizeof what, "  rotation innovation %.6f -> %.6f deg (sigma %.4f -> %.4f), bias measurement %.6f -> %.6f rad/s",
+                    p.rotDeg[0], p.rotDeg[1], p.rotSigDeg[0], p.rotSigDeg[1], p.sbg[0], p.sbg[1]);
+      check(probed[i] && p.rotDeg[0] > 2 && std::abs(p.rotDeg[1] - p.rotDeg[0]) < 1e-6 &&
+                std::abs(p.rotSigDeg[1] - p.rotSigDeg[0]) < 1e-9 && p.sbg[0] > 0 && std::abs(p.sbg[1] - p.sbg[0]) < 1e-9,
+            what);
+      if (sT[i] != 1) {  // reported, not checked
+        std::printf("  info position innovation %.4f -> %.4f cm, sigma %.4f -> %.4f cm (a scale change)\n", p.posCm[0], p.posCm[1],
+                    p.posSigCm[0], p.posSigCm[1]);
+        continue;
+      }
+      std::snprintf(what, sizeof what, "  position innovation %.6f -> %.6f cm, sigma %.6f -> %.6f cm", p.posCm[0], p.posCm[1],
+                    p.posSigCm[0], p.posSigCm[1]);
+      check(probed[i] && p.posCm[0] > 1 && std::abs(p.posCm[1] - p.posCm[0]) <= 1e-6 * p.posCm[0] &&
+                std::abs(p.posSigCm[1] - p.posSigCm[0]) <= 1e-6 * p.posSigCm[0],
+            what);
+    }
+  }
+
   std::printf("\nS4a revisit detector (core/revisit.hpp) on a hand-built map\n");
   {
     // 60 keyframes along x looking at a wall of points 2 m ahead: 0-29 go out, 30-59 come back

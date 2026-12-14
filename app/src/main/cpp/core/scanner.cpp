@@ -23,6 +23,7 @@
 #include "dense.hpp"
 #include "imu_log.hpp"
 #include "mapper.hpp"
+#include "reloc.hpp"  // S2.5
 
 #include <random>
 #include "vi_ba.hpp"
@@ -213,6 +214,7 @@ struct Scanner::Impl {
     std::vector<int> mps;
     cv::Mat small;  // 160x120 float, for the global shift
     double mean = 0;  // mean grey level
+    Pose pose;        // the keyframe's pose when taken (S2.5: its depth range)
   };
   std::deque<RelocTarget> reloc;
   static constexpr size_t kRelocTargets = 8;
@@ -225,6 +227,15 @@ struct Scanner::Impl {
 
   // ---- inertial, tracking thread only; null without an IMU (see vio.hpp) ----
   std::unique_ptr<Vio> vio;
+  // S2.5 whole-map relocalisation (reloc.hpp); null without an IMU or with SFM_NO_GLOBAL_RELOC.
+  // After vio: destroyed first.
+  std::unique_ptr<RelocDriver> greloc;
+  std::unique_ptr<LossGuard> guard;  // dead reckoning across a loss, for both relocalisations (S2.5)
+  int pnpN = 0, pnpInliers = 0;  // the last estimatePose's mapped tracks and RANSAC inliers
+  // Set by the first whole-map relocalisation: from then on the window's bundle adjustment also
+  // takes every older observation of its points, from keyframes held fixed, so a window that
+  // re-observes an old part of the map is held by it (otherwise nothing fixes its gauge).
+  bool relocAnchors = false;
   // S4a: the scan's whole raw IMU record (imu_log.hpp), kept only with the mapper on (or for
   // the host's SFM_IMULOG_CHECK, which compares it with Vio's links at finish()).
   std::unique_ptr<ImuLog> imuLog;
@@ -431,6 +442,11 @@ struct Scanner::Impl {
     empty->points = std::make_shared<std::vector<Vertex>>();
     current = empty;
     if (cfg.imu.enabled) vio.reset(new Vio(cfg.imu));
+    if (vio) guard.reset(new LossGuard(vio.get(), cfg.imu.gyroNoise, cfg.imu.gyroBiasWalk));  // S2.5
+    if (vio && !std::getenv("SFM_NO_GLOBAL_RELOC")) {
+      greloc.reset(new RelocDriver(K, size, cfg, undistValid, vio.get()));  // S2.5
+      greloc->setGuard(guard.get());
+    }
     // SFM_MAPPER=1 (host) turns the mapper on as Config::mapper.enabled does.
     mapr.enabled = vio && (cfg.mapper.enabled || std::getenv("SFM_MAPPER") != nullptr);
     if (mapr.enabled && std::getenv("SFM_MAPPER_FUZZ")) {
@@ -788,6 +804,7 @@ struct Scanner::Impl {
     refColor.release();
     detect(gray, 1);
     rememberKeyframe(gray, pyr);
+    if (greloc) greloc->addKeyframe(1, frameT, gray, reloc.back().pts, reloc.back().mps);  // S2.5
     markDirty(true);
     enqueueDense(1);
     return true;
@@ -838,6 +855,8 @@ struct Scanner::Impl {
     } catch (const cv::Exception&) {
       ok = false;
     }
+    pnpN = n;  // S2.5 (probation)
+    pnpInliers = ok ? (int)inl.size() : 0;
     static const bool dbg = std::getenv("SFM_TRACK_DEBUG") != nullptr;
     if (!ok || (int)inl.size() < std::max(12, (int)(0.3 * n))) {
       if (dbg && state == State::Tracking) {
@@ -1004,6 +1023,23 @@ struct Scanner::Impl {
   // SFM_BACKEND_FRAMES overrides the delay for diagnosis (0: collected at once, as before).
   static constexpr int kBackendFrames = 4;
 
+  // S2.5: once relocAnchors is set, the (at most 16) keyframes older than `oldest` that observe the
+  // most of the window's points; the window's bundle adjustment holds them fixed.
+  std::vector<char> relocAnchorKfs(const std::vector<int>& ids, int oldest) const {
+    std::vector<char> ok(kfs.size(), 0);
+    if (!relocAnchors) return ok;
+    std::vector<int> cnt(kfs.size(), 0);
+    for (int id : ids)
+      for (const Obs& o : pts[id].obs)
+        if (o.kf < oldest) cnt[o.kf]++;
+    std::vector<int> order;
+    for (int k = 0; k < oldest && k < (int)kfs.size(); k++)
+      if (cnt[k] > 0) order.push_back(k);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+    for (size_t i = 0; i < order.size() && i < 16; i++) ok[order[i]] = 1;
+    return ok;
+  }
+
   // Fills be.p with the bundle adjustment of the last cfg.baWindow keyframes and the points they
   // see; older keyframes that see those points hold the gauge. False if there is nothing to do.
   bool buildBA() {
@@ -1027,12 +1063,14 @@ struct Scanner::Impl {
       }
       return camOf[kf];
     };
+    const std::vector<char> anchor = relocAnchorKfs(be.ids, be.oldest);  // S2.5
     for (size_t j = 0; j < be.ids.size(); j++) {
       const MapPoint& mp = pts[be.ids[j]];
       p.pts.push_back(mp.X);
       for (const Obs& o : mp.obs)
-        if (o.kf >= be.oldest) p.obs.push_back({cam(o.kf), (int)j, cv::Point2d(o.px)});
+        if (o.kf >= be.oldest || anchor[o.kf]) p.obs.push_back({cam(o.kf), (int)j, cv::Point2d(o.px)});
     }
+    if (relocAnchors && greloc) greloc->logWindow(be.kf, (int)p.cams.size(), (int)std::count(anchor.begin(), anchor.end(), 1), (int)p.obs.size());
     return true;
   }
 
@@ -1069,9 +1107,10 @@ struct Scanner::Impl {
     const std::vector<int>& ids = be.ids;
     const int a0 = be.a0 = w0 > 0 && V.linkValid(w0 - 1) && V.kf[w0 - 1].hasState ? w0 - 1 : w0;
     std::vector<char> seen(n, 0);
+    const std::vector<char> anchor = relocAnchorKfs(ids, oldest);  // S2.5
     for (int id : ids)
       for (const Obs& o : pts[id].obs)
-        if (o.kf >= oldest) seen[o.kf] = 1;
+        if (o.kf >= oldest || anchor[o.kf]) seen[o.kf] = 1;
 
     ViBAProblem& p = be.vp;
     p = ViBAProblem();
@@ -1084,7 +1123,7 @@ struct Scanner::Impl {
     std::vector<int>& camOf = be.camOf;
     camOf.assign(n, -1);
     be.kfOf.clear();
-    for (int k = std::max(0, oldest); k < a0; k++) {
+    for (int k = relocAnchors ? 0 : std::max(0, oldest); k < a0; k++) {  // S2.5
       if (!seen[k]) continue;
       ViKeyframe f;
       f.t = V.kf[k].t;
@@ -1121,12 +1160,14 @@ struct Scanner::Impl {
       }
     be.td = V.td();
     p.priors.push_back(ViPrior::biases(first, V.kf[a0].bg, V.kf[a0].ba, kGyroBiasPrior, kAccelBiasPrior));
+    const int nAnchor = (int)std::count(anchor.begin(), anchor.end(), 1);  // S2.5
     for (size_t j = 0; j < ids.size(); j++) {
       const MapPoint& mp = pts[ids[j]];
       p.pts.push_back(mp.X);
       for (const Obs& o : mp.obs)
-        if (o.kf >= oldest && camOf[o.kf] >= 0) p.obs.push_back({camOf[o.kf], (int)j, cv::Point2d(o.px)});
+        if (camOf[o.kf] >= 0 && (o.kf >= oldest || anchor[o.kf])) p.obs.push_back({camOf[o.kf], (int)j, cv::Point2d(o.px)});
     }
+    if (relocAnchors && greloc) greloc->logWindow(n - 1, (int)p.kfs.size(), nAnchor, (int)p.obs.size());  // S2.5
     return true;
   }
 
@@ -1287,6 +1328,10 @@ struct Scanner::Impl {
     }
     move(curPose);
     move(pred.P);
+    // S2.5: world-frame state of the relocalisations follows (see the audit in reloc.hpp).
+    if (guard) guard->transformWorld(T.R);
+    if (greloc) greloc->transformWorld(T.s, T.R);
+    for (RelocTarget& r : reloc) move(r.pose);
     lastKfCenter = T.s * (T.R * lastKfCenter);
     markDirty(true);
   }
@@ -1382,6 +1427,7 @@ struct Scanner::Impl {
     cv::resize(gray, small, cv::Size(160, 120), 0, 0, cv::INTER_AREA);
     small.convertTo(r.small, CV_32F);
     r.mean = cv::mean(gray)[0];
+    r.pose = curPose;
     // Keyframes taken while tracking was failing (a few dozen mapped corners) are poor targets:
     // one replaces the newest target if that is weak too, so a stretch of them cannot push the
     // good views out (EuRoC V1_01 at 88 s: a fast turn, then four such keyframes, and the
@@ -1438,6 +1484,7 @@ struct Scanner::Impl {
                  tracks.end());
     detect(gray, id);
     rememberKeyframe(gray, pyr);
+    if (greloc) greloc->addKeyframe(id, frameT, gray, reloc.back().pts, reloc.back().mps);  // S2.5
     setLive();
     markDirty(true);
     if (mapr.enabled && !mapr.running && vio && vio->metric() && id - 1 - mapr.lastKs >= kMapperMinNewKfs) {
@@ -1795,6 +1842,17 @@ struct Scanner::Impl {
     prevPose = D.apply(prevPose);
     pred.P = D.apply(pred.P);
     lastKfCenter = D.apply(lastKfCenter);
+    // S2.5: the relocalisations' world-frame state takes the live correction D, as for a
+    // transform: the loss guard's attitudes turn by D.R (a history of the live track, so only its
+    // frame changes); the whole-map relocalisation drops its snapshots, chains and an answer in
+    // flight and moves its probation pose; the targets' poses (used for their depth range) move by D.
+    if (!D.identity) {
+      if (guard) guard->transformWorld(D.R);
+      if (greloc) greloc->transformWorld(D.s, D.R, D.t);
+      for (RelocTarget& rt : reloc) rt.pose = D.apply(rt.pose);
+    } else if (greloc) {
+      greloc->transformWorld(1, cv::Matx33d::eye());  // older keyframes moved: snapshots are stale
+    }
     const Pose& kn1 = kfs[n - 1].pose;
     const cv::Matx33d relR1 = curPose.R * kn1.R.t();
     const cv::Vec3d relT1 = curPose.t - relR1 * kn1.t;
@@ -1822,7 +1880,10 @@ struct Scanner::Impl {
   // the IMU pose projects the points; otherwise (or if that fails) from the global image shift
   // since the keyframe.
   void relocalize(const std::vector<cv::Mat>& pyr, const cv::Mat& gray) {
-    if (reloc.empty()) return;
+    // S2.5 diagnosis: SFM_NO_LOCAL_RELOC turns this re-acquisition off, so the twin scenes test the
+    // whole-map relocalisation alone.
+    static const bool off = std::getenv("SFM_NO_LOCAL_RELOC") != nullptr;
+    if (reloc.empty() || off) return;
     cv::Mat small, smallF;
     cv::resize(gray, small, cv::Size(160, 120), 0, 0, cv::INTER_AREA);
     small.convertTo(smallF, CV_32F);
@@ -1885,6 +1946,7 @@ struct Scanner::Impl {
     }
     static const bool dbg = std::getenv("SFM_RELOC_DEBUG") != nullptr;
     const size_t klt = tracks.size();
+    const Pose before = curPose;
     const bool posed = klt >= 30 && estimatePose();
     if (dbg)
       std::printf("reloc frame %d: target of %zu corners, %zu followed, pose %s (%zu inliers)\n", frameIdx, n, klt,
@@ -1893,11 +1955,214 @@ struct Scanner::Impl {
       tracks.clear();
       return false;
     }
+    // S2.5 review M1: the same acceptance as the whole-map relocalisation before tracking resumes.
+    // SFM_LOCAL_RELOC_UNCHECKED (diagnosis) logs the checks but accepts as before.
+    static const bool unchecked = std::getenv("SFM_LOCAL_RELOC_UNCHECKED") != nullptr;
+    std::string why;
+    const auto c0 = std::chrono::steady_clock::now();
+    const std::string neg = localInlierCoverage(pyr, &T, &why);
+    const double negMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+    std::string dr;
+    if (why.empty() && guard) {
+      const LossGuard::Verdict v = guard->check(frameT, curPose);
+      dr = "; " + guard->describe(v);
+      if (!v.ok) why = v.why;
+    }
+    std::fprintf(stderr, "local reloc frame %d (t %.3f): %zu followed, %zu inliers; %s [%.1f ms]%s; %s%s\n", frameIdx, frameT,
+                 klt, tracks.size(), neg.c_str(), negMs, dr.c_str(), why.empty() ? "accepted" : "rejected: ", why.c_str());
+    if (!why.empty() && !unchecked) {
+      tracks.clear();
+      curPose = before;
+      return false;
+    }
     state = State::Tracking;
     framesSinceKf = 0;
     mapr.relocSinceApply = true;  // the mapper's result gate is wide until the next applied pass
     onTracked();
     return true;
+  }
+
+  // S2.5 review M1a for the local path: an inlier-coverage test, not independent negative
+  // evidence. The points of every recent target keyframe (RelocTarget, each point once, newest
+  // target first) that should be in view at the solved pose (in front, inside the searched part of
+  // the image, depth within that target's own range) are predicted; the pose's inliers count as
+  // found, and the rest are searched for by KLT from their target, started at their projections
+  // (found when it converges within 4 s px of that, both ways). That search finds almost none of
+  // them, on twins and on genuine re-acquisitions alike, so the counts are in effect the inliers'
+  // coverage of what the recent targets saw; a quadrant the inliers leave empty while the others
+  // are full is refused by negativeEvidence's test. The independent defences on this path are the
+  // LossGuard's rotation and position gates. Sets *why to "inlier coverage" when it refuses;
+  // returns the counts and verdicts, with and without the inliers. With SFM_RELOC_DEBUG it also
+  // searches the inliers themselves from the targets that hold them (a control for the search)
+  // and logs why the others were not found.
+  std::string localInlierCoverage(const std::vector<cv::Mat>& pyr, const RelocTarget* solvedFrom, std::string* why) {
+    static const bool dbg = std::getenv("SFM_RELOC_DEBUG") != nullptr;
+    std::vector<char> inl(pts.size(), 0), seen(pts.size(), 0);
+    for (const Track& t : tracks)
+      if (t.mp >= 0) inl[t.mp] = 1;
+    int nq[4] = {0, 0, 0, 0}, fq[4] = {0, 0, 0, 0}, nx[4] = {0, 0, 0, 0}, fx[4] = {0, 0, 0, 0};
+    // Diagnosis: [0] inliers (control), [1] others from the solved target, [2] others from other targets.
+    int dN[3] = {0, 0, 0}, dF[3] = {0, 0, 0}, dSt[3] = {0, 0, 0}, dFb[3] = {0, 0, 0}, dFar[3] = {0, 0, 0};
+    std::vector<double> farPx;
+    const double bd = 12 * s, fb = cfg.fbThreshold * s;
+    const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
+    int searched = 0;
+    for (int ti = (int)reloc.size() - 1; ti >= 0; ti--) {
+      const RelocTarget& T = reloc[ti];
+      std::vector<double> z;
+      for (int mp : T.mps)
+        if (!pts[mp].bad) {
+          const double zz = T.pose.apply(pts[mp].X)[2];
+          if (zz > 0) z.push_back(zz);
+        }
+      if (z.size() < 10) continue;
+      std::sort(z.begin(), z.end());
+      const double zlo = 0.8 * z[z.size() / 20], zhi = 1.25 * z[z.size() - 1 - z.size() / 20];
+      std::vector<cv::Point2f> from, to;
+      std::vector<int> qd, kind;
+      for (size_t i = 0; i < T.mps.size(); i++) {
+        const int mp = T.mps[i];
+        if (pts[mp].bad || seen[mp]) continue;
+        const cv::Vec3d Xc = curPose.apply(pts[mp].X);
+        if (Xc[2] < zlo || Xc[2] > zhi) continue;
+        cv::Point2d uv;
+        if (!project(K, curPose, pts[mp].X, uv) || uv.x < bd || uv.y < bd || uv.x >= size.width - bd ||
+            uv.y >= size.height - bd)
+          continue;
+        if (!undistValid.empty() && !undistValid.at<uchar>((int)uv.y, (int)uv.x)) continue;
+        seen[mp] = 1;
+        const int q = (uv.x >= 0.5 * size.width) + 2 * (uv.y >= 0.5 * size.height);
+        nq[q]++;
+        if (inl[mp]) {
+          fq[q]++;
+          if (!dbg) continue;
+        }
+        from.push_back(T.pts[i]);
+        to.push_back(cv::Point2f((float)uv.x, (float)uv.y));
+        qd.push_back(q);
+        kind.push_back(inl[mp] ? 0 : &T == solvedFrom ? 1 : 2);
+      }
+      if (from.empty()) continue;
+      std::vector<cv::Point2f> cur(to), back(from);
+      std::vector<uchar> st, st2;
+      std::vector<float> err;
+      cv::calcOpticalFlowPyrLK(T.pyr, pyr, from, cur, st, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      cv::calcOpticalFlowPyrLK(pyr, T.pyr, cur, back, st2, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      for (size_t i = 0; i < from.size(); i++) {
+        const bool ok = st[i] && st2[i], fbOk = ok && cv::norm(back[i] - from[i]) <= fb;
+        const double d = cv::norm(cur[i] - to[i]);
+        const bool f = fbOk && d <= 4 * s;
+        const int k = kind[i];
+        dN[k]++;
+        dF[k] += f;
+        dSt[k] += !ok;
+        dFb[k] += ok && !fbOk;
+        dFar[k] += fbOk && !f;
+        if (k == 2 && fbOk && !f) farPx.push_back(d);
+        if (k == 0) continue;
+        searched++;
+        fq[qd[i]] += f;
+        nx[qd[i]]++;
+        fx[qd[i]] += f;
+      }
+    }
+    const NegVerdict v = negativeEvidence(nq, fq), vx = negativeEvidence(nx, fx);
+    if (v.available && v.log10P < kNegMaxLog10P && !noNegativeEvidence()) *why = "inlier coverage";
+    if (dbg) {
+      std::sort(farPx.begin(), farPx.end());
+      std::fprintf(stderr,
+                   "local coverage detail frame %d: searched/found (KLT failed, fb failed, converged > 4 s px) for inliers "
+                   "%d/%d (%d %d %d), solved target's others %d/%d (%d %d %d), other targets' others %d/%d (%d %d %d, "
+                   "median miss %.1f px)\n",
+                   frameIdx, dN[0], dF[0], dSt[0], dFb[0], dFar[0], dN[1], dF[1], dSt[1], dFb[1], dFar[1], dN[2], dF[2],
+                   dSt[2], dFb[2], dFar[2], farPx.empty() ? -1.0 : farPx[farPx.size() / 2]);
+    }
+    char b[360];
+    std::snprintf(b, sizeof b,
+                  "inlier coverage over %zu targets, %d searched; found %d/%d %d/%d %d/%d %d/%d (%s), without inliers %d/%d "
+                  "%d/%d %d/%d %d/%d (%s)",
+                  reloc.size(), searched, fq[0], nq[0], fq[1], nq[1], fq[2], nq[2], fq[3], nq[3], describe(v).c_str(), fx[0],
+                  nx[0], fx[1], nx[1], fx[2], nx[2], fx[3], nx[3], describe(vx).c_str());
+    return b;
+  }
+
+  // S2.5: whole-map relocalisation (reloc.hpp), once per frame after the state machine. Posts and
+  // collects queries; installs a confirmed pose the way relocalizeFrom does, on probation.
+  void globalReloc(const FrameInput& in, const cv::Mat& gray, const std::vector<cv::Mat>& pyr) {
+    RelocDriver::Frame f;
+    f.idx = frameIdx;
+    f.t = frameT;
+    f.state = state;
+    f.metric = vio->metric();
+    f.canPost = !be.pending;
+    f.pose = curPose;
+    f.up = in.up;
+    auto makeMap = [&] {
+      auto m = std::make_shared<RelocMap>();
+      m->up = up;  // the map's world up (S2.5 review M2)
+      m->X.resize(pts.size());
+      m->bad.resize(pts.size());
+      for (size_t i = 0; i < pts.size(); i++) {
+        m->X[i] = pts[i].X;
+        m->bad[i] = pts[i].bad;
+      }
+      m->obsStart.assign(pts.size() + 1, 0);
+      for (size_t i = 0; i < pts.size(); i++) m->obsStart[i + 1] = m->obsStart[i] + (uint32_t)pts[i].obs.size();
+      m->obs.reserve(m->obsStart.back());
+      for (const MapPoint& mp : pts)
+        for (const Obs& o : mp.obs) m->obs.push_back({o.kf, o.px.x, o.px.y});
+      for (size_t k = 0; k < kfs.size(); k++) {
+        m->kfPose.push_back(kfs[k].pose);
+        m->kfTime.push_back(k < vio->kf.size() ? vio->kf[k].t : -1);
+      }
+      return m;
+    };
+    RelocDriver::Accept a;
+    if (!greloc->step(f, gray, pyr, makeMap, &a)) return;
+    // Follow the matches from the query frame into this one, starting where the query pose turned
+    // by the gyro puts their points.
+    Pose guess = a.P;
+    cv::Matx33d R;
+    if (frameT > a.t && vio->cameraRotation(a.t, frameT, &R)) {
+      const cv::Vec3d C = guess.center();
+      guess.R = R * guess.R;
+      guess.t = -(guess.R * C);
+    }
+    const size_t n = a.ids.size();
+    std::vector<cv::Point2f> cur(a.px), back(a.px);
+    for (size_t i = 0; i < n; i++) {
+      cv::Point2d uv;
+      if (project(K, guess, pts[a.ids[i]].X, uv)) cur[i] = cv::Point2f((float)uv.x, (float)uv.y);
+    }
+    std::vector<uchar> st, st2;
+    std::vector<float> err;
+    const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01);
+    if (n > 0) {
+      cv::calcOpticalFlowPyrLK(a.pyr, pyr, a.px, cur, st, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      cv::calcOpticalFlowPyrLK(pyr, a.pyr, cur, back, st2, err, kltWin, cfg.kltLevels, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+    }
+    tracks.clear();
+    for (size_t i = 0; i < n; i++) {
+      if (!st[i] || !st2[i] || cv::norm(back[i] - a.px[i]) > cfg.fbThreshold * s || !inside(cur[i])) continue;
+      if (pts[a.ids[i]].bad) continue;
+      Track t;
+      t.px = t.kfPx = cur[i];
+      t.mp = a.ids[i];
+      tracks.push_back(std::move(t));
+    }
+    const size_t followed = tracks.size();
+    const bool posed = followed >= 30 && estimatePose();  // still Lost: minimal solves from nothing
+    if (!posed || tracks.size() < 25) {
+      greloc->installFailed(frameIdx, followed, posed ? tracks.size() : 0);
+      tracks.clear();
+      return;
+    }
+    state = State::Tracking;
+    framesSinceKf = 0;
+    vio->dropAnchor();  // stale; re-anchored when probation passes
+    setLive();
+    relocAnchors = true;
+    greloc->startProbation(frameIdx, frameT, curPose, tracks.size());
   }
 
   // ------------------------------------------------------------------ dense worker
@@ -2393,6 +2658,18 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
       m.trackKLT(kltPyr);
       const bool tracked = m.estimatePose();
       if (m.vio) m.scorePredictors(tracked);
+      if (m.greloc && m.greloc->inProbation()) {  // S2.5: no coasting, keyframes or IMU anchor yet
+        const int v = m.greloc->probationFrame(m.frameIdx, tracked, m.mappedCount(), m.pnpN, m.pnpInliers, m.frameT, m.curPose);
+        if (v < 0) {
+          m.tracks.clear();
+          m.state = State::Lost;
+        } else if (v == 0) {
+          m.setLive();
+        } else {
+          m.onTracked();
+        }
+        break;
+      }
       if (!tracked) {
         m.tracks.clear();
         m.state = m.startCoasting() ? State::Coasting : State::Lost;
@@ -2413,6 +2690,12 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
     case State::Finished:
       break;
   }
+  if (m.guard) {  // S2.5
+    const bool healthy = m.mappedCount() >= RelocDriver::kProbationMapped && m.pnpN > 0 &&
+                         m.pnpInliers >= RelocDriver::kProbationRatio * m.pnpN;
+    m.guard->endFrame(m.frameT, m.state == State::Tracking, m.curPose, healthy);
+  }
+  if (m.greloc) m.globalReloc(in, gray, pyr);  // S2.5
   m.prevPyr = std::move(pyr);
   m.prevTracked = m.state == State::Tracking;
   m.prevPose = m.curPose;
@@ -2660,6 +2943,37 @@ void Scanner::testTransform(double s, const cv::Matx33d& R) {
     d->transformMap(T);
   }
   waitIdle();
+}
+
+bool Scanner::testGuardAcrossTransform(double s, const cv::Matx33d& R, GuardProbe* out) {
+  if (!d->vio || !d->guard) return false;
+  {
+    std::lock_guard<std::mutex> lk(d->trackMu);
+    if (!d->guard->inLoss() || d->frameT < 0) return false;
+    const double a = 3 * CV_PI / 180;
+    Pose P = d->curPose;
+    P.R = cv::Matx33d(1, 0, 0, 0, std::cos(a), -std::sin(a), 0, std::sin(a), std::cos(a)) * P.R;
+    P.t += cv::Vec3d(0.05, 0, 0);
+    auto judge = [&](int i) {
+      const LossGuard::Verdict v = d->guard->check(d->frameT, P);
+      out->lossS = v.lossS;
+      out->rotDeg[i] = v.rotDeg;
+      out->rotSigDeg[i] = v.rotSigDeg;
+      out->posCm[i] = v.posCm;
+      out->posSigCm[i] = v.posSigCm;
+      out->sbg[i] = d->guard->remeasureBias();
+    };
+    judge(0);
+    Vio::Transform T;
+    T.s = s;
+    T.R = R;
+    d->transformMap(T);
+    P.R = P.R * R.t();
+    P.t *= s;
+    judge(1);
+  }
+  waitIdle();
+  return true;
 }
 
 bool Scanner::testMapperApply(double s, const cv::Matx33d& R, const cv::Vec3d& t,

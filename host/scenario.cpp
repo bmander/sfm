@@ -281,7 +281,8 @@ const synth::Scene& sceneFor(int id) {
   static const synth::Scene room = synth::makeRoomScene(synth::kRoom, 7);
   static const synth::Scene blank = synth::makeRoomScene(synth::kRoomBlank, 7);
   static const synth::Scene trap = synth::makeRoomScene(synth::kRoomTrap, 7);
-  return id == synth::kRoomBlank ? blank : id == synth::kRoomTrap ? trap : room;
+  static const synth::Scene twin = synth::makeRoomScene(synth::kRoomTwin, 7);
+  return id == synth::kRoomBlank ? blank : id == synth::kRoomTrap ? trap : id == synth::kRoomTwin ? twin : room;
 }
 
 sfm::Intrinsics intrinsics(int width) {
@@ -485,6 +486,7 @@ Result run(const Spec& s, const Options& o) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     trackMs += ms;
     r.worstMs = std::max(r.worstMs, ms);
+    if (o.afterFrame) o.afterFrame(scanner, k);
     fps[k] = scanner.framePose();
     if (fps[k].frame != k) r.framePoseMismatch++;
     sfm::Status st = scanner.status();

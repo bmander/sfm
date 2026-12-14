@@ -120,6 +120,19 @@ class Vio {
   // position uncertainty of the prediction, metres.
   bool predict(double t, Pose* P, double* posSigma = nullptr) const;
 
+  // ---- whole-map relocalisation (reloc.hpp) ----
+  // IMU deltas between camera times t0 < t1 at the current bias estimates.
+  bool preintegrate(double t0, double t1, ImuPreintegration* p) const;
+  // Up (against gravity) in camera coordinates at camera time t: the specific force over the
+  // preceding `window` seconds, each sample carried into the frame at t by the gyro, accelerometer
+  // bias removed, averaged. *forceErr: how far the mean force's magnitude is from g (m/s^2), large
+  // when the hand accelerated on average over the window.
+  bool upInCamera(double t, double window, cv::Vec3d* up, double* forceErr) const;
+  // After a relocalisation, restarts propagation from two tracked frames (camera times t0 < t1,
+  // map coordinates): the velocity at t1 from their positions and the IMU between them (as the
+  // visual velocity update does), biases from the newest keyframe. Metric only.
+  bool reanchor(double t0, const Pose& P0, double t1, const Pose& P1);
+
   // ---- keyframes ----
   std::vector<Keyframe> kf;
   // Limits a keyframe link is integrated with (completeLinks): the newest sample may be held

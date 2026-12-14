@@ -31,6 +31,12 @@ enum class Profile {
   BlankFar,     // corner A 20 s, far side 60 s, 10 s at panel P2, then back to A (120 s)
   Trap,         // station 1 for 18 s, 10 s at panel P1, then station 2 (its identical twin), 55 s
   TrapBlinds,   // as Trap, but after the blank leg the camera faces station 2's blinds alone
+  // kRoomTwin scene (S2.5 review M1); each maps one station of the x = -2 mural for 24 s, then the
+  // camera crosses to the turned station during a blackout (the suite entry sets the frames) and
+  // stays there 18 s.
+  Trap3Q,       // station T3 (x = -1, y = 0), whose view has the panel in one quadrant; 10 s crossing
+  TwinShort,    // station T2 (x = -1, y = -1.5), mural alone; 2 s crossing
+  TwinLong,     // as TwinShort, 6 s crossing
 };
 // True for the room-scale profiles above.
 bool roomProfile(Profile p);

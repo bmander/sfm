@@ -35,8 +35,14 @@ Scene makeScene(unsigned seed);
 //  kRoomTrap:  for false relocalisation: two identical stations, each a rug, a box and a
 //              blinds panel (periodic stripes) on the wall behind, the second the first turned
 //              180 degrees about the room's vertical axis, with identical textures; plus P1.
-// Scene ids 1-3 (0 is makeScene's desk scene).
-enum RoomVariant { kRoom = 1, kRoomBlank = 2, kRoomTrap = 3 };
+//  kRoomTwin:  for false relocalisation by a twin that fills the view (S2.5 review M1): the two
+//              x walls carry one mural, the x = +2 one turned 180 degrees about the vertical axis,
+//              so a camera at turned(P) = (-x, -y, z) sees what it sees at P; no sofa, shelf or
+//              cabinet; one panel of its own texture 15 cm in front of the x = -2 mural (y in
+//              [-0.55, -0.02], z in [0.5, 1.22]) that the twin wall lacks; two boxes in front of the
+//              x = -2 mural near y = -1.5, and their 180-degree twins near y = +1.5.
+// Scene ids 1-4 (0 is makeScene's desk scene).
+enum RoomVariant { kRoom = 1, kRoomBlank = 2, kRoomTrap = 3, kRoomTwin = 4 };
 Scene makeRoomScene(int variant, unsigned seed);
 
 // Camera for frame k of n. Orbits the origin at 0.8 m, with a little hand shake. `portrait`

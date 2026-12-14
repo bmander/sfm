@@ -249,6 +249,11 @@ struct Config {
   // feature detection. Everything the scanner outputs (poses, points, keyframe colours, dense
   // depth) then refers to that pinhole image, not to the frames as given.
   double distortion[5] = {0, 0, 0, 0, 0};
+  // Whole-map relocalisation (with an IMU, once Metric, while Lost) runs on a worker thread. true:
+  // its answer is collected a fixed number of frames after the query, waiting if need be, so a
+  // replay is reproducible (host). false: collected at the first frame after it is ready; the
+  // tracking thread never waits (app).
+  bool relocWait = true;
   // Rolling-shutter readout: seconds from the first row to the last (the frame's timestamp is at
   // mid-readout); 0: global shutter or unknown. Used only by S4a's mapper (Config::mapper); the
   // app's camera code sets it per session (SENSOR_ROLLING_SHUTTER_SKEW).
@@ -326,6 +331,15 @@ class Scanner {
   // a transform does to snapshots. Needs an IMU; call after finish() and waitIdle(). Returns once
   // the new snapshot is published.
   void testTransform(double s, const cv::Matx33d& R);
+  // selfcheck (S2.5): while tracking is lost, judges a candidate pose (this frame's pose turned by
+  // 3 deg and moved 5 cm) with the loss guard, applies testTransform's transform, and judges the
+  // same candidate moved with the map. False when there is no loss in progress.
+  struct GuardProbe {
+    double lossS = -1;
+    double rotDeg[2] = {-1, -1}, rotSigDeg[2] = {-1, -1}, posCm[2] = {-1, -1}, posSigCm[2] = {-1, -1};
+    double sbg[2] = {-1, -1};  // the loss's bias measurement, from the history before and after
+  };
+  bool testGuardAcrossTransform(double s, const cv::Matx33d& R, GuardProbe* out);
   // TEST ONLY (host selfcheck): applies a global mapper result that is the map up to the
   // keyframe before the newest moved by X' = s R X + t, through the mapper's own apply (as
   // applyMapperResult and the scanner do it, without a solve or the result gate). `inFlight`:
