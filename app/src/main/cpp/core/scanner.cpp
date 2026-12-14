@@ -3952,10 +3952,17 @@ bool Scanner::savePly(const std::string& path) const {
   std::shared_ptr<const Snapshot> snap = snapshot();
   std::ofstream f(path, std::ios::binary);
   if (!f) return false;
-  const std::vector<Vertex> v = worldPoints(*snap);
+  std::vector<Vertex> v = worldPoints(*snap);
+  // Without dense points: the surface's triangles, after the points.
+  const size_t points = v.size();
+  if (snap->dense.empty() && snap->mesh)
+    for (const MeshVertex& m : *snap->mesh) v.push_back({m.x, m.y, m.z, m.r, m.g, m.b, 255});
+  const size_t faces = (v.size() - points) / 3;
   f << "ply\nformat binary_little_endian 1.0\nelement vertex " << v.size()
     << "\nproperty float x\nproperty float y\nproperty float z\n"
-       "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+       "property uchar red\nproperty uchar green\nproperty uchar blue\n";
+  if (faces) f << "element face " << faces << "\nproperty list uchar int vertex_indices\n";
+  f << "end_header\n";
   std::vector<char> buf(v.size() * 15);
   char* o = buf.data();
   for (const Vertex& p : v) {
@@ -3966,6 +3973,11 @@ bool Scanner::savePly(const std::string& path) const {
     o += 15;
   }
   f.write(buf.data(), (std::streamsize)buf.size());
+  for (size_t t = 0; t < faces; t++) {
+    const int32_t i = (int32_t)(points + 3 * t), id[3] = {i, i + 1, i + 2};
+    f.put(3);
+    f.write((const char*)id, sizeof id);
+  }
   return (bool)f;
 }
 

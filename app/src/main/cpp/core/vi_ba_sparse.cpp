@@ -1,5 +1,6 @@
 #include "vi_ba_sparse.hpp"
 
+#include <Eigen/Cholesky>
 #include <Eigen/SparseCholesky>
 
 #include <algorithm>
@@ -188,6 +189,110 @@ double& viBASparseStopGain() {
   static double g = 1e-5;
   return g;
 }
+
+// Cholesky of the reduced camera system. The velocities and biases are a chain (each block touches
+// only its neighbours' and their poses), so they are eliminated sparsely; what is left, the
+// poses, is factorised as a dense matrix: once a scan has circled back nearly every pose shares
+// points with every other, and a sparse factorisation of that is a dense one done an entry at a time
+// (an iteration at 300 keyframes: 3.4 s that way, 0.4 s this way, on the Mac).
+class ChainDenseLLT {
+ public:
+  // n unknowns, of which the chain's blocks of `size` start at `blocks`, in chain order. Every other
+  // block is eliminated first, then every other one of the rest, and so on, so that each brings in
+  // few poses. The pattern must not change between compute()s.
+  ChainDenseLLT(int n, const std::vector<int>& blocks, int size) : chain_(n, 0), at_(n) {
+    for (size_t step = 1; step <= blocks.size(); step *= 2)
+      for (size_t i = step - 1; i < blocks.size(); i += 2 * step)
+        for (int a = 0; a < size; a++) {
+          chain_[blocks[i] + a] = 1;
+          at_[blocks[i] + a] = n1_++;
+        }
+    for (int i = 0; i < n; i++)
+      if (!chain_[i]) at_[i] = n2_++;
+  }
+  // A: lower triangle.
+  bool compute(const Eigen::SparseMatrix<double>& A) {
+    typedef Eigen::Triplet<double> T;
+    std::vector<T> t11, t12;
+    S_.setZero(n2_, n2_);
+    for (int c = 0; c < A.outerSize(); c++)
+      for (Eigen::SparseMatrix<double>::InnerIterator it(A, c); it; ++it) {
+        const int r = (int)it.row(), a = at_[r], b = at_[c];
+        if (chain_[r] && chain_[c]) t11.emplace_back(std::max(a, b), std::min(a, b), it.value());
+        else if (chain_[r]) t12.emplace_back(a, b, it.value());
+        else if (chain_[c]) t12.emplace_back(b, a, it.value());
+        else S_(std::max(a, b), std::min(a, b)) += it.value();
+      }
+    if (n1_ > 0) {
+      Eigen::SparseMatrix<double> A11(n1_, n1_), A12(n1_, n2_);
+      A11.setFromTriplets(t11.begin(), t11.end());
+      A12.setFromTriplets(t12.begin(), t12.end());
+      if (!analysed_) l_.analyzePattern(A11);
+      analysed_ = true;
+      l_.factorize(A11);
+      if (l_.info() != Eigen::Success) return false;
+      // W = L^-1 A12, column by column (Eigen's sparse right-hand side solve reallocates for
+      // every entry).
+      const auto& L = l_.matrixL().nestedExpression();
+      Eigen::VectorXd y = Eigen::VectorXd::Zero(n1_);
+      t12.clear();
+      for (int c = 0; c < n2_; c++) {
+        int first = n1_;
+        for (Eigen::SparseMatrix<double>::InnerIterator it(A12, c); it; ++it) {
+          y[it.row()] = it.value();
+          first = std::min(first, (int)it.row());
+        }
+        for (int i = first; i < n1_; i++) {
+          if (y[i] == 0) continue;
+          int q = L.outerIndexPtr()[i];  // the diagonal is stored first
+          const int end = L.outerIndexPtr()[i + 1];
+          const double v = y[i] / L.valuePtr()[q];
+          for (q++; q < end; q++) y[L.innerIndexPtr()[q]] -= v * L.valuePtr()[q];
+          t12.emplace_back(i, c, v);
+          y[i] = 0;
+        }
+      }
+      W_.resize(n1_, n2_);
+      W_.setFromTriplets(t12.begin(), t12.end());
+      std::vector<std::pair<int, double>> row;
+      for (int r = 0; r < W_.outerSize(); r++) {
+        row.clear();
+        for (decltype(W_)::InnerIterator it(W_, r); it; ++it) row.push_back({(int)it.col(), it.value()});
+        for (size_t a = 0; a < row.size(); a++) {
+          double* col = &S_(0, row[a].first);
+          for (size_t b = a; b < row.size(); b++) col[row[b].first] -= row[a].second * row[b].second;
+        }
+      }
+    }
+    d_.compute(S_);
+    return d_.info() == Eigen::Success;
+  }
+  Eigen::VectorXd solve(const Eigen::VectorXd& b) const {
+    Eigen::VectorXd b1(n1_), b2(n2_), x(b.size());
+    for (int i = 0; i < b.size(); i++) (chain_[i] ? b1 : b2)[at_[i]] = b[i];
+    if (n1_ > 0) {
+      l_.matrixL().solveInPlace(b1);
+      b2 -= W_.transpose() * b1;
+    }
+    b2 = d_.solve(b2);
+    if (n1_ > 0) {
+      b1 -= W_ * b2;
+      l_.matrixU().solveInPlace(b1);
+    }
+    for (int i = 0; i < b.size(); i++) x[i] = (chain_[i] ? b1 : b2)[at_[i]];
+    return x;
+  }
+
+ private:
+  std::vector<char> chain_;
+  std::vector<int> at_;  // index within its part
+  int n1_ = 0, n2_ = 0;
+  bool analysed_ = false;
+  Eigen::SimplicialLLT<Eigen::SparseMatrix<double>, Eigen::Lower, Eigen::NaturalOrdering<int>> l_;
+  Eigen::SparseMatrix<double, Eigen::RowMajor> W_;
+  Eigen::MatrixXd S_;
+  Eigen::LLT<Eigen::MatrixXd, Eigen::Lower> d_;
+};
 
 ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRollingShutter* rs, ViLeverArm* lever) {
   VIBA_CLOCK(tSetup0);
@@ -396,8 +501,10 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
   std::vector<NavState> candX;
   std::vector<cv::Vec3d> candPts;
   const double is = 1.0 / f.sigma;
-  Eigen::SimplicialLLT<Eigen::SparseMatrix<double>, Eigen::Lower, Eigen::AMDOrdering<int>> llt;
-  bool analysed = false;
+  std::vector<int> chain;
+  for (int k = 0; k < nK; k++)
+    if (sbOff[k] >= 0) chain.push_back(sbOff[k]);
+  ChainDenseLLT llt(n, chain, 9);
   Eigen::SparseMatrix<double> Ssp(n, n);
   std::vector<Eigen::Triplet<double>> trip;
   VIBA_PROF({
@@ -620,13 +727,9 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
         prof_->it.back().attempts++;
       });
       if (n > 0) {
-        if (!analysed) {
-          llt.analyzePattern(Ssp);
-          analysed = true;
-        }
-        llt.factorize(Ssp);
+        const bool factored = llt.compute(Ssp);
         if (covPass) {
-          if (llt.info() == Eigen::Success) {
+          if (factored) {
             std::vector<int> idx;
             lever->covNames.clear();
             const char* ln[3] = {"lever x", "lever y", "lever z"};
@@ -655,21 +758,10 @@ ViBAResult viBundleAdjustSparse(ViBAProblem& p, int maxIterations, const ViRolli
           covDone = true;
           break;
         }
-        if (llt.info() != Eigen::Success) {
+        if (!factored) {
           lambda *= 10;
           continue;
         }
-        VIBA_PROF({
-          if (prof_->nnzL == 0) {
-            const Eigen::SparseMatrix<double> L = llt.matrixL();
-            prof_->nnzS = (long)Ssp.nonZeros();
-            prof_->nnzL = (long)L.nonZeros();
-            for (int cc = 0; cc < L.outerSize(); cc++) {
-              const double nc = L.outerIndexPtr()[cc + 1] - L.outerIndexPtr()[cc];
-              prof_->factorFlops += nc * nc;
-            }
-          }
-        });
         dx = llt.solve(-gv);
         if (!dx.allFinite()) {
           lambda *= 10;

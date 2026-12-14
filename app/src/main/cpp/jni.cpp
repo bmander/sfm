@@ -120,6 +120,7 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
   cfg.focusDiopters = focusDiopters;
   cfg.focalLengthMm = focalLengthMm;
   cfg.controlOnly = true;
+  cfg.dense = false;  // the surface stands for the model
   cfg.mapper.enabled = true;
   cfg.mapper.revisitGate = false;
   cfg.relocWait = false;  // the camera thread never waits for the relocalisation worker

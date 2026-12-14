@@ -29,7 +29,7 @@ import kotlin.math.tan
  * frustum. The view keeps the model framed as it grows; drag to orbit around the gravity axis,
  * pinch to zoom, drag with two fingers to pan. A tap switches from the opaque surface (the
  * triangles between confident control points) with the video's images on it to the plain surface,
- * and then to the dense points.
+ * and then to the dense points if there are any (Config::dense; off in the app).
  *
  * Draws on demand: call requestRender() when the model may have changed.
  *
@@ -67,6 +67,7 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
     /** What is shown, a tap moves on: the textured surface, the plain surface (both with the sparse
      * points), all the dense points. */
     @Volatile private var shown = TEXTURED
+    @Volatile private var hasDense = false
     private var lastId = Long.MIN_VALUE
 
     /**
@@ -308,6 +309,7 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
             c.seen = gen
             drawList.add(c)
         }
+        hasDense = chunks.any { it.key >= 0 && it.value.seen == gen }
         val gone = chunks.entries.filter { it.value.seen != gen }
         for (e in gone) {
             GLES30.glDeleteBuffers(1, intArrayOf(e.value.vbo), 0)
@@ -438,7 +440,7 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
             tap = false
         }
         if (e.actionMasked == MotionEvent.ACTION_UP && tap && e.eventTime - e.downTime < 250) {
-            shown = (shown + 1) % 3
+            shown = (shown + 1) % (if (hasDense) 3 else 2)
             requestRender()
         }
         if (n == 0) return true
