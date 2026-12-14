@@ -128,5 +128,11 @@ object Native {
     external fun meshBuffer(): ByteBuffer?
     external fun meshVersion(): Long
 
+    /** The keyframe whose image is at each place of the surface's textures, -1 none. */
+    external fun meshPhotos(): IntArray?
+
+    /** Writes that image into the direct buffer [to], scaled to [width] x [height], RGB 565. */
+    external fun meshPhoto(place: Int, width: Int, height: Int, to: ByteBuffer): Boolean
+
     external fun savePly(path: String): Boolean
 }

@@ -17,6 +17,7 @@
 #include <thread>
 
 #include <opencv2/calib3d.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
@@ -460,6 +461,7 @@ struct Scanner::Impl {
     std::vector<std::array<int, 2>> renamed;  // points merged since: (from, to)
   } mjob;
   Worker meshWorker;                 // after `mjob`, which its job writes: destroyed (joined) first
+  std::vector<std::shared_ptr<std::vector<uchar>>> kfPhoto;  // every keyframe's colour image, JPEG; filled on meshWorker
   std::vector<std::vector<cv::Mat>> kfLevels;  // every keyframe's image at 1/2, 1/4 and 1/8 size
   std::vector<cv::Point2f> meshPx;   // this frame's triangles in view
   int ctlHeld = 0;                   // keyframes put off while a drift is being confirmed
@@ -1617,6 +1619,7 @@ struct Scanner::Impl {
       lv[0] = pyr[2].clone();  // the pyramid holds derivatives in between
       cv::pyrDown(lv[0], lv[1]);
       cv::pyrDown(lv[1], lv[2]);
+      storePhoto(id, gray, color);
       startMesh();
     }
     if (greloc) greloc->addKeyframe(id, frameT, gray, reloc.back().pts, reloc.back().mps);  // S2.5
@@ -1754,6 +1757,29 @@ struct Scanner::Impl {
     };
   }
 
+  // Keeps the keyframe's image for texturing the surface: full resolution brightness with the half
+  // resolution colour. A rebuild started later on the same worker finds it there.
+  void storePhoto(int id, const cv::Mat& gray, const cv::Mat& colorHalf) {
+    const auto to = std::make_shared<std::vector<uchar>>();
+    {
+      std::lock_guard<std::mutex> lk(mapMu);  // buildSnapshot reads the list
+      kfPhoto.resize(id + 1);
+      if (!colorHalf.empty()) kfPhoto[id] = to;
+    }
+    if (colorHalf.empty()) return;
+    const cv::Mat y = gray, c = colorHalf;
+    meshWorker.post([to, y, c] {
+      cv::Mat img, part[3];
+      cv::cvtColor(c, img, cv::COLOR_BGR2YCrCb);
+      cv::resize(img, img, y.size(), 0, 0, cv::INTER_LINEAR);
+      cv::split(img, part);
+      part[0] = y;
+      cv::merge(part, 3, img);
+      cv::cvtColor(img, img, cv::COLOR_YCrCb2BGR);
+      cv::imencode(".jpg", img, *to, {cv::IMWRITE_JPEG_QUALITY, 80});
+    });
+  }
+
   // At a keyframe: starts a rebuild of the surface from the whole map, unless one is running
   // (mesh.hpp). Corners are the confident control points; the other points known at all well carve.
   void startMesh() {
@@ -1762,6 +1788,8 @@ struct Scanner::Impl {
     in.K = K;
     in.size = size;
     in.before = mesh->triangles();
+    in.beforeView = mesh->views();
+    in.photos = mesh->photos();
     in.points.clear();
     std::vector<char> corner(pts.size(), 0);
     for (const Mesh::Tri& t : in.before)
@@ -1800,7 +1828,7 @@ struct Scanner::Impl {
   void collectMesh() {
     static const int frames = std::getenv("SFM_MESH_FRAMES") ? std::atoi(std::getenv("SFM_MESH_FRAMES")) : 0;
     if (!mjob.pending || (frames ? frameIdx < mjob.at + frames : !mjob.done)) return;
-    meshWorker.wait();
+    if (frames) meshWorker.wait();
     mjob.pending = false;
     const Mesh::Output& o = mjob.out;
     cstat.meshCorners = o.corners;
@@ -1815,12 +1843,12 @@ struct Scanner::Impl {
       std::printf("mesh faces: %d; no view %d, too long %d, different %d, unclear %d; kept %d, connected %zu\n", o.faces, o.noView,
                   o.tooLong, o.different, o.unclear, o.kept, o.tris.size());
     if (dbg)
-      std::printf("mesh: frame %d, %zu points, %d corners, %d cells, %d rays, %zu triangles; cells %.0f rays %.0f cut %.0f all %.0f ms\n",
-                  mjob.at, mjob.in.points.size(), o.corners, o.cells, o.rays, o.tris.size(), o.msCells, o.msRays, o.msCut, o.ms);
+      std::printf("mesh: frame %d, %zu points, %d corners, %d cells, %d rays, %zu triangles; cells %.0f rays %.0f cut %.0f photos %.0f all %.0f ms\n",
+                  mjob.at, mjob.in.points.size(), o.corners, o.cells, o.rays, o.tris.size(), o.msCells, o.msRays, o.msCut, o.msPhotos, o.ms);
     const Mesh::Depth was = dbg ? mesh->depth(curPose, position()) : Mesh::Depth();
     {
       std::lock_guard<std::mutex> lk(mapMu);
-      mesh->set(std::move(mjob.out.tris));
+      mesh->set(std::move(mjob.out.tris), std::move(mjob.out.view), std::move(mjob.out.photos));
       for (const auto& r : mjob.renamed) mesh->rename(r[0], r[1]);
       for (int id : mjob.out.flat)
         if (!pts[id].bad && ctl[id].merges < 3) {
@@ -3350,7 +3378,7 @@ struct Scanner::Impl {
     bool have = false;
     if (map) {
       auto out = std::make_shared<std::vector<Vertex>>();
-      auto surface = std::make_shared<std::vector<Vertex>>();
+      auto surface = std::make_shared<std::vector<MeshVertex>>();
       std::vector<float> xs, ys, zs;
       std::vector<DenseChunk> dense;
       FeedBuild fb;
@@ -3371,9 +3399,27 @@ struct Scanner::Impl {
           out->push_back(vertex(mp.X, mp.bgr[2], mp.bgr[1], mp.bgr[0]));
         }
         snap->numSparse = (int)out->size();
-        for (const Mesh::Tri& t : mesh->triangles()) {
+        const std::vector<int>& photos = mesh->photos();
+        snap->photos.assign(photos.size(), {});
+        for (size_t i = 0; i < photos.size(); i++)
+          if (photos[i] >= 0) snap->photos[i] = {photos[i], kfPhoto[photos[i]]};
+        for (size_t i = 0; i < mesh->triangles().size(); i++) {
+          const Mesh::Tri& t = mesh->triangles()[i];
           if (pts[t[0]].bad || pts[t[1]].bad || pts[t[2]].bad) continue;
-          for (int id : t) surface->push_back(vertex(pts[id].X, pts[id].bgr[2], pts[id].bgr[1], pts[id].bgr[0]));
+          const int k = i < mesh->views().size() ? mesh->views()[i] : -1;
+          const auto place = k < 0 ? photos.end() : std::find(photos.begin(), photos.end(), k);
+          for (int id : t) {
+            const cv::Vec3d& X = pts[id].X;
+            MeshVertex v{(float)X[0], (float)X[1], (float)X[2], pts[id].bgr[2], pts[id].bgr[1], pts[id].bgr[0], 255, 0, 0, 1, -1};
+            if (place != photos.end() && kfPhoto[k]) {
+              const cv::Vec3d c = kfs[k].pose.R * X + kfs[k].pose.t;
+              v.u = (float)((K.fx * c[0] + (K.cx + 0.5) * c[2]) / size.width);
+              v.v = (float)((K.fy * c[1] + (K.cy + 0.5) * c[2]) / size.height);
+              v.w = (float)c[2];
+              v.photo = (float)(place - photos.begin());
+            }
+            surface->push_back(v);
+          }
         }
         // Dense: the chunk list. Frozen chunks are shared as they are; an open chunk's visible
         // points (support > 0) are copied, unless the previous snapshot already holds them.
@@ -3424,7 +3470,7 @@ struct Scanner::Impl {
         fb.sparseBytes = out->size() * sizeof(Vertex);
       }
       if (!prev.mesh || prev.mesh->size() != surface->size() ||
-          std::memcmp(prev.mesh->data(), surface->data(), surface->size() * sizeof(Vertex)) != 0) {
+          std::memcmp(prev.mesh->data(), surface->data(), surface->size() * sizeof(MeshVertex)) != 0) {
         snap->mesh = surface;
         snap->meshVersion = prev.meshVersion + 1;
       }

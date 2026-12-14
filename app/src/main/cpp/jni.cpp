@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "scanner.hpp"
@@ -366,10 +367,34 @@ JNIEXPORT jobject JNICALL Java_app_sfmscan_Native_linesBuffer(JNIEnv* env, jobje
                                   (jlong)(gHeld->lines.size() * sizeof(sfm::Vertex)));
 }
 
-// The pinned snapshot's surface: opaque triangles, three vertices each, in world coordinates.
+// The pinned snapshot's surface: opaque triangles, three sfm::MeshVertex each, in world coordinates.
 JNIEXPORT jobject JNICALL Java_app_sfmscan_Native_meshBuffer(JNIEnv* env, jobject) {
   if (!gHeld || !gHeld->mesh || gHeld->mesh->empty()) return nullptr;
-  return env->NewDirectByteBuffer((void*)gHeld->mesh->data(), (jlong)(gHeld->mesh->size() * sizeof(sfm::Vertex)));
+  return env->NewDirectByteBuffer((void*)gHeld->mesh->data(), (jlong)(gHeld->mesh->size() * sizeof(sfm::MeshVertex)));
+}
+
+// The keyframe whose image is at each place of the surface's textures (sfm::Snapshot::photos), -1 none.
+JNIEXPORT jintArray JNICALL Java_app_sfmscan_Native_meshPhotos(JNIEnv* env, jobject) {
+  std::vector<jint> k;
+  if (gHeld)
+    for (const sfm::Snapshot::Photo& p : gHeld->photos) k.push_back(p.jpeg && !p.jpeg->empty() ? p.keyframe : -1);
+  jintArray a = env->NewIntArray((jsize)k.size());
+  if (a && !k.empty()) env->SetIntArrayRegion(a, 0, (jsize)k.size(), k.data());
+  return a;
+}
+
+// Writes that image into the direct buffer `to`, width x height, 16 bits a pixel (RGB 565).
+JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_meshPhoto(JNIEnv* env, jobject, jint i, jint width, jint height, jobject to) {
+  void* d = env->GetDirectBufferAddress(to);
+  if (!d || !gHeld || i < 0 || (size_t)i >= gHeld->photos.size() || env->GetDirectBufferCapacity(to) < (jlong)width * height * 2) return JNI_FALSE;
+  const auto jpeg = gHeld->photos[i].jpeg;
+  if (!jpeg || jpeg->empty()) return JNI_FALSE;
+  cv::Mat img = cv::imdecode(*jpeg, cv::IMREAD_COLOR);
+  if (img.empty()) return JNI_FALSE;
+  if (img.cols != width || img.rows != height) cv::resize(img, img, cv::Size(width, height));
+  cv::Mat out(height, width, CV_8UC2, d);
+  cv::cvtColor(img, out, cv::COLOR_BGR2BGR565);
+  return JNI_TRUE;
 }
 
 JNIEXPORT jlong JNICALL Java_app_sfmscan_Native_meshVersion(JNIEnv*, jobject) {

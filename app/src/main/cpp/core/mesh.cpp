@@ -319,6 +319,97 @@ std::vector<Mesh::Tri> onePart(const std::vector<Mesh::Tri>& t, const std::set<M
 
 }  // namespace
 
+// Chooses the image of each triangle: from a view that saw one of its corners, as near and as head
+// on as possible, all of it in the image and not behind another part of the sheet. At most kPhotos
+// views are used, chosen one by one for what each adds over all triangles.
+static void pickPhotos(const Mesh::Input& in, Mesh::Output* out) {
+  const size_t nt = out->tris.size();
+  out->view.assign(nt, -1);
+  out->photos = in.photos;
+  out->photos.resize(Mesh::kPhotos, -1);
+  if (!nt) return;
+  std::map<int, const Mesh::Point*> byId;
+  for (const Mesh::Point& q : in.points) byId[q.id] = &q;
+  std::map<int, int> index;  // the sheet's corners, numbered for the depth maps
+  std::vector<const Mesh::Point*> pt;
+  std::vector<Mesh::Tri> tris = out->tris;
+  for (Mesh::Tri& t : tris)
+    for (int& id : t) {
+      const auto it = index.emplace(id, (int)pt.size());
+      if (it.second) pt.push_back(byId.at(id));
+      id = it.first->second;
+    }
+  std::vector<std::vector<int>> seen(in.views.size());  // triangles each view may cover
+  for (size_t t = 0; t < nt; t++)
+    for (int i : tris[t])
+      for (int k = 0; k < pt[i]->n; k++) {
+        std::vector<int>& l = seen[pt[i]->view[k]];
+        if (l.empty() || l.back() != (int)t) l.push_back((int)t);
+      }
+  Mesh sheet(in.K, in.size);
+  sheet.set(tris, {}, {});
+  const Mesh::Position pos = [&](int i, Vec3d* X) {
+    *X = pt[i]->X;
+    return true;
+  };
+  std::vector<std::vector<std::pair<int, float>>> score(in.views.size());  // per view: triangle, how well covered
+  std::vector<float> best(nt, 0.f);
+  for (size_t v = 0; v < in.views.size(); v++) {
+    if (seen[v].empty() || in.views[v].half.empty()) continue;
+    const Pose& P = in.views[v].pose;
+    const Vec3d C = P.center();
+    const Mesh::Depth front = sheet.depth(P, pos);
+    for (int t : seen[v]) {
+      const Vec3d X[3] = {pt[tris[t][0]]->X, pt[tris[t][1]]->X, pt[tris[t][2]]->X};
+      const Vec3d m = (X[0] + X[1] + X[2]) * (1.0 / 3), n = (X[1] - X[0]).cross(X[2] - X[0]), e = C - m;
+      const double l = cv::norm(e), facing = n.dot(e) / std::max(1e-300, l * cv::norm(n));
+      if (facing < 0.1) continue;
+      bool ok = true;
+      for (int i = 0; i < 4 && ok; i++) {
+        cv::Point2d uv;
+        double z;
+        ok = project(in.K, P, i < 3 ? X[i] : m, uv, &z) && uv.x >= 1 && uv.y >= 1 && uv.x < in.size.width - 1 && uv.y < in.size.height - 1;
+        if (!ok) break;
+        ok = project(in.K, P, i < 3 ? X[i] * 0.7 + m * 0.3 : m, uv, &z);
+        const float zf = front.at(cv::Point2f((float)uv.x, (float)uv.y));
+        ok = ok && (zf <= 0 || z < 1.04 * zf);
+      }
+      if (!ok) continue;
+      const float q = (float)(facing / (l * l));
+      score[v].push_back({t, q});
+      best[t] = std::max(best[t], q);
+    }
+  }
+  std::map<Mesh::Tri, int> had;
+  for (size_t i = 0; i < in.before.size() && i < in.beforeView.size(); i++) had[sameStart(in.before[i])] = in.beforeView[i];
+  std::set<int> held(in.photos.begin(), in.photos.end()), chosen;
+  std::vector<float> have(nt, 0.f);
+  while ((int)chosen.size() < Mesh::kPhotos) {
+    double most = 0.3;
+    int pick = -1;
+    for (size_t v = 0; v < score.size(); v++) {
+      if (score[v].empty() || chosen.count((int)v)) continue;
+      double gain = 0;
+      for (const auto& q : score[v]) gain += std::max(0.f, q.second / best[q.first] - have[q.first]);
+      if (held.count((int)v)) gain *= 1.5;  // already on the graphics processor
+      if (gain > most) most = gain, pick = (int)v;
+    }
+    if (pick < 0) break;
+    chosen.insert(pick);
+    for (const auto& q : score[pick]) have[q.first] = std::max(have[q.first], q.second / best[q.first]);
+  }
+  std::vector<float> got(nt, 0.f);
+  for (int v : chosen)
+    for (const auto& q : score[v]) {
+      const auto it = had.find(sameStart(out->tris[q.first]));
+      const float w = q.second * (it != had.end() && it->second == v ? 1.4f : 1.f);  // no needless changes
+      if (w > got[q.first]) got[q.first] = w, out->view[q.first] = v;
+    }
+  for (int& p : out->photos)
+    if (!chosen.erase(p)) p = -1;
+  for (int v : chosen) *std::find(out->photos.begin(), out->photos.end(), -1) = v;
+}
+
 Mesh::Output Mesh::build(const Input& in) {
   Output out;
   const auto t0 = std::chrono::steady_clock::now();
@@ -512,6 +603,9 @@ Mesh::Output Mesh::build(const Input& in) {
     corner[q.id] = {q.X, near, kMergeEdge * in.size.width / in.K.fx * near};
   }
   out.flat = flatCorners(out.tris, corner);
+  const double t1 = ms();
+  pickPhotos(in, &out);
+  out.msPhotos = ms() - t1;
   out.ms = ms();
   return out;
 }
@@ -559,12 +653,17 @@ Mesh::Depth Mesh::depth(const Pose& P, const Position& X) const {
 
 void Mesh::rename(int from, int to) {
   size_t keep = 0;
-  for (Tri t : tris_) {
+  view_.resize(tris_.size(), -1);
+  for (size_t i = 0; i < tris_.size(); i++) {
+    Tri t = tris_[i];
     for (int& id : t)
       if (id == from) id = to;
-    if (t[0] != t[1] && t[1] != t[2] && t[2] != t[0]) tris_[keep++] = t;
+    if (t[0] == t[1] || t[1] == t[2] || t[2] == t[0]) continue;
+    view_[keep] = view_[i];
+    tris_[keep++] = t;
   }
   tris_.resize(keep);
+  view_.resize(keep);
 }
 
 }  // namespace sfm

@@ -43,6 +43,13 @@ struct Vertex {  // 16 bytes, uploaded to GL as is
   uint8_t r, g, b, a;
 };
 
+struct MeshVertex {  // 32 bytes, uploaded to GL as is
+  float x, y, z;
+  uint8_t r, g, b, a;
+  float u, v, w;  // its image in photo `photo` of the snapshot is at (u/w, v/w), 0 to 1 across
+  float photo;    // -1 none
+};
+
 // One keyframe's dense points, in that keyframe's camera coordinates as they were when its stereo
 // was merged; a (Vertex::a) is the support: how many later keyframes' stereo agreed, at least 1
 // here. A keyframe's points can still change while it is one of the two newest dense
@@ -76,8 +83,14 @@ struct Snapshot {
   uint64_t posesVersion = 0;  // changes when any chunk's model does
   // The surface so far: opaque triangles between confident control points (mesh.hpp), three
   // vertices each, world coordinates. Shared until it changes.
-  std::shared_ptr<const std::vector<Vertex>> mesh;
+  std::shared_ptr<const std::vector<MeshVertex>> mesh;
   uint64_t meshVersion = 0;
+  // The keyframe images that texture it, by place (MeshVertex::photo); a free place has keyframe -1.
+  struct Photo {
+    int keyframe = -1;
+    std::shared_ptr<const std::vector<uchar>> jpeg;
+  };
+  std::vector<Photo> photos;
   uint64_t mapEpoch = 0;      // counts the transforms of the whole map (see the top of this file), S4a mapper passes included
   std::vector<Vertex> lines;   // segment list: camera path and the current camera frustum
   int numSparse = 0, numDense = 0, numKeyframes = 0;

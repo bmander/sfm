@@ -50,20 +50,24 @@ class Mesh {
     std::array<int, 8> view;
   };
   static constexpr int kViews = 8;
+  static constexpr int kPhotos = 64;  // keyframes whose images cover the surface, at most
   struct Input {
     Intrinsics K;
     cv::Size size;
     std::vector<Point> points;
     std::vector<View> views;
     std::vector<Tri> before;  // the sheet so far
+    std::vector<int> beforeView, photos;  // and its textures: see Output
   };
   struct Output {
     std::vector<Tri> tris;
+    std::vector<int> view;    // of each triangle: the view whose image covers it best, -1 none
+    std::vector<int> photos;  // the views used so, each at the place it had before; -1 free
     std::vector<int> flat;  // corners the surface can do without: in one plane with all around them
     int corners = 0, rays = 0, cells = 0;
     // Triangles between an empty and a solid cell; those refused, by reason; those left, connected or not.
     int faces = 0, noView = 0, tooLong = 0, different = 0, unclear = 0, kept = 0;
-    double msCells = 0, msRays = 0, msCut = 0, ms = 0;
+    double msCells = 0, msRays = 0, msCut = 0, msPhotos = 0, ms = 0;
   };
   static Output build(const Input& in);  // touches nothing else: any thread
 
@@ -82,15 +86,22 @@ class Mesh {
   static constexpr int kCell = 4;
 
   Mesh(const Intrinsics& K, cv::Size size) : K_(K), size_(size) {}
-  void set(std::vector<Tri> t) { tris_ = std::move(t); }
+  void set(std::vector<Tri> t, std::vector<int> view, std::vector<int> photos) {
+    tris_ = std::move(t);
+    view_ = std::move(view);
+    photos_ = std::move(photos);
+  }
   Depth depth(const Pose& P, const Position& X) const;
   void rename(int from, int to);  // two points were merged
   const std::vector<Tri>& triangles() const { return tris_; }
+  const std::vector<int>& views() const { return view_; }  // of each triangle (Output::view)
+  const std::vector<int>& photos() const { return photos_; }
 
  private:
   Intrinsics K_;
   cv::Size size_;
   std::vector<Tri> tris_;
+  std::vector<int> view_, photos_;
 };
 
 }  // namespace sfm

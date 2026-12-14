@@ -1062,7 +1062,14 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
     scanner.savePly(o.out + "/cloud.ply");
     if (const auto snap = scanner.snapshot(); snap->mesh) {  // the opaque triangles: x y z r g b per corner
       FILE* f = std::fopen((o.out + "/mesh.txt").c_str(), "w");
-      for (const sfm::Vertex& v : *snap->mesh) std::fprintf(f, "%.5f %.5f %.5f %d %d %d\n", v.x, v.y, v.z, v.r, v.g, v.b);
+      for (const sfm::MeshVertex& v : *snap->mesh)
+        std::fprintf(f, "%.5f %.5f %.5f %d %d %d %.6f %.6f %.6f %.0f\n", v.x, v.y, v.z, v.r, v.g, v.b, v.u, v.v, v.w, v.photo);
+      for (size_t i = 0; i < snap->photos.size(); i++)  // the images (u/w, v/w) refer to, by the last column
+        if (snap->photos[i].jpeg)
+          if (FILE* p = std::fopen((o.out + cv::format("/photo%02zu.jpg", i)).c_str(), "wb")) {
+            std::fwrite(snap->photos[i].jpeg->data(), 1, snap->photos[i].jpeg->size(), p);
+            std::fclose(p);
+          }
       std::fclose(f);
       std::printf("surface: %zu opaque triangles\n", snap->mesh->size() / 3);
     }

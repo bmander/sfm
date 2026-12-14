@@ -11,6 +11,7 @@ import android.opengl.Matrix
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -26,8 +27,9 @@ import kotlin.math.tan
 /**
  * Shows the model as it is built: coloured points, the camera path and the camera's current
  * frustum. The view keeps the model framed as it grows; drag to orbit around the gravity axis,
- * pinch to zoom, drag with two fingers to pan. A tap switches between the opaque surface (the
- * triangles between confident control points) and the dense points.
+ * pinch to zoom, drag with two fingers to pan. A tap switches from the opaque surface (the
+ * triangles between confident control points) with the video's images on it to the plain surface,
+ * and then to the dense points.
  *
  * Draws on demand: call requestRender() when the model may have changed.
  *
@@ -57,8 +59,14 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
     private var meshCount = 0
     private var meshVersion = -1L
 
-    /** The opaque surface with the sparse points, or (a tap switches) all the dense points. */
-    @Volatile private var showSurface = true
+    private var uTextured = 0
+    private var photoArray = 0
+    private val photoHeld = IntArray(PHOTOS) { -1 }  // keyframe of the image at each place on the GPU
+    private val photoBuffer = ByteBuffer.allocateDirect(PHOTO_W * PHOTO_H * 2)
+
+    /** What is shown, a tap moves on: the textured surface, the plain surface (both with the sparse
+     * points), all the dense points. */
+    @Volatile private var shown = TEXTURED
     private var lastId = Long.MIN_VALUE
 
     /**
@@ -115,6 +123,17 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         uPointScale = GLES30.glGetUniformLocation(program, "uPointScale")
         meshProgram = link(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER)
         uMeshMvp = GLES30.glGetUniformLocation(meshProgram, "uMvp")
+        uTextured = GLES30.glGetUniformLocation(meshProgram, "uTextured")
+        val tex = IntArray(1)
+        GLES30.glGenTextures(1, tex, 0)
+        photoArray = tex[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, photoArray)
+        GLES30.glTexStorage3D(GLES30.GL_TEXTURE_2D_ARRAY, 1, GLES30.GL_RGB565, PHOTO_W, PHOTO_H, PHOTOS)
+        for (p in listOf(GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_TEXTURE_MAG_FILTER))
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D_ARRAY, p, GLES30.GL_LINEAR)
+        for (p in listOf(GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_TEXTURE_WRAP_T))
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D_ARRAY, p, GLES30.GL_CLAMP_TO_EDGE)
+        photoHeld.fill(-1)
         val ids = IntArray(2)
         GLES30.glGenBuffers(2, ids, 0)
         vboLines = ids[0]
@@ -150,11 +169,12 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         if (newScan || mv != meshVersion) {
             meshVersion = mv
             val m = Native.meshBuffer()
-            meshCount = if (m == null) 0 else m.capacity() / VERTEX_BYTES
+            meshCount = if (m == null) 0 else m.capacity() / MESH_VERTEX_BYTES
             if (m != null) {
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboMesh)
                 GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, m.capacity(), m, GLES30.GL_DYNAMIC_DRAW)
             }
+            syncPhotos(newScan)
         }
         val lines = Native.linesBuffer()
         lineCount = if (lines == null) 0 else nLines
@@ -232,11 +252,12 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         scaleBar?.update(if (meta[10] > 0.5f) focalPx / dist else 0f)
         // Each point set with its own model matrix; the point size needs nothing per set, since
         // gl_Position.w is the eye depth whatever the model matrix scales.
-        val surface = showSurface && meshCount > 0
+        val surface = shown != DENSE && meshCount > 0
         if (surface) {
             GLES30.glUseProgram(meshProgram)
             GLES30.glUniformMatrix4fv(uMeshMvp, 1, false, mvp, 0)
-            draw(vboMesh, GLES30.GL_TRIANGLES, meshCount)
+            GLES30.glUniform1f(uTextured, if (shown == TEXTURED) 1f else 0f)
+            drawMesh()
             GLES30.glUseProgram(program)
             GLES30.glUniform1f(uPointScale, spacing * focalPx)
         }
@@ -335,6 +356,38 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
         GLES30.glDrawArrays(mode, 0, count)
     }
 
+    private fun drawMesh() {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, photoArray)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboMesh)
+        for (i in 0..3) GLES30.glEnableVertexAttribArray(i)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, MESH_VERTEX_BYTES, 0)
+        GLES30.glVertexAttribPointer(1, 4, GLES30.GL_UNSIGNED_BYTE, true, MESH_VERTEX_BYTES, 12)
+        GLES30.glVertexAttribPointer(2, 3, GLES30.GL_FLOAT, false, MESH_VERTEX_BYTES, 16)
+        GLES30.glVertexAttribPointer(3, 1, GLES30.GL_FLOAT, false, MESH_VERTEX_BYTES, 28)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, meshCount)
+        GLES30.glDisableVertexAttribArray(2)
+        GLES30.glDisableVertexAttribArray(3)
+    }
+
+    /** Uploads the images the new surface uses that are not on the GPU yet. */
+    private fun syncPhotos(newScan: Boolean) {
+        if (newScan) photoHeld.fill(-1)
+        val want = Native.meshPhotos() ?: return
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, photoArray)
+        for (i in 0 until minOf(want.size, PHOTOS)) {
+            if (want[i] < 0 || want[i] == photoHeld[i]) continue
+            photoBuffer.position(0)
+            if (!Native.meshPhoto(i, PHOTO_W, PHOTO_H, photoBuffer)) continue
+            GLES30.glTexSubImage3D(
+                GLES30.GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, PHOTO_W, PHOTO_H, 1,
+                GLES30.GL_RGB, GLES30.GL_UNSIGNED_SHORT_5_6_5, photoBuffer,
+            )
+            photoHeld[i] = want[i]
+            uploadedBytes += PHOTO_W * PHOTO_H * 2L
+        }
+    }
+
     private fun link(vertex: String, fragment: String): Int {
         val p = GLES30.glCreateProgram()
         for ((type, src) in listOf(GLES30.GL_VERTEX_SHADER to vertex, GLES30.GL_FRAGMENT_SHADER to fragment)) {
@@ -385,7 +438,7 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
             tap = false
         }
         if (e.actionMasked == MotionEvent.ACTION_UP && tap && e.eventTime - e.downTime < 250) {
-            showSurface = !showSurface
+            shown = (shown + 1) % 3
             requestRender()
         }
         if (n == 0) return true
@@ -421,6 +474,12 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
     private companion object {
         const val TAG = "sfmscan"
         const val VERTEX_BYTES = 16
+        const val MESH_VERTEX_BYTES = 32
+        const val PHOTOS = 64  // sfm::Mesh::kPhotos
+        const val PHOTO_W = 640
+        const val PHOTO_H = 480
+        const val TEXTURED = 0
+        const val DENSE = 2
         const val FOV_DEG = 50f
         const val FIT_MARGIN = 1.15f
         const val EASE = 0.15f
@@ -444,23 +503,36 @@ void main() {
         const val MESH_VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec4 aCol;
+layout(location = 2) in vec3 aPhotoPos;  // homogeneous, so that it is right in perspective
+layout(location = 3) in float aPhoto;
 uniform mat4 uMvp;
 out vec4 vCol;
 out vec3 vPos;
+out vec3 vPhotoPos;
+flat out float vPhoto;
 void main() {
   gl_Position = uMvp * vec4(aPos, 1.0);
   vPos = gl_Position.xyw;
+  vPhotoPos = aPhotoPos;
+  vPhoto = aPhoto;
   vCol = aCol;
 }
 """
         const val MESH_FRAGMENT_SHADER = """#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 in vec4 vCol;
 in vec3 vPos;
+in vec3 vPhotoPos;
+flat in float vPhoto;
+uniform sampler2DArray uPhotos;
+uniform float uTextured;
 out vec4 color;
 void main() {
   vec3 n = normalize(cross(dFdx(vPos), dFdy(vPos)));
-  color = vec4(vCol.rgb * (0.4 + 0.75 * abs(n.z)), 1.0);
+  vec3 photo = texture(uPhotos, vec3(vPhotoPos.xy / vPhotoPos.z, max(vPhoto, 0.0))).rgb;
+  vec3 plain = vCol.rgb * (0.4 + 0.75 * abs(n.z));
+  color = vec4(uTextured > 0.5 && vPhoto >= 0.0 ? photo : plain, 1.0);
 }
 """
         const val FRAGMENT_SHADER = """#version 300 es
