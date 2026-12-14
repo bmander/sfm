@@ -433,6 +433,7 @@ struct Scanner::Impl {
     int lastSeen = -1;               // frame it was last followed or found in
     int nextTry = 0, fails = 0;      // not looked for before this frame; misses in a row
     float error = 1;                 // standard deviation of its position over its distance, at the last keyframe that saw it
+    enum { Open, On, Off } surface = Open;  // against the surface, at the last keyframe that saw it: not covered or unsure
     int copy = -1, copyN = 0;        // another point's track was found at the same place, so often in a row
   };
   std::vector<ControlPoint> ctl;     // per map point (pts), grown as needed
@@ -461,6 +462,7 @@ struct Scanner::Impl {
   std::vector<cv::Point2f> meshPx;   // this frame's triangles in view
   int ctlHeld = 0;                   // keyframes put off while a drift is being confirmed
   static constexpr int kControlViews = 4, kControlMinObs = 3;
+  static constexpr double kControlApart = 36;  // pixels between control points (640 wide)
 
   // Held by processFrame, and by finish() to collect the last back end: the app calls finish()
   // from its UI thread while frames may still be in processFrame on the camera's.
@@ -1605,8 +1607,8 @@ struct Scanner::Impl {
     detect(gray, id);
     rememberKeyframe(gray, pyr);
     if (ctlMode != Config::Control::Off) {
-      addControlViews(id, gray);
       updateConfidence(id);
+      addControlViews(id, gray);
       kfLevels.resize(id + 1);
       std::vector<cv::Mat>& lv = kfLevels[id];
       lv.resize(3);
@@ -1630,15 +1632,17 @@ struct Scanner::Impl {
 
   // ------------------------------------------------------------------ control points
 
-  // At a keyframe: the mapped corners that have proven themselves (seen at kControlMinObs
-  // keyframes, as SVO promotes its candidates) keep the image around them, one view per direction
-  // they are seen from.
+  // At a keyframe: chooses the control points among the mapped corners seen at kControlMinObs
+  // keyframes (as SVO promotes its candidates), and keeps the image around them, one view per
+  // direction they are seen from. They are few: one a place, kControlApart pixels apart, the best
+  // known first. A chosen one keeps its place, unless it keeps being missed while the others are
+  // found, or is not confident yet and a much better known corner turns up beside it. The surface
+  // between them explains most other corners: those that lie on it, within what is known of them,
+  // add nothing. One that is confidently off it corrects the shape, and is chosen at half the distance.
   void addControlViews(int id, const cv::Mat& gray) {
     if (ctl.size() < pts.size()) ctl.resize(pts.size() + 1024);
     const cv::Vec3d C = kfs[id].pose.center();
-    // One control point a place is enough: a new one is not made where there is one already, unless
-    // that one keeps being missed while the others around are found; then it is given up for the new.
-    const double cs = 7 * s;
+    const double cs = kControlApart * s;
     const int nx = (int)(size.width / cs) + 1, ny = (int)(size.height / cs) + 1;
     std::vector<std::vector<int>> cell(nx * ny);
     for (size_t p = 0; p < pts.size(); p++) {
@@ -1647,25 +1651,45 @@ struct Scanner::Impl {
         cell[(int)(uv.y / cs) * nx + (int)(uv.x / cs)].push_back((int)p);
     }
     const bool onTrack = cstat.found > 0.5 * cstat.searched;
+    const Mesh::Depth front = mesh->depth(kfs[id].pose, position());
+    for (const Track& t : tracks) {
+      if (t.mp < 0 || pts[t.mp].bad) continue;
+      ControlPoint& c = ctl[t.mp];
+      const double z = kfs[id].pose.apply(pts[t.mp].X)[2], zf = front.at(t.px), off = std::abs(z - zf) / z;
+      c.surface = zf <= 0 || confidence(c.error) <= 0.1f ? ControlPoint::Open
+                  : off < std::max(0.015, 2.5 * c.error) ? ControlPoint::On
+                  : confidence(c.error) >= 0.5f          ? ControlPoint::Off
+                                                         : ControlPoint::Open;
+    }
+    std::vector<int> beside;
     auto taken = [&](const Track& t) {
-      const double z = kfs[id].pose.apply(pts[t.mp].X)[2];
+      const double apart = ctl[t.mp].surface == ControlPoint::Off ? 0.5 * cs : cs;
+      const double z = kfs[id].pose.apply(pts[t.mp].X)[2], e = ctl[t.mp].error;
       const int cx = (int)(t.px.x / cs), cy = (int)(t.px.y / cs);
+      beside.clear();
       for (int y = std::max(0, cy - 1); y <= std::min(ny - 1, cy + 1); y++)
         for (int x = std::max(0, cx - 1); x <= std::min(nx - 1, cx + 1); x++)
           for (int p : cell[y * nx + x]) {
             cv::Point2d uv;
             double zp;
             if (p == t.mp || ctl[p].views.empty() || !project(K, kfs[id].pose, pts[p].X, uv, &zp)) continue;
-            if (cv::norm(uv - cv::Point2d(t.px)) > cs || std::abs(zp - z) > 0.05 * z) continue;
-            if (onTrack && ctl[p].fails >= 5) std::vector<ControlView>().swap(ctl[p].views);
-            else return true;
+            // Clearly nearer or further: another surface, with control points of its own.
+            if (cv::norm(uv - cv::Point2d(t.px)) > apart || std::abs(zp - z) > std::max(0.1, 2.0 * (e + ctl[p].error)) * z) continue;
+            const bool gone = onTrack && ctl[p].fails >= 5;
+            if (!gone && (confidence(ctl[p].error) >= 0.5f || e > 0.5 * ctl[p].error)) return true;
+            beside.push_back(p);
           }
+      for (int p : beside) std::vector<ControlView>().swap(ctl[p].views);
       return false;
     };
-    for (const Track& t : tracks) {
-      if (t.mp < 0 || pts[t.mp].bad || (int)pts[t.mp].obs.size() < kControlMinObs) continue;
+    std::vector<const Track*> order;
+    for (const Track& t : tracks)
+      if (t.mp >= 0 && !pts[t.mp].bad && (int)pts[t.mp].obs.size() >= kControlMinObs) order.push_back(&t);
+    std::stable_sort(order.begin(), order.end(), [&](const Track* a, const Track* b) { return ctl[a->mp].error < ctl[b->mp].error; });
+    for (const Track* tp : order) {
+      const Track& t = *tp;
       ControlPoint& c = ctl[t.mp];
-      if (c.views.empty() && taken(t)) continue;
+      if (c.views.empty() && (confidence(c.error) <= 0.1f || c.surface == ControlPoint::On || taken(t))) continue;
       const cv::Vec3d a = pts[t.mp].X - C;
       bool have = false;
       for (const ControlView& v : c.views) {
@@ -1779,6 +1803,12 @@ struct Scanner::Impl {
     cstat.meshMs = o.ms;
     cstat.meshBuilds++;
     static const bool dbg = std::getenv("SFM_CONTROL_DEBUG") != nullptr;
+    if (dbg)
+      std::printf("control points: frame %d, %d in all, %d expected in view\n", frameIdx,
+                  (int)std::count_if(ctl.begin(), ctl.end(), [](const ControlPoint& c) { return !c.views.empty(); }), cstat.expected);
+    if (dbg)
+      std::printf("mesh faces: %d; no view %d, too long %d, different %d, unclear %d; kept %d, connected %zu\n", o.faces, o.noView,
+                  o.tooLong, o.different, o.unclear, o.kept, o.tris.size());
     if (dbg)
       std::printf("mesh: frame %d, %zu points, %d corners, %d cells, %d rays, %zu triangles; cells %.0f rays %.0f cut %.0f all %.0f ms\n",
                   mjob.at, mjob.in.points.size(), o.corners, o.cells, o.rays, o.tris.size(), o.msCells, o.msRays, o.msCut, o.ms);
@@ -2202,13 +2232,20 @@ struct Scanner::Impl {
     std::vector<char> behind(pts.size(), 0);
     for (size_t id = 0; id < pts.size(); id++) {
       ControlPoint& c = ctl[id];
-      if (pts[id].bad || (c.views.empty() && followed[id] < 0)) continue;
+      if (pts[id].bad) continue;
+      if (c.views.empty()) {  // a candidate: shown while the surface does not explain it
+        if (followed[id] >= 0 && c.surface != ControlPoint::On && confidence(c.error) > 0.1f) {
+          const cv::Point2f& p = tracks[followed[id]].px;
+          mark((int)id, ControlMark::Candidate, p, p);
+        }
+        continue;
+      }
       cv::Point2d uv;
       if (!project(K, curPose, pts[id].X, uv) || uv.x < bd || uv.y < bd || uv.x >= size.width - bd || uv.y >= size.height - bd)
         continue;
       const cv::Point2f at((float)uv.x, (float)uv.y);
       if (followed[id] >= 0) {
-        expected += !c.views.empty();
+        expected++;
         mark((int)id, ControlMark::Tracked, at, tracks[followed[id]].px);
         continue;
       }
@@ -3312,8 +3349,10 @@ struct Scanner::Impl {
         const size_t minObs = kfs.size() >= 4 ? 3 : 2;
         out->reserve(pts.size());
         const double cosMin = std::cos(cfg.minDisplayParallaxDeg * CV_PI / 180.0);
-        for (const MapPoint& mp : pts) {
+        for (size_t p = 0; p < pts.size(); p++) {
+          const MapPoint& mp = pts[p];
           if (mp.bad || mp.obs.size() < minObs) continue;
+          if (cfg.controlOnly && (p >= ctl.size() || ctl[p].views.empty())) continue;
           // Show a point once its first and latest views are far enough apart to pin its depth.
           const cv::Vec3d u = mp.X - kfs[mp.obs.front().kf].pose.center();
           const cv::Vec3d v = mp.X - kfs[mp.obs.back().kf].pose.center();

@@ -111,6 +111,7 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
   sfm::Config cfg;
   cfg.focusDiopters = focusDiopters;
   cfg.focalLengthMm = focalLengthMm;
+  cfg.controlOnly = true;
   cfg.relocWait = false;  // the camera thread never waits for the relocalisation worker
   if (distortion && env->GetArrayLength(distortion) >= 5) {
     env->GetDoubleArrayRegion(distortion, 0, 5, cfg.distortion);
@@ -236,7 +237,7 @@ JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_controlMarks(JNIEnv* env, 
   };
   for (int pass = 0; pass < 2; pass++)
     for (const sfm::ControlMark& k : m) {
-      const bool seen = k.kind == sfm::ControlMark::Tracked || k.kind == sfm::ControlMark::Found;
+      const bool seen = k.kind != sfm::ControlMark::Missed && k.kind != sfm::ControlMark::Unchecked;
       if (seen != (pass == 0)) continue;
       char& u = used[cell(k.found)];
       if (!seen && u) continue;

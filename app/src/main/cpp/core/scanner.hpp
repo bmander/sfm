@@ -272,6 +272,7 @@ struct Config {
   // point, so a second look at a place extends the map there instead of copying it.
   enum class Control : int { Off = 0, Show = 1, Use = 2 };
   Control control = Control::Use;
+  bool controlOnly = false;  // Snapshot::points lists only the control points
   ImuConfig imu;
   // S4a's global mapper (design briefs s4a1-3; work in progress, OFF by default; with it off
   // nothing in the scanner changes).
@@ -298,8 +299,9 @@ struct ControlMark {
   // Tracked: followed from the previous frame. Found: looked for at its projection and found.
   // Missed: looked for and not found (hidden, or the camera is not where the map says).
   // Unchecked: in view by the map but not looked for in this frame.
-  // Points behind the opaque surface (Snapshot::mesh) are not listed.
-  enum Kind : int { Tracked = 0, Found = 1, Missed = 2, Unchecked = 3 };
+  // Candidate: a followed corner that is not a control point and that the surface (Snapshot::mesh)
+  // does not explain, so far. Control points behind the surface are not listed unless found.
+  enum Kind : int { Tracked = 0, Found = 1, Missed = 2, Unchecked = 3, Candidate = 4 };
   Kind kind = Missed;
   cv::Point2f at;     // where the map and the camera pose put it
   cv::Point2f found;  // where it is (Tracked and Found)

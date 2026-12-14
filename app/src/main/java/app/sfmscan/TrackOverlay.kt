@@ -11,11 +11,11 @@ import kotlin.math.hypot
 /**
  * Draws what the scanner knows on top of the camera preview.
  *
- * Every 3D point that should be in view is a circle ([Native.controlMarks]): large and thin while
+ * Every control point that should be in view is a circle ([Native.controlMarks]): large and thin while
  * its position is uncertain, small and thick once it is well known. Green: recognised in this
  * frame where the map puts it, turning red over [BAD_PX] pixels off, with a line from where it was
- * expected. Grey: not recognised in this frame. Small amber dots are corners without a 3D point
- * yet. Blue triangles are the opaque surface; points behind it are not drawn.
+ * expected. Grey: not recognised in this frame. Small amber dots are candidates: corners
+ * the surface does not explain yet. Blue triangles are the opaque surface; points behind it are not drawn.
  *
  * The preview underneath shows the upright camera image scaled to fill this view's width and
  * centred vertically; the features arrive in sensor-image pixels and are mapped the same way.
@@ -106,7 +106,7 @@ class TrackOverlay(context: Context) : View(context) {
         }
         var i = 0
         while (i + 2 < p.size) {
-            if (p[i + 2] <= 0.5f) canvas.drawCircle(vx(p[i], p[i + 1]), vy(p[i], p[i + 1]), r * 0.7f, pending)
+            if (p[i + 2] <= 0.5f && (c == null || c.size <= Native.CONTROL_HEADER)) canvas.drawCircle(vx(p[i], p[i + 1]), vy(p[i], p[i + 1]), r * 0.7f, pending)
             i += 3
         }
         if (c == null || c.size < Native.CONTROL_HEADER) return
@@ -116,6 +116,11 @@ class TrackOverlay(context: Context) : View(context) {
             val kind = c[j].toInt()
             val fx = vx(c[j + 3], c[j + 4])
             val fy = vy(c[j + 3], c[j + 4])
+            if (kind == CANDIDATE) {
+                canvas.drawCircle(fx, fy, 1.5f * dp, pending)
+                j += Native.CONTROL_STRIDE
+                continue
+            }
             val confidence = c[j + 5]
             val radius = (7f - 5f * confidence) * dp
             ring.strokeWidth = (0.6f + 1.6f * confidence) * dp
@@ -138,6 +143,7 @@ class TrackOverlay(context: Context) : View(context) {
     }
 
     private companion object {
+        const val CANDIDATE = 4
         const val FOUND = 1
         const val FOLLOWED = 0
         const val GOOD = 0xFF41E08A.toInt()

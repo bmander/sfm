@@ -7,7 +7,8 @@
 // contradicted and the surface between the two is well shaped: an s-t minimum cut, as in Labatut,
 // Pons, Keriven, "Robust and Efficient Surface Reconstruction From Range Data", 2009. A line of
 // sight counts by how well its point is known, and not at all within the point's own uncertainty.
-// Points too uncertain to be corners still carve.
+// The other points count too, with room for the triangles between the few corners to be flatter than
+// what they stand for: near a triangle they support it, well behind it they carve it away.
 //
 // What the labels leave open is where nothing was seen: a triangle between an empty and a solid
 // cell is kept if its interior looks the same in two views, or is small. Of those the part
@@ -56,6 +57,8 @@ class Mesh {
   struct Output {
     std::vector<Tri> tris;
     int corners = 0, rays = 0, cells = 0;
+    // Triangles between an empty and a solid cell; those refused, by reason; those left, connected or not.
+    int faces = 0, noView = 0, tooLong = 0, different = 0, unclear = 0, kept = 0;
     double msCells = 0, msRays = 0, msCut = 0, ms = 0;
   };
   static Output build(const Input& in);  // touches nothing else: any thread

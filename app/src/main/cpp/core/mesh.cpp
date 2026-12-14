@@ -15,14 +15,16 @@ namespace {
 using cv::Vec3d;
 
 constexpr double kApart = 4;         // corners, in standard deviations of their positions
+constexpr double kFlat = 0.015;       // how far from a triangle, over its distance, a point that is no corner may be
+constexpr double kOther = 0.3;        // weight of its lines of sight
 constexpr double kBehind = 3;        // how far behind a point is solid, in the same
 constexpr double kShape = 1.0;       // weight of a badly shaped triangle against one line of sight
 constexpr double kStick = 2;         // what a triangle of the sheet so far counts for, in lines of sight
-constexpr double kSameEdge = 0.35;   // longest edge, of the image width, where two views agree on the interior
-constexpr double kPlainEdge = 0.12;  // and where it is too plain to tell
+constexpr double kSameEdge = 0.5;    // longest edge, of the image width, where two views agree on the interior
+constexpr double kPlainEdge = 0.2;   // and where it is too plain to tell
 constexpr double kSmallEdge = 0.06;  // shorter ones hold too few pixels to judge: the labels decide
 constexpr double kMinFacing = 0.17;  // cosine between the view ray and the normal (80 degrees)
-constexpr double kSameLook = 0.65, kOtherLook = 0.35;  // correlation of the interior in two views
+constexpr double kSameLook = 0.65, kOtherLook = 0.2;   // correlation of the interior in two views
 constexpr size_t kPiece = 10;        // triangles in a part of the old sheet worth keeping when cut off
 constexpr size_t kSettled = 40;      // a smaller sheet gives way to a larger one elsewhere
 
@@ -303,14 +305,15 @@ Mesh::Output Mesh::build(const Input& in) {
       if (vc < 0) continue;
       // Past its point, not through it: a vertex is on many faces at once.
       const Vec3d d = q.X + Vec3d(jitter(rng), jitter(rng), jitter(rng)) * (0.02 * q.sigma) - C;
-      const double l = cv::norm(d), w = q.weight, k = l / q.sigma;
+      const double l = cv::norm(d), w = q.weight * (q.corner ? 1 : kOther), k = l / std::max(q.sigma, (q.corner ? 0.004 : kFlat) * l);
       empty[vc] += (float)w;
-      const double end = q.corner ? 1 + kBehind / k : 1;
+      const bool known = q.sigma < 0.012 * l;  // well enough to say that it is solid behind it
+      const double end = known ? 1 + kBehind / k : 1;
       const int c = dt.walk(vc, C, d, end, [&](int cell, int face, double t) {
         const double e = (1 - t) * k;
         if (e > 0) pass[cell][face] += (float)(w * (1 - std::exp(-0.5 * e * e)));
       });
-      if (q.corner && c >= 0) solid[c] += (float)w;
+      if (known && c >= 0) solid[c] += (float)w;
       out.rays++;
     }
   out.msRays = ms() - out.msCells;
@@ -408,20 +411,29 @@ Mesh::Output Mesh::build(const Input& in) {
           }
           if (pass2 == 0 && i == 2 && !a) pass2 = 2;
         }
+      out.faces++;
       const bool had = sheet[c][f];  // confirmed before: stays unless two views now contradict it
       if (!a) {
         if (had) tris.push_back(ids(c, f));
+        else out.noView++;
         continue;
       }
       double edge = 0;
       for (int i = 0; i < 3; i++) edge = std::max(edge, cv::norm(X[i] - X[(i + 1) % 3]));
       edge *= in.K.fx / cv::norm(a->pose.center() - m) / in.size.width;
-      if (edge > kSameEdge && !had) continue;
+      if (edge > kSameEdge && !had) {
+        out.tooLong++;
+        continue;
+      }
       const Look l = b && edge > kSmallEdge ? look(in.K, X, *a, *b) : Look::Unclear;
-      if (l == Look::Different || (l == Look::Unclear && edge > kPlainEdge && !had)) continue;
+      if (l == Look::Different || (l == Look::Unclear && edge > kPlainEdge && !had)) {
+        (l == Look::Different ? out.different : out.unclear)++;
+        continue;
+      }
       tris.push_back(ids(c, f));
     }
   }
+  out.kept = (int)tris.size();
   out.tris = onePart(tris, before);
   out.ms = ms();
   return out;

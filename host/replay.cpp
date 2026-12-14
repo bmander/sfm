@@ -352,6 +352,10 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
         // Confidence: large and thin to small and thick. Colour: recognised (green, towards red the
         // further from where the map puts it) or not (grey).
         for (const sfm::ControlMark& k : scanner.controlMarks()) {
+          if (k.kind == sfm::ControlMark::Candidate) {
+            cv::circle(img, k.found * 2, 2, cv::Scalar(67, 192, 255), cv::FILLED, cv::LINE_AA);
+            continue;
+          }
           const double off = cv::norm(k.found - k.at), bad = std::clamp((off - 2.5) / 7.5, 0.0, 1.0);
           const bool seen = k.kind == sfm::ControlMark::Tracked || k.kind == sfm::ControlMark::Found;
           const cv::Scalar c = seen ? cv::Scalar(0, 255 * std::min(1.0, 2 - 2 * bad), 255 * std::min(1.0, 2 * bad)) : cv::Scalar(170, 170, 170);
