@@ -461,6 +461,8 @@ struct Scanner::Impl {
     Mesh::Input in;
     Mesh::Output out;
     std::vector<std::array<int, 2>> renamed;  // points merged since: (from, to)
+    double scale = 1;                         // and the map's change of coordinates since
+    cv::Matx33d turn;
   } mjob;
   Worker meshWorker;                 // after `mjob`, which its job writes: destroyed (joined) first
   std::vector<std::shared_ptr<std::vector<uchar>>> kfPhoto;  // every keyframe's colour image, JPEG; filled on meshWorker
@@ -1444,6 +1446,9 @@ struct Scanner::Impl {
         if (!kf.zgrid.empty()) kf.zgrid *= T.s;
       }
       for (MapPoint& mp : pts) mp.X = T.s * (T.R * mp.X);
+      mesh->transform(T.s, T.R);
+      mjob.scale *= T.s;
+      mjob.turn = T.R * mjob.turn;
       scaleTotal *= T.s;
       for (double& f : denseF) f *= T.s;
       mapEpoch++;
@@ -1796,7 +1801,7 @@ struct Scanner::Impl {
 
   Mesh::Position position() const {
     return [this](int id, cv::Vec3d* X) {
-      *X = pts[id].X;
+      *X = pts[id].X + mesh->shift(id);
       return !pts[id].bad;
     };
   }
@@ -1834,6 +1839,7 @@ struct Scanner::Impl {
     in.before = mesh->triangles();
     in.beforeView = mesh->views();
     in.photos = mesh->photos();
+    in.planes = mesh->planes();
     in.points.clear();
     std::vector<char> corner(pts.size(), 0);
     for (const Mesh::Tri& t : in.before)
@@ -1860,6 +1866,8 @@ struct Scanner::Impl {
     mjob.done = false;
     mjob.at = frameIdx;
     mjob.renamed.clear();
+    mjob.scale = 1;
+    mjob.turn = cv::Matx33d::eye();
     meshWorker.post([this] {
       mjob.out = Mesh::build(mjob.in);
       mjob.done = true;
@@ -1886,12 +1894,16 @@ struct Scanner::Impl {
       std::printf("mesh faces: %d; no view %d, too long %d, different %d, unclear %d; kept %d, connected %zu\n", o.faces, o.noView,
                   o.tooLong, o.different, o.unclear, o.kept, o.tris.size());
     if (dbg)
+      std::printf("mesh planes: %zu holding %zu points, %.0f ms\n", o.planes.size(), o.shift.size(), o.msPlanes);
+    if (dbg)
       std::printf("mesh: frame %d, %zu points, %d corners, %d cells, %d rays, %zu triangles; cells %.0f rays %.0f cut %.0f photos %.0f all %.0f ms\n",
                   mjob.at, mjob.in.points.size(), o.corners, o.cells, o.rays, o.tris.size(), o.msCells, o.msRays, o.msCut, o.msPhotos, o.ms);
     const Mesh::Depth was = dbg ? mesh->depth(curPose, position()) : Mesh::Depth();
     {
       std::lock_guard<std::mutex> lk(mapMu);
       mesh->set(std::move(mjob.out.tris), std::move(mjob.out.view), std::move(mjob.out.photos));
+      mesh->setPlanes(std::move(mjob.out.planes), std::move(mjob.out.shift));
+      mesh->transform(mjob.scale, mjob.turn);
       for (const auto& r : mjob.renamed) mesh->rename(r[0], r[1]);
       for (int id : mjob.out.flat)
         if (!pts[id].bad && ctl[id].merges < 3) {
@@ -2285,7 +2297,7 @@ struct Scanner::Impl {
       if (!in[t]) continue;
       for (int id : mesh->triangles()[t]) {
         cv::Point2d uv;
-        project(K, curPose, pts[id].X, uv);
+        project(K, curPose, pts[id].X + mesh->shift(id), uv);
         meshPx.push_back(captured(cv::Point2f((float)uv.x, (float)uv.y)));
       }
     }
@@ -3475,7 +3487,7 @@ struct Scanner::Impl {
           const int k = i < mesh->views().size() ? mesh->views()[i] : -1;
           const auto place = k < 0 ? photos.end() : std::find(photos.begin(), photos.end(), k);
           for (int id : t) {
-            const cv::Vec3d& X = pts[id].X;
+            const cv::Vec3d X = pts[id].X + mesh->shift(id);
             MeshVertex v{(float)X[0], (float)X[1], (float)X[2], pts[id].bgr[2], pts[id].bgr[1], pts[id].bgr[0], 255, 0, 0, 1, -1};
             if (place != photos.end() && kfPhoto[k]) {
               const cv::Vec3d c = kfs[k].pose.R * X + kfs[k].pose.t;

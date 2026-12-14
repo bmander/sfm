@@ -22,13 +22,27 @@ constexpr double kShape = 1.0;       // weight of a badly shaped triangle agains
 constexpr double kStick = 2;         // what a triangle of the sheet so far counts for, in lines of sight
 constexpr double kSameEdge = 0.5;    // longest edge, of the image width, where two views agree on the interior
 constexpr double kPlainEdge = 0.2;   // and where it is too plain to tell
+constexpr double kLongEdge = 0.08;   // longer ones outside flat areas must not stretch from near to far things: kDepths, kMinFacingLong
 constexpr double kSmallEdge = 0.06;  // shorter ones hold too few pixels to judge: the labels decide
 constexpr double kMinFacing = 0.17;  // cosine between the view ray and the normal (80 degrees)
+constexpr double kDepths = 1.3;       // farthest to nearest corner of such a triangle
+constexpr double kMinFacingLong = 0.35;  // of such a triangle
 constexpr double kSameLook = 0.65, kOtherLook = 0.2;   // correlation of the interior in two views
 constexpr int kSupport = 6;           // lines of sight ending on a triangle that make up for its look
 constexpr double kMergeOff = 0.012;   // how far from their common plane a corner to merge and its neighbours may be
 constexpr double kMergeTilt = 0.9;    // cosine between that plane and the triangles there
 constexpr double kMergeEdge = 0.4;    // across the hole it leaves, of the image width
+constexpr double kOnPlane = 0.006, kOnPlaneMost = 0.015;  // how far from its plane a point may be, over its distance
+constexpr double kNearPlane = 4, kNearPlaneMost = 0.025;   // and within the area of one already found: in standard deviations, at most
+constexpr double kSamePlane = 0.99;    // cosine between two that are one if one covers the other
+constexpr int kPlanePoints = 60;       // points on a plane, at least
+constexpr int kPlanes = 16;            // planes, at most
+constexpr double kPlaneCell = 0.12;    // points further apart than this or two, over their distance, are not one area
+constexpr double kPlaneRatio = 0.55;   // of the points within three times the distance (a third by chance)
+constexpr double kPlaneOwn = 0.4;      // and of those within five times, for a place to belong to its area
+constexpr double kPlaneLeft = 0.02;    // of a point's distance to its plane is kept: exactly coplanar points have no cells
+constexpr size_t kHole = 12;          // refused triangles together in a hole of the sheet that is filled
+constexpr double kHoleEdge = 0.5;     // and their longest edge, of the image width
 constexpr size_t kPiece = 10;        // triangles in a part of the old sheet worth keeping when cut off
 constexpr size_t kSettled = 40;      // a smaller sheet gives way to a larger one elsewhere
 
@@ -251,6 +265,192 @@ std::vector<int> flatCorners(const std::vector<Mesh::Tri>& tris, const std::map<
   return out;
 }
 
+// The flat areas. Each is the best of many planes through three points near each other, refined on the
+// points near it that form one connected area; the ones so far are tried first, so that they stay.
+struct Plane {
+  Vec3d n, at;
+  std::vector<int> on;  // indices of its points
+  Vec3d u, v;                          // its area: cells of a grid along u and v
+  double g = 0;
+  std::set<std::pair<int, int>> area;
+  std::pair<int, int> cell(const Vec3d& X) const {
+    const Vec3d e = X - at;
+    return {(int)std::floor(e.dot(u) / g), (int)std::floor(e.dot(v) / g)};
+  }
+  double off(const Vec3d& X) const { return std::abs(n.dot(X - at)); }
+};
+std::vector<Plane> findPlanes(const std::vector<Mesh::Point>& pt, const std::vector<double>& dist, const std::vector<std::vector<int>>& before) {
+  const int N = (int)pt.size();
+  std::vector<double> tol(N);
+  for (int i = 0; i < N; i++) tol[i] = dist[i] * std::min(kOnPlaneMost, std::max(kOnPlane, 2.5 * pt[i].sigma / dist[i]));
+  std::vector<double> reach(N);
+  for (int i = 0; i < N; i++) reach[i] = std::max(tol[i], std::min(kNearPlaneMost * dist[i], kNearPlane * pt[i].sigma));
+  std::vector<char> used(N, 0);
+  auto fit = [&](const std::vector<int>& on, Plane* P) {
+    Vec3d mid(0, 0, 0);
+    double sum = 0;
+    for (int i : on) {
+      const double w = 1 / (tol[i] * tol[i]);
+      mid += w * pt[i].X;
+      sum += w;
+    }
+    mid *= 1 / sum;
+    cv::Matx33d S = cv::Matx33d::zeros(), V;
+    for (int i : on) {
+      const Vec3d e = pt[i].X - mid;
+      S += (e * e.t()) * (1 / (tol[i] * tol[i]));
+    }
+    Vec3d w;
+    cv::eigen(S, w, V);
+    P->n = Vec3d(V(2, 0), V(2, 1), V(2, 2));
+    P->at = mid;
+  };
+  // The free points near P that form its largest connected area; their share of those around it.
+  auto collect = [&](Plane* P) {
+    const Vec3d a = P->n.cross(std::abs(P->n[0]) < 0.7 ? Vec3d(1, 0, 0) : Vec3d(0, 1, 0));
+    P->u = a * (1 / cv::norm(a));
+    P->v = P->n.cross(P->u);
+    P->area.clear();
+    std::vector<double> ds;
+    std::vector<int> near, around, wide;
+    for (int i = 0; i < N; i++) {
+      if (used[i]) continue;
+      const double e = P->off(pt[i].X);
+      if (e > 5 * tol[i]) continue;
+      wide.push_back(i);
+      if (e > 3 * tol[i]) continue;
+      around.push_back(i);
+      if (e > tol[i]) continue;
+      near.push_back(i);
+      ds.push_back(dist[i]);
+    }
+    P->on.clear();
+    if ((int)near.size() < kPlanePoints) return 0.;
+    std::nth_element(ds.begin(), ds.begin() + ds.size() / 2, ds.end());
+    P->g = kPlaneCell * ds[ds.size() / 2];
+    std::map<std::pair<int, int>, std::pair<int, int>> grid;  // cell -> points, area
+    for (int i : near) grid[P->cell(pt[i].X)].first++;
+    std::map<std::pair<int, int>, int> all;
+    for (int i : wide) all[P->cell(pt[i].X)]++;
+    for (auto it = grid.begin(); it != grid.end();)  // without strays and what lies at another height
+      it = it->second.first < 2 || it->second.first < kPlaneOwn * all[it->first] ? grid.erase(it) : std::next(it);
+    int areas = 0, best = 0, most = 0;
+    for (auto& c : grid) {
+      if (c.second.second) continue;
+      c.second.second = ++areas;
+      int count = 0;
+      std::vector<std::pair<int, int>> todo{c.first};
+      while (!todo.empty()) {
+        const auto q = todo.back();
+        todo.pop_back();
+        count += grid[q].first;
+        for (int dx = -1; dx <= 1; dx++)
+          for (int dy = -1; dy <= 1; dy++) {
+            const auto it = grid.find({q.first + dx, q.second + dy});
+            if (it == grid.end() || it->second.second) continue;
+            it->second.second = areas;
+            todo.push_back(it->first);
+          }
+      }
+      if (count > most) most = count, best = areas;
+    }
+    for (const auto& c : grid)
+      if (c.second.second == best) P->area.insert(c.first);
+    auto inside = [&](int i) { return P->area.count(P->cell(pt[i].X)) > 0; };
+    for (int i : near)
+      if (inside(i)) P->on.push_back(i);
+    return (double)P->on.size() / std::max<size_t>(1, std::count_if(around.begin(), around.end(), inside));
+  };
+  auto settle = [&](Plane* P, int least) {
+    double ratio = 0;
+    for (int it = 0; it < 4; it++) {
+      ratio = collect(P);
+      if ((int)P->on.size() < least) return false;
+      if (it < 3) fit(P->on, P);
+    }
+    return ratio > kPlaneRatio;
+  };
+  std::vector<Plane> out;
+  // Takes the points over its area that may well be on it, so that their scatter makes no further
+  // planes. False: it is itself made of the scatter about one found before, whose area it shares.
+  auto take = [&](const Plane& P) {
+    bool fresh = true;
+    for (const Plane& Q : out) {
+      if (std::abs(P.n.dot(Q.n)) < kSamePlane) continue;
+      int same = 0;
+      for (int i : P.on) same += Q.off(pt[i].X) < 1.5 * reach[i] && Q.area.count(Q.cell(pt[i].X));
+      fresh = fresh && 2 * same < (int)P.on.size();
+    }
+    for (int i : P.on) used[i] = 1;
+    if (!fresh) return;
+    for (int i = 0; i < N; i++)
+      if (!used[i] && P.off(pt[i].X) < reach[i] && P.area.count(P.cell(pt[i].X))) used[i] = 1;
+    out.push_back(P);
+  };
+  std::unordered_map<int, int> at;
+  for (int i = 0; i < N; i++) at[pt[i].id] = i;
+  for (const std::vector<int>& ids : before) {
+    Plane P;
+    for (int id : ids) {
+      const auto it = at.find(id);
+      if (it != at.end() && !used[it->second]) P.on.push_back(it->second);
+    }
+    if ((int)P.on.size() < kPlanePoints / 2) continue;
+    fit(P.on, &P);
+    if (settle(&P, kPlanePoints * 3 / 4)) take(P);
+  }
+  std::mt19937 rng(7);
+  for (int tries = 0; tries < 8 && (int)out.size() < kPlanes; tries++) {
+    std::vector<int> rest;
+    for (int i = 0; i < N; i++)
+      if (!used[i]) rest.push_back(i);
+    if ((int)rest.size() < kPlanePoints) break;
+    std::vector<int> some = rest;  // judged on these
+    std::shuffle(some.begin(), some.end(), rng);
+    some.resize(std::min<size_t>(some.size(), 2500));
+    std::vector<std::pair<int, Plane>> found;
+    for (int k = 0; k < 500; k++) {
+      const int a = rest[rng() % rest.size()];
+      int b = -1, c = -1;
+      for (int j = 0; j < 400 && c < 0; j++) {
+        const int q = rest[rng() % rest.size()];
+        const double l = cv::norm(pt[q].X - pt[a].X) / dist[a];
+        if (l < 0.08 || l > 0.4) continue;
+        if (b < 0) b = q;
+        else if (cv::norm((pt[q].X - pt[a].X).cross(pt[b].X - pt[a].X)) > 0.005 * dist[a] * dist[a]) c = q;
+      }
+      if (c < 0) continue;
+      Plane P;
+      P.at = pt[a].X;
+      P.n = (pt[b].X - pt[a].X).cross(pt[c].X - pt[a].X);
+      P.n *= 1 / cv::norm(P.n);
+      int count = 0;
+      for (int i : some) count += std::abs(P.n.dot(pt[i].X - P.at)) < tol[i];
+      found.push_back({count, P});
+    }
+    std::stable_sort(found.begin(), found.end(), [](const std::pair<int, Plane>& a, const std::pair<int, Plane>& b) { return a.first > b.first; });
+    Plane best;
+    for (size_t k = 0; k < found.size() && k < 12; k++) {
+      Plane P = found[k].second;
+      if (settle(&P, kPlanePoints) && P.on.size() > best.on.size()) best = P;
+    }
+    if (best.on.empty()) break;
+    take(best);
+  }
+  // Every point to the plane it fits best of those whose area it is in.
+  for (Plane& P : out) P.on.clear();
+  for (int i = 0; i < N; i++) {
+    Plane* best = nullptr;
+    double least = 1;
+    for (Plane& P : out) {
+      const double e = P.off(pt[i].X) / reach[i];
+      if (e < least && P.area.count(P.cell(pt[i].X))) least = e, best = &P;
+    }
+    if (best) best->on.push_back(i);
+  }
+  return out;
+}
+
 enum class Look { Same, Different, Unclear };  // a triangle's interior in two views
 
 // Carries the triangle's interior from one view to the other by its plane.
@@ -282,9 +482,34 @@ Look look(const Intrinsics& K, const std::array<Vec3d, 3>& X, const Mesh::View& 
   return c > kSameLook ? Look::Same : c < kOtherLook ? Look::Different : Look::Unclear;
 }
 
+// Adds the refused triangles that fill small holes in the sheet: groups of them with the sheet all around.
+void fillHoles(const std::vector<Mesh::Tri>& refused, std::vector<Mesh::Tri>* tris) {
+  std::map<std::pair<int, int>, int> side;  // directed edge -> refused triangle, -1 a kept one
+  for (size_t i = 0; i < tris->size(); i++)
+    for (int k = 0; k < 3; k++) side[{(*tris)[i][k], (*tris)[i][(k + 1) % 3]}] = -1;
+  for (size_t i = 0; i < refused.size(); i++)
+    for (int k = 0; k < 3; k++) side.emplace(std::make_pair(refused[i][k], refused[i][(k + 1) % 3]), (int)i);
+  std::vector<char> seen(refused.size(), 0);
+  for (size_t i = 0; i < refused.size(); i++) {
+    if (seen[i]) continue;
+    std::vector<int> group{(int)i};
+    seen[i] = 1;
+    bool closed = true;
+    for (size_t j = 0; j < group.size(); j++)
+      for (int k = 0; k < 3; k++) {
+        const Mesh::Tri& t = refused[group[j]];
+        const auto it = side.find({t[(k + 1) % 3], t[k]});
+        if (it == side.end()) closed = false;
+        else if (it->second >= 0 && !seen[it->second]) seen[it->second] = 1, group.push_back(it->second);
+      }
+    if (closed && group.size() <= kHole)
+      for (int j : group) tris->push_back(refused[j]);
+  }
+}
+
 // The part of the sheet to keep: the one that holds most of the sheet so far, or the largest; and
-// pieces of the sheet so far that were cut off from it.
-std::vector<Mesh::Tri> onePart(const std::vector<Mesh::Tri>& t, const std::set<Mesh::Tri>& before) {
+// pieces of the sheet so far that were cut off from it, or with a flat area (even: triangles of one).
+std::vector<Mesh::Tri> onePart(const std::vector<Mesh::Tri>& t, const std::set<Mesh::Tri>& before, const std::set<Mesh::Tri>& even) {
   std::map<std::pair<int, int>, int> edge;
   std::vector<int> up(t.size());
   for (size_t i = 0; i < t.size(); i++) up[i] = (int)i;
@@ -298,9 +523,10 @@ std::vector<Mesh::Tri> onePart(const std::vector<Mesh::Tri>& t, const std::set<M
       const auto it = edge.emplace(std::make_pair(std::min(a, b), std::max(a, b)), i);
       if (!it.second) up[root(i)] = root(it.first->second);
     }
-  std::vector<int> old(t.size(), 0), count(t.size(), 0);
+  std::vector<int> old(t.size(), 0), count(t.size(), 0), level(t.size(), 0);
   for (int i = 0; i < (int)t.size(); i++) {
     count[root(i)]++;
+    level[root(i)] += (int)even.count(t[i]);
     old[root(i)] += before.size() >= kSettled && before.count(sameStart(t[i]));
   }
   int best = -1, big = -1;
@@ -312,7 +538,7 @@ std::vector<Mesh::Tri> onePart(const std::vector<Mesh::Tri>& t, const std::set<M
   std::vector<Mesh::Tri> out;
   for (int i = 0; i < (int)t.size(); i++) {
     const int r = root(i);
-    if (r == best || (count[r] >= (int)kPiece && 2 * old[r] >= count[r])) out.push_back(t[i]);
+    if (r == best || (count[r] >= (int)kPiece && (2 * old[r] >= count[r] || level[r] >= (int)kPiece))) out.push_back(t[i]);
   }
   return out;
 }
@@ -410,11 +636,33 @@ static void pickPhotos(const Mesh::Input& in, Mesh::Output* out) {
   for (int v : chosen) *std::find(out->photos.begin(), out->photos.end(), -1) = v;
 }
 
-Mesh::Output Mesh::build(const Input& in) {
+Mesh::Output Mesh::build(const Input& given) {
   Output out;
   const auto t0 = std::chrono::steady_clock::now();
   auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
-  if (in.points.size() < 20 || in.views.empty()) return out;
+  if (given.points.size() < 20 || given.views.empty()) return out;
+
+  // The points of the flat areas, moved onto them.
+  Input in = given;
+  std::vector<int> plane(in.points.size(), -1);
+  {
+    std::vector<double> dist(in.points.size(), 1e300);
+    for (size_t i = 0; i < in.points.size(); i++)
+      for (int k = 0; k < in.points[i].n; k++)
+        dist[i] = std::min(dist[i], cv::norm(in.views[in.points[i].view[k]].pose.center() - in.points[i].X));
+    for (const Plane& P : findPlanes(in.points, dist, in.planes)) {
+      out.planes.emplace_back();
+      for (int i : P.on) {
+        Point& q = in.points[i];
+        const Vec3d d = P.n * (-(1 - kPlaneLeft) * P.n.dot(q.X - P.at));
+        plane[i] = (int)out.planes.size() - 1;
+        out.planes.back().push_back(q.id);
+        out.shift[q.id] = d;
+        q.X += d;
+      }
+    }
+  }
+  out.msPlanes = ms();
 
   // The cells: the best known points first, each far enough from the others to add shape rather
   // than noise.
@@ -444,7 +692,7 @@ Mesh::Output Mesh::build(const Input& in) {
   out.corners = (int)point.size() - 4;
   out.cells = (int)(dt.cell.size() - dt.dead.size());
   if (out.corners < 10) return out;
-  out.msCells = ms();
+  out.msCells = ms() - out.msPlanes;
 
   // Lines of sight.
   const size_t nc = dt.cell.size();
@@ -474,7 +722,7 @@ Mesh::Output Mesh::build(const Input& in) {
       if (known && c >= 0) solid[c] += (float)w;
       out.rays++;
     }
-  out.msRays = ms() - out.msCells;
+  out.msRays = ms() - out.msCells - out.msPlanes;
 
   // The minimum cut. A triangle's shape counts by the angle its plane makes with the spheres
   // around the cells it separates: on a well sampled surface both are large and on their own side.
@@ -498,6 +746,15 @@ Mesh::Output Mesh::build(const Input& in) {
       solid[c] += (float)kStick;
       empty[o] += (float)kStick;
     }
+  auto flat = [&](int c, int f) {  // within one flat area
+    int P = -2;
+    for (int i = 0; i < 3; i++) {
+      const int v = dt.cell[c].v[Delaunay::kFace[f][i]], q = v < 4 ? -1 : plane[point[v]];
+      if (q < 0 || (P >= 0 && q != P)) return false;
+      P = q;
+    }
+    return true;
+  };
   std::vector<int> node(nc, -1);
   cv::detail::GCGraph<float> g(out.cells, 2 * out.cells);
   std::vector<Vec3d> center(nc);
@@ -522,14 +779,15 @@ Mesh::Output Mesh::build(const Input& in) {
       const int o = dt.cell[c].n[f];
       if (o < c) continue;  // also outside
       const int of = (int)(std::find(dt.cell[o].n.begin(), dt.cell[o].n.end(), c) - dt.cell[o].n.begin());
-      const double shape = kShape * (1 - std::min(cosine(c, f), cosine(o, of)));
+      const double shape = flat(c, f) ? 0 : kShape * (1 - std::min(cosine(c, f), cosine(o, of)));
       g.addEdges(node[c], node[o], (float)(pass[c][f] + (sheet[o][of] ? 0 : shape)), (float)(pass[o][of] + (sheet[c][f] ? 0 : shape)));
     }
   g.maxFlow();
-  out.msCut = ms() - out.msRays - out.msCells;
+  out.msCut = ms() - out.msRays - out.msCells - out.msPlanes;
 
   // The triangles between an empty and a solid cell that some view confirms.
-  std::vector<Tri> tris;
+  std::vector<Tri> tris, refused;
+  std::set<Tri> evens;
   for (int c = 0; c < (int)nc; c++) {
     if (node[c] < 0 || g.inSourceSegment(node[c])) continue;  // a solid cell: its faces point into the empty one
     for (int f = 0; f < 4; f++) {
@@ -579,22 +837,46 @@ Mesh::Output Mesh::build(const Input& in) {
       double edge = 0;
       for (int i = 0; i < 3; i++) edge = std::max(edge, cv::norm(X[i] - X[(i + 1) % 3]));
       edge *= in.K.fx / cv::norm(a->pose.center() - m) / in.size.width;
+      const bool even = flat(c, f);
+      if (even) evens.insert(ids(c, f));
+      auto refuse = [&] {
+        if (edge < kHoleEdge) refused.push_back(ids(c, f));
+      };
+      double zNear = 1e300, zFar = 0;
+      for (const Vec3d& x : X) {
+        const double z = toCamera(a->pose, x)[2];
+        zNear = std::min(zNear, z);
+        zFar = std::max(zFar, z);
+      }
+      if (!even && edge > kLongEdge && zFar > kDepths * zNear) {
+        out.tooLong++;
+        continue;
+      }
+      const Vec3d toA = a->pose.center() - m;
+      if (!even && edge > kLongEdge && n.dot(toA) < kMinFacingLong * cv::norm(toA)) {
+        out.unclear++;
+        refuse();
+        continue;
+      }
       if (edge > kSameEdge && !had) {
         out.tooLong++;
         continue;
       }
       const int of = (int)(std::find(dt.cell[o].n.begin(), dt.cell[o].n.end(), c) - dt.cell[o].n.begin());
       const bool shown = on[o][of] >= kSupport;  // other points lie on it
-      const Look l = shown ? Look::Same : b && edge > kSmallEdge ? look(in.K, X, *a, *b) : Look::Unclear;
+      // A flat area is known by its points: views of it may well differ, by a reflection.
+      const Look l = shown || even ? Look::Same : b && edge > kSmallEdge ? look(in.K, X, *a, *b) : Look::Unclear;
       if (l == Look::Different || (l == Look::Unclear && edge > kPlainEdge && !had)) {
         (l == Look::Different ? out.different : out.unclear)++;
+        refuse();
         continue;
       }
       tris.push_back(ids(c, f));
     }
   }
+  fillHoles(refused, &tris);
   out.kept = (int)tris.size();
-  out.tris = onePart(tris, before);
+  out.tris = onePart(tris, before, evens);
   std::map<int, Corner> corner;
   for (size_t v = 4; v < dt.p.size(); v++) {
     const Point& q = in.points[point[v]];
