@@ -1716,6 +1716,7 @@ struct Scanner::Impl {
   // given its views' poses, with the pixel noise its own reprojection errors show (at least 1 px).
   // Its largest axis, nearly always the depth, over the distance is the error.
   void updateConfidence(int id) {
+    if (ctl.size() < pts.size()) ctl.resize(pts.size() + 1024);
     const cv::Vec3d C = kfs[id].pose.center();
     for (const Track& t : tracks) {
       if (t.mp < 0 || pts[t.mp].bad) continue;
