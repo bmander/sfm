@@ -331,6 +331,30 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
     const int kfBefore = scanner.status().keyframes;
     const auto a = std::chrono::steady_clock::now();
     scanner.processFrame(in);
+    // SFM_DRAW=DIR[,STEP]: every STEP-th frame with its control points as the app draws them.
+    if (const char* e = std::getenv("SFM_DRAW")) {
+      const std::string arg = e;
+      const size_t comma = arg.find(',');
+      static int drawn = 0;
+      if (drawn++ % (comma == std::string::npos ? 100 : std::max(1, std::atoi(arg.c_str() + comma + 1))) == 0) {
+        cv::Mat img;
+        cv::cvtColor(in.gray, img, cv::COLOR_GRAY2BGR);
+        cv::resize(img, img, cv::Size(), 2, 2);
+        for (const sfm::ControlMark& k : scanner.controlMarks()) {
+          const double off = cv::norm(k.found - k.at), bad = std::clamp((off - 2.5) / 7.5, 0.0, 1.0);
+          if (k.kind == sfm::ControlMark::Missed) {
+            cv::circle(img, k.at * 2, 5, cv::Scalar(150, 150, 150), 1, cv::LINE_AA);
+          } else if (k.kind == sfm::ControlMark::Found || off > 2.5) {
+            const cv::Scalar c(0, 255 * std::min(1.0, 2 - 2 * bad), 255 * std::min(1.0, 2 * bad));
+            cv::line(img, k.at * 2, k.found * 2, c, 2, cv::LINE_AA);
+            cv::circle(img, k.found * 2, 6, c, 2, cv::LINE_AA);
+          } else {
+            cv::circle(img, k.found * 2, 2, cv::Scalar(120, 200, 80), -1, cv::LINE_AA);
+          }
+        }
+        cv::imwrite(cv::format("%s/draw%05d.jpg", arg.substr(0, comma).c_str(), drawn - 1), img);
+      }
+    }
     {
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
       (scanner.status().keyframes != kfBefore ? kfFrameMs : frameMs).push_back(ms);
