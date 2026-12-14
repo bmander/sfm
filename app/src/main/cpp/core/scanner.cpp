@@ -1710,8 +1710,9 @@ struct Scanner::Impl {
   }
 
   Mesh::Position position() const {
-    return [this](int id, cv::Vec3d* X) {
+    return [this](int id, cv::Vec3d* X, double* sigma) {
       *X = pts[id].X;
+      if (sigma) *sigma = ctl[id].error * cv::norm(pts[id].X - curPose.center());
       return !pts[id].bad;
     };
   }
@@ -1728,7 +1729,7 @@ struct Scanner::Impl {
     const cv::Mat half = kfLevels[id][0];
     {
       std::lock_guard<std::mutex> lk(mapMu);
-      mesh->addKeyframe(id, seen, {kfs[id].pose, half}, earlier, position());
+      mesh->addKeyframe(seen, {kfs[id].pose, half}, earlier, position());
     }
   }
 
@@ -3251,7 +3252,7 @@ struct Scanner::Impl {
         }
         snap->numSparse = (int)out->size();
         for (const Mesh::Tri& t : mesh->triangles()) {
-          if (!t.opaque() || pts[t.v[0]].bad || pts[t.v[1]].bad || pts[t.v[2]].bad) continue;
+          if (pts[t.v[0]].bad || pts[t.v[1]].bad || pts[t.v[2]].bad) continue;
           for (int id : t.v) surface->push_back(vertex(pts[id].X, pts[id].bgr[2], pts[id].bgr[1], pts[id].bgr[0]));
         }
         // Dense: the chunk list. Frozen chunks are shared as they are; an open chunk's visible
