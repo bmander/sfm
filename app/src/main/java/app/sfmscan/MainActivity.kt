@@ -144,6 +144,7 @@ class MainActivity : ComponentActivity() {
     private val scanGeometry get() = scanIntrinsics?.geometry
     @Volatile private var physicalId: String? = null  // live lens of a logical multi-camera
     @Volatile private var frameMidOffsetNs = -1L       // sensor timestamp to mid-frame, from capture results
+    @Volatile private var frameReadoutNs = 0L          // first row to last row, from capture results
     @Volatile private var frameClockIsImuClock = false  // this scan's frame timestamps compare with the IMU's
     @Volatile private var recorder: DatasetRecorder? = null
     private val resultTimestamps = LongArray(256)     // recent SENSOR_TIMESTAMPs, guarded by itself
@@ -1047,7 +1048,7 @@ class MainActivity : ComponentActivity() {
                 w, h, up[0], up[1], up[2], if (frameClockIsImuClock) tNs * 1e-9 else -1.0,
             )
             rec?.addFrame(image, tNs)
-            if (scanning) overlay.update(tracks, w, h, image.imageInfo.rotationDegrees)
+            if (scanning) overlay.update(tracks, w, h, image.imageInfo.rotationDegrees, Native.controlMarks())
         } finally {
             image.close()
         }
@@ -1083,7 +1084,7 @@ class MainActivity : ComponentActivity() {
             String.format(
                 Locale.US, "inertial config: %s, R_cam_imu %s, p_cam_imu %s m, time offset %.2f ms (%s)",
                 if (useImu) "on" else "off", r?.joinToString(" ") { fmt(it) }, p.joinToString(" ") { fmt(it) },
-                td * 1e3, if (tdNs >= 0) "half exposure + half rolling-shutter skew" else "unknown, 0",
+                td * 1e3, if (tdNs >= 0) "half exposure + half rolling-shutter skew + ${CAMERA_LAG_NS / 1e6} ms lag" else "unknown, 0",
             ),
         )
         val focus = scanFocus(l, frameMeta)
@@ -1093,7 +1094,7 @@ class MainActivity : ComponentActivity() {
         val distortion = intr.distortion?.takeIf { intr.geometry == Geometry.RAW }?.map { it.toString().toDouble() }?.toDoubleArray()
         if (distortion != null) Log.i(TAG, "scan: the scanner undistorts the raw frames with ${distortion.joinToString(" ")} (OpenCV k1 k2 p1 p2 k3)")
         Native.start(
-            w, h, k[0], k[1], k[2], k[3], if (useImu) r + p + doubleArrayOf(td) else null,
+            w, h, k[0], k[1], k[2], k[3], if (useImu) r + p + doubleArrayOf(td, frameReadoutNs * 1e-9) else null,
             focus.nativeDiopters(), focus.nativeFocalMm(), distortion,
         )
         rec?.setCalibration(
@@ -1112,7 +1113,7 @@ class MainActivity : ComponentActivity() {
                 append("R_cam_imu ${(r ?: IDENTITY).joinToString(" ") { fmt(it) }}\n")
                 append("p_cam_imu ${p.joinToString(" ") { fmt(it) }}\n")
                 append("sensor_orientation $sensorOrientation\n")
-                if (tdNs >= 0) append(String.format(Locale.US, "time_offset %.6f\n", td))
+                if (tdNs >= 0) append(String.format(Locale.US, "time_offset %.6f\ntime_offset_lag %.6f\n", td, CAMERA_LAG_NS * 1e-9))
                 // realtime: frame and IMU timestamps are on one clock (see timestampsComparable).
                 append("timestamp_source ${if (comparable) "realtime" else "unknown"}\n")
                 append("device ${Build.MANUFACTURER} ${Build.MODEL}\n")
@@ -1177,7 +1178,8 @@ class MainActivity : ComponentActivity() {
      * Records each capture's sensor timestamp (to confirm the analysis frames carry the same one)
      * and how far mid-frame is from it: SENSOR_TIMESTAMP marks the start of exposure of the
      * first row; the middle row is mid-exposure half a rolling-shutter readout later. That
-     * offset is the scanner's initial time offset td (t_imu = t_camera + td). Camera thread.
+     * offset, plus the measured [CAMERA_LAG_NS], is the scanner's initial time offset td
+     * (t_imu = t_camera + td). Camera thread.
      */
     private fun noteTiming(m: FrameMeta, result: TotalCaptureResult) {
         synchronized(resultTimestamps) {
@@ -1189,7 +1191,10 @@ class MainActivity : ComponentActivity() {
         // which the scanner refines. They are not recorded as this frame's metadata.
         val exposure = m.exposureNs ?: result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
         val skew = m.skewNs ?: result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)
-        if (exposure != null && skew != null) frameMidOffsetNs = exposure / 2 + skew / 2
+        if (exposure != null && skew != null) {
+            frameMidOffsetNs = exposure / 2 + skew / 2 + CAMERA_LAG_NS
+            frameReadoutNs = skew
+        }
     }
 
     /**
@@ -1740,7 +1745,14 @@ class MainActivity : ComponentActivity() {
             val k = listOf("fx", "fy", "cx", "cy").map { nums(it)!![0].toFloat() }
             val r = nums("R_cam_imu")?.takeIf { it.size == 9 }?.toDoubleArray()
             val p = nums("p_cam_imu")?.takeIf { it.size == 3 }?.toDoubleArray() ?: doubleArrayOf(0.0, 0.0, 0.0)
-            val td = nums("time_offset")?.firstOrNull() ?: 0.0
+            // Recordings without time_offset_lag were made before it was known.
+            val td = (nums("time_offset")?.firstOrNull() ?: 0.0) +
+                (if (calib["time_offset"] != null && calib["time_offset_lag"] == null) CAMERA_LAG_NS * 1e-9 else 0.0)
+            val readout = runCatching {
+                val rows = File(folder, "frame_meta.csv").readLines()
+                val col = rows[0].removePrefix("#").split(',').indexOf("rolling_shutter_skew_ns")
+                rows.drop(1).mapNotNull { it.split(',').getOrNull(col)?.toDoubleOrNull() }.sorted().let { it[it.size / 2] } * 1e-9
+            }.getOrDefault(0.0)
             val clocksMatch = calib["timestamp_source"]?.trim() != "unknown"
             val gyro = readSamples(File(folder, "gyro.csv"))
             val accel = readSamples(File(folder, "accel.csv"))
@@ -1759,7 +1771,7 @@ class MainActivity : ComponentActivity() {
             // Raw recordings: the frames' distortion about K, as the live scan would have passed it.
             val distortion = nums("distortion_opencv")?.takeIf { it.size == 5 }?.toDoubleArray()
             if (distortion != null) Log.i(TAG, "replay: raw frames, the scanner undistorts with ${distortion.joinToString(" ")}")
-            Native.start(w, h, k[0], k[1], k[2], k[3], if (useImu) r + p + doubleArrayOf(td) else null, focusD, focalMm, distortion)
+            Native.start(w, h, k[0], k[1], k[2], k[3], if (useImu) r + p + doubleArrayOf(td, readout) else null, focusD, focalMm, distortion)
             var gi = 0
             var ai = 0
             var ri = -1
@@ -1853,6 +1865,10 @@ class MainActivity : ComponentActivity() {
         val ANALYSIS_SIZE = Size(640, 480)
         const val MIN_FEATURES = 150  // the scanner needs this many corners to start a map
         const val PREROLL_NS = 1_000_000_000L  // IMU data given to a scan from before its first frame
+        // How much later than timestamp + exposure / 2 + skew / 2 the middle row is exposed on the
+        // IMU clock. Measured on the Pixel 11 Pro's main camera (image motion against the gyro):
+        // 3 to 6 ms, at 8 and at 33 ms exposure.
+        const val CAMERA_LAG_NS = 4_400_000L
         const val FRAME_LATE_MS = 33.0  // a replayed frame later than this would have cost live frames
         const val PIN_WATCHDOG_MS = 5000L  // a pinned physical stream must deliver results by then
         const val STATUS_IMU_CHARS = 64  // the inertial status line: one line, cut with an ellipsis

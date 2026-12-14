@@ -444,6 +444,7 @@ struct Scanner::Impl {
   int ctlWideAt = -1000;             // frame of the last wide search
   int ctlDriftN = 0;                 // frames in a row that agreed on a drift (driftFrom)
   Pose ctlDrift;                     // the last one's corrected pose relative to the tracked one
+  int ctlHeld = 0;                   // keyframes put off while a drift is being confirmed
   static constexpr int kControlViews = 4, kControlMinObs = 3;
 
   // Held by processFrame, and by finish() to collect the last back end: the app calls finish()
@@ -3211,7 +3212,10 @@ void Scanner::processFrame(const FrameInput& in, std::vector<float>* overlay) {
       } else {
         m.onTracked();
         if (m.ctlMode != Config::Control::Off) m.controlStep(pyr);
-        if (m.wantKeyframe()) m.insertKeyframe(in, gray, pyr);
+        // No new geometry from a pose the old map contradicts, until that is settled (a third of a
+        // second at most: the tracks need keyframes to live on).
+        if (m.ctlDriftN == 0) m.ctlHeld = 0;
+        if (m.wantKeyframe() && (m.ctlDriftN == 0 || m.ctlHeld++ >= 10)) m.insertKeyframe(in, gray, pyr);
       }
       break;
     }

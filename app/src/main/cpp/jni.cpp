@@ -93,7 +93,8 @@ void maybeLogStatus(const sfm::Scanner& s, double timestamp) {
 
 extern "C" {
 
-// imu: null for visual-only, else R_cam_imu (9, row-major), p_cam_imu (3), time offset (1).
+// imu: null for visual-only, else R_cam_imu (9, row-major), p_cam_imu (3), time offset (1) and
+// the rolling-shutter readout of a frame in seconds (1, 0 when unknown: sfm::Config::readoutS).
 // focusDiopters / focalLengthMm: sfm::Config's, 0 when unknown; informational (the per-capture
 // lens calibration already gives the K for the locked focus).
 // distortion: null for pinhole frames, else the frames' lens distortion about K, OpenCV order
@@ -121,13 +122,15 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
     for (int i = 0; i < 9; i++) cfg.imu.R_cam_imu.val[i] = v[i];
     cfg.imu.p_cam_imu = cv::Vec3d(v[9], v[10], v[11]);
     cfg.imu.timeOffset = v[12];
+    if (env->GetArrayLength(imu) >= 14) env->GetDoubleArrayRegion(imu, 13, 1, &cfg.readoutS);
   }
   auto s = std::make_shared<sfm::Scanner>(K, cv::Size(w, h), cfg);
   resetStatusLog();
   LOGI("start %dx%d f=%.1f,%.1f c=%.1f,%.1f imu %s, focus %.3f dpt, lens %.2f mm, "
-       "distortion %g %g %g %g %g",
+       "distortion %g %g %g %g %g, readout %.2f ms",
        w, h, fx, fy, cx, cy, cfg.imu.enabled ? "on" : "off", cfg.focusDiopters, cfg.focalLengthMm,
-       cfg.distortion[0], cfg.distortion[1], cfg.distortion[2], cfg.distortion[3], cfg.distortion[4]);
+       cfg.distortion[0], cfg.distortion[1], cfg.distortion[2], cfg.distortion[3], cfg.distortion[4],
+       cfg.readoutS * 1e3);
   std::lock_guard<std::mutex> lk(gMu);
   gScanner = s;
   gScanId++;
@@ -208,6 +211,22 @@ JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_processBitmap(JNIEnv* env,
   AndroidBitmap_unlockPixels(env, bitmap);
   maybeLogStatus(*s, timestamp);
   return toArray(env, overlay);
+}
+
+// The control points of the last processed frame (sfm::Scanner::controlMarks), from the thread that
+// feeds frames. 7 values of sfm::ControlStatus (expected, searched, found, median offset in pixels,
+// rejoined, merged, corrections), then 5 per point: kind (sfm::ControlMark::Kind), where the map
+// puts it (x, y), where it was found (x, y).
+JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_controlMarks(JNIEnv* env, jobject) {
+  std::shared_ptr<sfm::Scanner> s = scanner();
+  if (!s) return nullptr;
+  const sfm::ControlStatus c = s->controlStatus();
+  const std::vector<sfm::ControlMark>& m = s->controlMarks();
+  std::vector<float> v = {(float)c.expected, (float)c.searched, (float)c.found,      (float)c.offsetPx,
+                          (float)c.rejoined, (float)c.merged,   (float)c.corrections};
+  v.reserve(v.size() + 5 * m.size());
+  for (const sfm::ControlMark& k : m) v.insert(v.end(), {(float)k.kind, k.at.x, k.at.y, k.found.x, k.found.y});
+  return toArray(env, v);
 }
 
 // Inertial samples straight from the sensor thread: seconds, device axes.

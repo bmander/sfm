@@ -27,7 +27,8 @@ object Native {
     /**
      * Starts a new scan for frames of this size and these pinhole intrinsics, in pixels.
      * `imu` is null for a visual-only scan, or R_cam_imu (9, row-major), p_cam_imu (3, metres)
-     * and the initial time offset td (seconds, t_imu = t_camera + td): see sfm::ImuConfig.
+     * the initial time offset td (seconds, t_imu = t_camera + td), see sfm::ImuConfig, and the
+     * rolling-shutter readout of a frame (seconds, 0 when unknown; sfm::Config::readoutS).
      * `focusDiopters` (1/m) and `focalLengthMm`: the locked focus distance and the lens focal
      * length, 0 when unknown (sfm::Config; informational, the K passed is already the one for
      * the locked focus). `distortion`: null for pinhole frames
@@ -55,6 +56,17 @@ object Native {
 
     /** Feeds one ARGB_8888 bitmap frame (replay of recorded frames). */
     external fun processBitmap(bitmap: Bitmap, upX: Float, upY: Float, upZ: Float, timestamp: Double): FloatArray?
+
+    /**
+     * The control points (long-lived map points looked for in every frame) of the last frame
+     * given to [processYuv]; call from the same thread. [CONTROL_HEADER] values: points expected
+     * in view, looked for and found over the last second, median offset in pixels (-1 unknown),
+     * rejoined, merged, drift corrections. Then [CONTROL_STRIDE] per point: kind (0 followed,
+     * 1 looked for and found, 2 not found), x, y where the map puts it, x, y where it was found.
+     */
+    external fun controlMarks(): FloatArray?
+    const val CONTROL_HEADER = 7
+    const val CONTROL_STRIDE = 5
 
     /** One gyroscope sample: seconds, rad/s in device axes. Any thread, in time order. */
     external fun addGyro(t: Double, x: Float, y: Float, z: Float)
