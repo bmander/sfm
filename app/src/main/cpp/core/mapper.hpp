@@ -108,6 +108,9 @@ struct MapperResult {
   std::vector<Split> splits;
   cv::Vec3d gravity;                         // levelled: (0, 0, -g)
   cv::Matx33d level = cv::Matx33d::eye();    // the levelling rotation applied
+  // Per keyframe k: how far its rotation to k+1 is from what the gyro measured (deg), in the job
+  // and as solved; -1 without an IMU link.
+  std::vector<double> gyroBefore, gyroAfter;
   double ms = 0;
   int iterations = 0;
 };
@@ -129,7 +132,10 @@ RevisitInput revisitInput(const MapperJob& job);
 //     monitor does not widen it, reviewer (d)). A change over 3% passes only as `needsConfirm`: the caller applies it
 //     only when the next pass, from the same map, agrees on scale within 1%;
 //  4. with that similarity removed, no keyframe moves relative to its temporal neighbour by more
-//     than 2 cm + 2% of their baseline or 0.5 deg;
+//     than 2 cm + 2% of their baseline or 0.5 deg. A larger turn is let through where the gyro
+//     says that it was the map that was wrong: the solved rotation within 0.25 deg of it and at
+//     most half as far as before. Without that, one bad pair of keyframes at the start (two-view
+//     initialisation) had every pass rejected for good, as no pass was let through to mend it;
 //  5. (with `prev`; the lead's outlier guard) the observations the pass would remove as outliers
 //     number at most the previous applied pass's removals plus the observations added since, at
 //     the rate the previous applied pass left outside the Huber width:
@@ -151,6 +157,7 @@ struct MapperGate {
   cv::Vec3d tiltAxis = cv::Vec3d(0, 0, 1);  // where the similarity takes the vertical (R z)
   double worstMoveM = 0, worstMoveLimitM = 0, worstTurnDeg = 0;
   int worstKf = -1;
+  int mended = 0;  // larger turns let through: towards the gyro
   bool wide = false;
   bool needsConfirm = false;  // passed, but its scale change is over 3%
   size_t obs = 0;             // the job's observations

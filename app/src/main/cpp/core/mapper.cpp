@@ -273,6 +273,22 @@ MapperResult runMapperPass(const MapperJob& jobIn, const ImuLog& log, const Mapp
 
   out.inlierBefore = inlierFraction(viReprojResiduals(p, rs), p.huber);
   out.solve = viBundleAdjustSparse(p, o.maxIterations, rs);
+  out.gyroBefore.assign(nK, -1);
+  out.gyroAfter.assign(nK, -1);
+  for (int k = 0; k + 1 < nK; k++) {
+    if (!p.preint[k].valid()) continue;
+    const cv::Matx33d gyro = p.preint[k].deltaR(p.kfs[k].bg);
+    auto off = [&](const Pose& a, const Pose& b) {
+      cv::Matx33d Ra, Rb;
+      cv::Vec3d x;
+      bodyFromCameraPose(a, job.imu, &Ra, &x);
+      bodyFromCameraPose(b, job.imu, &Rb, &x);
+      const cv::Matx33d E = gyro.t() * (Ra.t() * Rb);
+      return std::acos(std::max(-1.0, std::min(1.0, (cv::trace(E) - 1) / 2))) * 180 / CV_PI;
+    };
+    out.gyroBefore[k] = off(job.kfs[k].pose, job.kfs[k + 1].pose);
+    out.gyroAfter[k] = off(p.kfs[k].pose, p.kfs[k + 1].pose);
+  }
   out.initialCost = out.solve.initialCost;
   out.finalCost = out.solve.finalCost;
   out.iterations = out.solve.iterations;
@@ -432,7 +448,10 @@ MapperGate gateMapperResult(const MapperJob& job, const MapperResult& r, bool wi
       g.worstMoveLimitM = limit;
       g.worstKf = k + 1;
     }
-    g.worstTurnDeg = std::max(g.worstTurnDeg, turn);
+    const bool mended = k < (int)r.gyroAfter.size() && r.gyroAfter[k] >= 0 && r.gyroAfter[k] < 0.25 &&
+                        r.gyroAfter[k] < 0.5 * r.gyroBefore[k];
+    if (mended && turn > 0.5) g.mended++;
+    else g.worstTurnDeg = std::max(g.worstTurnDeg, turn);
   }
   const double maxScale = wide ? 0.5 : scaleBound, maxTilt = wide ? 5.0 : 1.0;
   char buf[160];

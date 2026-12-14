@@ -2579,6 +2579,7 @@ struct Scanner::Impl {
     s->mapperApplied = mapr.applied;
     s->mapperRefused = mapr.refused;
     s->mapperRejected = mapr.rejected;
+    if (!mapr.reasons.empty()) s->mapperReason = mapr.reasons.back();
     s->mapperHold = mapr.lastHold;
     s->mapEpoch = mapEpoch;
   }
@@ -2658,6 +2659,7 @@ struct Scanner::Impl {
                   100 * r.inlierAfter, 100 * (g.scale - 1), g.tiltDeg, 1e3 * g.worstMoveM, 1e3 * g.worstMoveLimitM,
                   g.worstTurnDeg, r.outliers.size(), g.outlierLimit, r.ms, g.pass ? "applied" : mapr.pending && g.needsConfirm ? "PENDING: " : "REJECTED: ",
                   g.pass ? confirm.c_str() : g.reason.c_str());
+    if (say && g.mended) std::printf("mapper: %d keyframes turned over 0.5 deg against their neighbours, towards the gyro\n", g.mended);
     if (!g.pass) {
       if (!(g.needsConfirm && mapr.pending)) {
         mapr.rejected++;
@@ -3928,6 +3930,7 @@ std::string describe(const InertialStatus& s) {
   if (s.mapperOn) {
     add(" | mapper: %d passes, %d applied (epoch %llu), %d rejected, %d refused, last solve %.1f s", s.mapperPasses, s.mapperApplied,
         (unsigned long long)s.mapEpoch, s.mapperRejected, s.mapperRefused, 1e-3 * s.mapperMs);
+    if (!s.mapperReason.empty()) add(", last rejected: %s", s.mapperReason.c_str());
     if (s.mapperHold > 0) add(", HELD by %d unassociated revisit pairs", s.mapperHold);
   }
   if (s.leverArmFitted)

@@ -221,6 +221,7 @@ struct InertialStatus {
   double mapperMs = 0;  // the last pass's solve
   int mapperPasses = 0, mapperApplied = 0, mapperRefused = 0, mapperRejected = 0, mapperHold = 0;
   uint64_t mapEpoch = 0;
+  std::string mapperReason;  // why the last rejected pass was
 };
 // One line, e.g. "inertial Aligning: waiting for motion (scale sigma 7.2%, motion alone 6.9%) |
 // 22 kf 8.6 s accel 0.12 m/s2 chi2 1.4 grav 0.28 deg | image-gyro 0.04 deg/kf 0.02 deg/frame
