@@ -1735,6 +1735,9 @@ struct Scanner::Impl {
     in.size = size;
     in.before = mesh->triangles();
     in.points.clear();
+    std::vector<char> corner(pts.size(), 0);
+    for (const Mesh::Tri& t : in.before)
+      for (int id : t) corner[id] = 1;
     in.views.clear();
     for (size_t k = 0; k < kfs.size(); k++)
       in.views.push_back({kfs[k].pose, k < kfLevels.size() && !kfLevels[k].empty() ? kfLevels[k][0] : cv::Mat()});
@@ -1747,7 +1750,7 @@ struct Scanner::Impl {
       q.X = mp.X;
       // The error was measured over the distance at the last keyframe that saw it.
       q.sigma = std::max(0.001, (double)ctl[p].error) * cv::norm(mp.X - kfs[mp.obs.back().kf].pose.center());
-      q.corner = c >= 0.5f && !ctl[p].views.empty();
+      q.corner = c >= (corner[p] ? 0.35f : 0.5f) && !ctl[p].views.empty();  // one of the sheet so far stays longer
       q.weight = c;
       const int n = (int)mp.obs.size();
       q.n = std::min(n, Mesh::kViews);
@@ -1779,10 +1782,16 @@ struct Scanner::Impl {
     if (dbg)
       std::printf("mesh: frame %d, %zu points, %d corners, %d cells, %d rays, %zu triangles; cells %.0f rays %.0f cut %.0f all %.0f ms\n",
                   mjob.at, mjob.in.points.size(), o.corners, o.cells, o.rays, o.tris.size(), o.msCells, o.msRays, o.msCut, o.ms);
+    const Mesh::Depth was = dbg ? mesh->depth(curPose, position()) : Mesh::Depth();
     {
       std::lock_guard<std::mutex> lk(mapMu);
       mesh->set(std::move(mjob.out.tris));
       for (const auto& r : mjob.renamed) mesh->rename(r[0], r[1]);
+    }
+    if (dbg) {
+      const Mesh::Depth is = mesh->depth(curPose, position());
+      const int a = cv::countNonZero(was.tri >= 0), b = cv::countNonZero(is.tri >= 0), gone = cv::countNonZero((was.tri >= 0) & (is.tri < 0));
+      std::printf("mesh swap: frame %d, covered %d -> %d of %d, uncovered %d\n", frameIdx, a, b, (int)is.tri.total(), gone);
     }
     markDirty(true);
   }
@@ -2190,6 +2199,7 @@ struct Scanner::Impl {
       marks.push_back({kind, captured(at), captured(found), confidence(ctl[id].error)});
     };
     int expected = 0, away = 0;
+    std::vector<char> behind(pts.size(), 0);
     for (size_t id = 0; id < pts.size(); id++) {
       ControlPoint& c = ctl[id];
       if (pts[id].bad || (c.views.empty() && followed[id] < 0)) continue;
@@ -2202,17 +2212,20 @@ struct Scanner::Impl {
         mark((int)id, ControlMark::Tracked, at, tracks[followed[id]].px);
         continue;
       }
+      // Behind the surface: not shown unless it is found. It is looked for like any other: the
+      // surface may be wrong, or have drifted in front of an older part of the map.
       const float zf = front.at(at);
-      if (zf > 0 && (curPose.R * pts[id].X + curPose.t)[2] > 1.04 * zf) continue;  // behind the surface
+      const bool hidden = zf > 0 && (curPose.R * pts[id].X + curPose.t)[2] > 1.04 * zf;
+      behind[id] = hidden;
       const ControlView* v = controlView((int)id, curPose);
       if (v && frameIdx - c.lastSeen > 60) old.push_back({(int)id, at, v});
       if (!v) {
-        mark((int)id, ControlMark::Unchecked, at, at);
+        if (!hidden) mark((int)id, ControlMark::Unchecked, at, at);
         continue;
       }
       expected++;
       if (frameIdx < c.nextTry) {
-        mark((int)id, c.fails ? ControlMark::Missed : ControlMark::Unchecked, at, at);
+        if (!hidden) mark((int)id, c.fails ? ControlMark::Missed : ControlMark::Unchecked, at, at);
         continue;
       }
       away += frameIdx - c.lastSeen > 60;
@@ -2233,7 +2246,8 @@ struct Scanner::Impl {
         return p.fails != r.fails ? p.fails < r.fails : p.nextTry != r.nextTry ? p.nextTry < r.nextTry : due[a].id < due[b].id;
       });
       for (size_t i = 0; i < k; i++) pick.push_back(due[q[i]]);
-      for (size_t i = k; i < q.size(); i++) mark(due[q[i]].id, ControlMark::Unchecked, due[q[i]].at, due[q[i]].at);
+      for (size_t i = k; i < q.size(); i++)
+        if (!behind[due[q[i]].id]) mark(due[q[i]].id, ControlMark::Unchecked, due[q[i]].at, due[q[i]].at);
     }
     searchControls(pick, pyr, 8 * s);
     size_t found = ctlId.size();
@@ -2247,7 +2261,7 @@ struct Scanner::Impl {
       for (const ControlCandidate& c : pick) {
         ControlPoint& p = ctl[c.id];
         const bool ok = j < ctlId.size() && ctlId[j] == c.id;
-        mark(c.id, ok ? ControlMark::Found : ControlMark::Missed, c.at, ok ? ctlPx[j] : c.at);
+        if (ok || !behind[c.id]) mark(c.id, ok ? ControlMark::Found : ControlMark::Missed, c.at, ok ? ctlPx[j] : c.at);
         if (ok) {
           off.push_back((float)cv::norm(ctlPx[j] - c.at));
           j++;

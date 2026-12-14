@@ -13,9 +13,10 @@
 // cell is kept if its interior looks the same in two views, or is small. Of those the part
 // connected to the sheet so far is the surface.
 //
+// The sheet so far counts as evidence, so that a triangle stays until lines of sight contradict it.
+//
 // It is rebuilt from the whole map on a background thread (build); triangles hold point ids, so
-// the sheet follows the map in between. The sheet hides what is behind it: points there are not
-// expected in the image.
+// the sheet follows the map in between.
 #pragma once
 
 #include <array>

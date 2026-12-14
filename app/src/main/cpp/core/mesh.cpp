@@ -17,11 +17,13 @@ using cv::Vec3d;
 constexpr double kApart = 4;         // corners, in standard deviations of their positions
 constexpr double kBehind = 3;        // how far behind a point is solid, in the same
 constexpr double kShape = 1.0;       // weight of a badly shaped triangle against one line of sight
+constexpr double kStick = 2;         // what a triangle of the sheet so far counts for, in lines of sight
 constexpr double kSameEdge = 0.35;   // longest edge, of the image width, where two views agree on the interior
 constexpr double kPlainEdge = 0.12;  // and where it is too plain to tell
 constexpr double kSmallEdge = 0.06;  // shorter ones hold too few pixels to judge: the labels decide
 constexpr double kMinFacing = 0.17;  // cosine between the view ray and the normal (80 degrees)
 constexpr double kSameLook = 0.65, kOtherLook = 0.35;  // correlation of the interior in two views
+constexpr size_t kPiece = 10;        // triangles in a part of the old sheet worth keeping when cut off
 constexpr size_t kSettled = 40;      // a smaller sheet gives way to a larger one elsewhere
 
 Vec3d toCamera(const Pose& P, const Vec3d& X) { return P.R * X + P.t; }
@@ -176,6 +178,12 @@ struct Delaunay {
 };
 constexpr int Delaunay::kFace[4][3];
 
+// The same triangle from the same side, whichever corner is listed first.
+Mesh::Tri sameStart(const Mesh::Tri& t) {
+  const int k = (int)(std::min_element(t.begin(), t.end()) - t.begin());
+  return {t[k], t[(k + 1) % 3], t[(k + 2) % 3]};
+}
+
 enum class Look { Same, Different, Unclear };  // a triangle's interior in two views
 
 // Carries the triangle's interior from one view to the other by its plane.
@@ -207,8 +215,9 @@ Look look(const Intrinsics& K, const std::array<Vec3d, 3>& X, const Mesh::View& 
   return c > kSameLook ? Look::Same : c < kOtherLook ? Look::Different : Look::Unclear;
 }
 
-// The part of the sheet to keep: the one that holds most of the sheet so far, or the largest.
-std::vector<Mesh::Tri> onePart(const std::vector<Mesh::Tri>& t, const std::vector<Mesh::Tri>& before) {
+// The part of the sheet to keep: the one that holds most of the sheet so far, or the largest; and
+// pieces of the sheet so far that were cut off from it.
+std::vector<Mesh::Tri> onePart(const std::vector<Mesh::Tri>& t, const std::set<Mesh::Tri>& before) {
   std::map<std::pair<int, int>, int> edge;
   std::vector<int> up(t.size());
   for (size_t i = 0; i < t.size(); i++) up[i] = (int)i;
@@ -222,24 +231,22 @@ std::vector<Mesh::Tri> onePart(const std::vector<Mesh::Tri>& t, const std::vecto
       const auto it = edge.emplace(std::make_pair(std::min(a, b), std::max(a, b)), i);
       if (!it.second) up[root(i)] = root(it.first->second);
     }
-  std::set<int> old;
-  if (before.size() >= kSettled)
-    for (const Mesh::Tri& q : before) old.insert(q.begin(), q.end());
-  std::vector<int> score(t.size(), 0), count(t.size(), 0);
+  std::vector<int> old(t.size(), 0), count(t.size(), 0);
+  for (int i = 0; i < (int)t.size(); i++) {
+    count[root(i)]++;
+    old[root(i)] += before.size() >= kSettled && before.count(sameStart(t[i]));
+  }
   int best = -1, big = -1;
   for (int i = 0; i < (int)t.size(); i++) {
-    const int r = root(i);
-    count[r]++;
-    for (int id : t[i]) score[r] += (int)old.count(id);
-  }
-  for (int i = 0; i < (int)t.size(); i++) {
-    if (count[i] && (best < 0 || score[i] > score[best])) best = i;
+    if (count[i] && (best < 0 || old[i] > old[best])) best = i;
     if (count[i] && (big < 0 || count[i] > count[big])) big = i;
   }
-  if (best < 0 || !score[best]) best = big;
+  if (best < 0 || !old[best]) best = big;
   std::vector<Mesh::Tri> out;
-  for (int i = 0; i < (int)t.size(); i++)
-    if (root(i) == best) out.push_back(t[i]);
+  for (int i = 0; i < (int)t.size(); i++) {
+    const int r = root(i);
+    if (r == best || (count[r] >= (int)kPiece && 2 * old[r] >= count[r])) out.push_back(t[i]);
+  }
   return out;
 }
 
@@ -262,10 +269,20 @@ Mesh::Output Mesh::build(const Input& in) {
   std::vector<int> order;
   for (size_t i = 0; i < in.points.size(); i++)
     if (in.points[i].corner) order.push_back((int)i);
-  std::sort(order.begin(), order.end(), [&](int a, int b) { return in.points[a].sigma < in.points[b].sigma; });
+  // The corners of the sheet so far come before all others, so that the same ones are chosen again.
+  std::set<Tri> before;
+  std::set<int> was;
+  for (const Tri& t : in.before) {
+    before.insert(sameStart(t));
+    was.insert(t.begin(), t.end());
+  }
+  std::sort(order.begin(), order.end(), [&](int a, int b) {
+    const bool p = was.count(in.points[a].id), q = was.count(in.points[b].id);
+    return p != q ? p : p ? in.points[a].id < in.points[b].id : in.points[a].sigma < in.points[b].sigma;
+  });
   std::vector<int> point(4, -1);  // of each vertex
   for (int i : order)
-    if (dt.insert(in.points[i].X, kApart * in.points[i].sigma) >= 0) point.push_back(i);
+    if (dt.insert(in.points[i].X, (was.count(in.points[i].id) ? 0.4 : 1.0) * kApart * in.points[i].sigma) >= 0) point.push_back(i);
   out.corners = (int)point.size() - 4;
   out.cells = (int)(dt.cell.size() - dt.dead.size());
   if (out.corners < 10) return out;
@@ -300,6 +317,26 @@ Mesh::Output Mesh::build(const Input& in) {
 
   // The minimum cut. A triangle's shape counts by the angle its plane makes with the spheres
   // around the cells it separates: on a well sampled surface both are large and on their own side.
+  auto ids = [&](int c, int f) {  // the face as a triangle of a sheet with c on its solid side
+    Tri t;
+    for (int i = 0; i < 3; i++) {
+      const int v = dt.cell[c].v[Delaunay::kFace[f][i]];
+      t[i] = v < 4 ? -1 : in.points[point[v]].id;
+    }
+    return t;
+  };
+  // The sheet so far is evidence too: it was seen. Its triangles say empty before and solid behind,
+  // and cost nothing for their shape.
+  std::vector<std::array<char, 4>> sheet(nc, {0, 0, 0, 0});
+  for (int c = 0; c < (int)nc && !before.empty(); c++)
+    for (int f = 0; f < 4 && dt.cell[c].live; f++) {
+      const Tri t = ids(c, f);
+      const int o = dt.cell[c].n[f];
+      if (o < 0 || t[0] < 0 || t[1] < 0 || t[2] < 0 || !before.count(sameStart(t))) continue;
+      sheet[c][f] = 1;
+      solid[c] += (float)kStick;
+      empty[o] += (float)kStick;
+    }
   std::vector<int> node(nc, -1);
   cv::detail::GCGraph<float> g(out.cells, 2 * out.cells);
   std::vector<Vec3d> center(nc);
@@ -325,7 +362,7 @@ Mesh::Output Mesh::build(const Input& in) {
       if (o < c) continue;  // also outside
       const int of = (int)(std::find(dt.cell[o].n.begin(), dt.cell[o].n.end(), c) - dt.cell[o].n.begin());
       const double shape = kShape * (1 - std::min(cosine(c, f), cosine(o, of)));
-      g.addEdges(node[c], node[o], (float)(pass[c][f] + shape), (float)(pass[o][of] + shape));
+      g.addEdges(node[c], node[o], (float)(pass[c][f] + (sheet[o][of] ? 0 : shape)), (float)(pass[o][of] + (sheet[c][f] ? 0 : shape)));
     }
   g.maxFlow();
   out.msCut = ms() - out.msRays - out.msCells;
@@ -371,17 +408,21 @@ Mesh::Output Mesh::build(const Input& in) {
           }
           if (pass2 == 0 && i == 2 && !a) pass2 = 2;
         }
-      if (!a) continue;
+      const bool had = sheet[c][f];  // confirmed before: stays unless two views now contradict it
+      if (!a) {
+        if (had) tris.push_back(ids(c, f));
+        continue;
+      }
       double edge = 0;
       for (int i = 0; i < 3; i++) edge = std::max(edge, cv::norm(X[i] - X[(i + 1) % 3]));
       edge *= in.K.fx / cv::norm(a->pose.center() - m) / in.size.width;
-      if (edge > kSameEdge) continue;
+      if (edge > kSameEdge && !had) continue;
       const Look l = b && edge > kSmallEdge ? look(in.K, X, *a, *b) : Look::Unclear;
-      if (l == Look::Different || (l == Look::Unclear && edge > kPlainEdge)) continue;
-      tris.push_back({in.points[point[v[0]]].id, in.points[point[v[1]]].id, in.points[point[v[2]]].id});
+      if (l == Look::Different || (l == Look::Unclear && edge > kPlainEdge && !had)) continue;
+      tris.push_back(ids(c, f));
     }
   }
-  out.tris = onePart(tris, in.before);
+  out.tris = onePart(tris, before);
   out.ms = ms();
   return out;
 }
