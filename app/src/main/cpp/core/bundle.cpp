@@ -473,23 +473,36 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
     Vec3d w = Vec3d(0, 0, 0), v = Vec3d(0, 0, 0);
   };
   std::vector<FrameOut> fo(nF);
-  auto fitInto = [&](FrameOut& f, const Pose& init, const std::vector<std::pair<int, cv::Point2f>>& tracks) {
-    f.pose = init;
+  // A frame's pose fitted to the final map, from each of the starts given: the fit with the most
+  // inliers counts if at least half of the frame's tracks on map points agree with it (within 3
+  // sigma). Starts can be far off: a frame's pose relative to its keyframe was recorded in the
+  // map as it was then, at a scale the solver may since have changed (before the scan became
+  // metric) by tens of percent.
+  auto fitInto = [&](FrameOut& f, const std::vector<Pose>& inits, const std::vector<std::pair<int, cv::Point2f>>& tracks) {
+    f.pose = inits.front();
     f.tracks = (int)tracks.size();
-    const Fit fit = refineFrame(K, init, tracks, byId, sigma);
-    if (!fit.ok || cv::norm(fit.pose.center() - init.center()) > 0.2) return;
+    int known = 0;
+    for (const auto& t : tracks) known += byId.count(t.first);
+    Fit best;
+    for (const Pose& init : inits) {
+      const Fit fit = refineFrame(K, init, tracks, byId, sigma);
+      if (fit.ok && fit.inliers > best.inliers) best = fit;
+    }
+    if (!best.ok || 2 * best.inliers < known) return;
     f.refined = true;
-    f.pose = fit.pose;
-    f.rms = fit.rms;
-    f.tracks = fit.inliers;
+    f.pose = best.pose;
+    f.rms = best.rms;
+    f.tracks = best.inliers;
     // (phi, rho) -> (phi, centre): d centre = -R^T rho.
     cv::Matx<double, 6, 6> J = cv::Matx<double, 6, 6>::zeros();
     for (int a = 0; a < 3; a++) J(a, a) = 1;
     for (int a = 0; a < 3; a++)
-      for (int b = 0; b < 3; b++) J(3 + a, 3 + b) = -fit.pose.R(b, a);
-    f.cov = J * fit.cov * J.t() * (calib * calib);
+      for (int b = 0; b < 3; b++) J(3 + a, 3 + b) = -best.pose.R(b, a);
+    f.cov = J * best.cov * J.t() * (calib * calib);
   };
+  // In time order, so that the last refined frame (a frame or two before) is a start too.
   size_t done = 0;
+  int lastRefined = -1;
   for (const auto& kv : recs) {
     if (++done % 64 == 0) report(0.2 + 0.5 * done / recs.size(), "Fitting every frame");
     const int k = kv.first;
@@ -508,7 +521,11 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
     f.status = r.source == PoseSource::Vision ? 2 : 1;
     f.pose = init;
     f.tracks = (int)r.tracks.size();
-    if (f.status == 2) fitInto(f, init, r.tracks);
+    if (f.status != 2) continue;
+    std::vector<Pose> inits = {init};
+    if (lastRefined >= 0 && frameT[k] - frameT[lastRefined] < 0.25) inits.push_back(fo[lastRefined].pose);
+    fitInto(f, inits, r.tracks);
+    if (f.refined) lastRefined = k;
   }
   // Keyframes: their final poses, fitted to the map's own observations (the bootstrap's first
   // keyframe had no live pose at all).
@@ -521,7 +538,7 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
       if (k < 0 || k >= nF) continue;
       fo[k] = FrameOut();
       fo[k].status = 2;
-      fitInto(fo[k], kfPose[i], seen[k]);
+      fitInto(fo[k], {kfPose[i]}, seen[k]);
     }
   }
   // Rotation rate (gyro, its bias at the nearest keyframe, camera axes) and velocity (from the
