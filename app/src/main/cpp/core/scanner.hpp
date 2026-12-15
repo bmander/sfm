@@ -422,6 +422,9 @@ class Scanner {
 
   // (frame index, pose) of every keyframe, for evaluation.
   std::vector<std::pair<int, Pose>> keyframePoses() const;
+  // The newest keyframe's (frame index, pose), as keyframePoses().back() without the copy; false
+  // before the first.
+  bool newestKeyframe(int* frame, Pose* pose) const;
   // The sparse map with its keyframe observations, for offline evaluation (e.g. a bundle
   // adjustment with the intrinsics free): points not marked bad, each with (keyframe index into
   // keyframePoses(), pixel) pairs.

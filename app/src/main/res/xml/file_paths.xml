@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What CaptureBundle.shareIntent may hand to other apps: the newest capture bundle zip. -->
+<paths>
+    <external-files-path name="bundles" path="bundles/" />
+</paths>

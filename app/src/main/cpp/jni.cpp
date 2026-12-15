@@ -5,7 +5,9 @@
 #include <android/bitmap.h>
 #include <android/log.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -16,6 +18,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "bundle.hpp"
 #include "scanner.hpp"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "sfmscan", __VA_ARGS__)
@@ -25,6 +28,21 @@ namespace {
 std::mutex gMu;
 std::shared_ptr<sfm::Scanner> gScanner;
 jlong gScanId = 0;
+
+// What a scan keeps for its capture bundle (sfm::writeBundle): the camera, what the scanner had
+// after each frame, and the gyro. Frames come from the camera thread, gyro samples from the
+// sensor thread, and buildBundle reads both: all under `mu`. About 8 kB a frame (its tracks).
+struct ScanLog {
+  sfm::Intrinsics K;
+  cv::Size size;
+  double readoutS = 0, td = 0;
+  cv::Matx33d R_cam_imu = cv::Matx33d::eye();
+  bool dense = true;
+  std::mutex mu;
+  std::vector<sfm::BundleFrame> frames;
+  std::vector<sfm::BundleGyro> gyro;
+};
+std::shared_ptr<ScanLog> gLog;  // the current scanner's, under gMu
 
 // Snapshot the GL thread is drawing from. The direct buffers handed to Kotlin point into it, so
 // it only changes inside acquireSnapshot, which that same thread calls. gTable is its chunk
@@ -61,6 +79,21 @@ void buildTable() {
 std::shared_ptr<sfm::Scanner> scanner() {
   std::lock_guard<std::mutex> lk(gMu);
   return gScanner;
+}
+
+std::shared_ptr<ScanLog> scanLog() {
+  std::lock_guard<std::mutex> lk(gMu);
+  return gLog;
+}
+
+// After processFrame: the frame, once (a scanner that has finished gives the last one again).
+void logFrame(const sfm::Scanner& s, ScanLog* log, double timestamp) {
+  if (!log || timestamp < 0) return;
+  sfm::BundleFrame r = sfm::bundleFrame(s);
+  if (r.frame < 0) return;
+  std::lock_guard<std::mutex> lk(log->mu);
+  if (!log->frames.empty() && log->frames.back().frame == r.frame) return;
+  log->frames.push_back(std::move(r));
 }
 
 jfloatArray toArray(JNIEnv* env, const std::vector<float>& v) {
@@ -136,6 +169,13 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
     if (env->GetArrayLength(imu) >= 14) env->GetDoubleArrayRegion(imu, 13, 1, &cfg.readoutS);
   }
   auto s = std::make_shared<sfm::Scanner>(K, cv::Size(w, h), cfg);
+  auto log = std::make_shared<ScanLog>();
+  log->K = K;
+  log->size = cv::Size(w, h);
+  log->readoutS = cfg.readoutS;
+  log->td = cfg.imu.timeOffset;
+  log->R_cam_imu = cfg.imu.R_cam_imu;
+  log->dense = cfg.dense;
   resetStatusLog();
   LOGI("start %dx%d f=%.1f,%.1f c=%.1f,%.1f imu %s, focus %.3f dpt, lens %.2f mm, "
        "distortion %g %g %g %g %g, readout %.2f ms",
@@ -144,6 +184,7 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_start(JNIEnv* env, jobject, jint 
        cfg.readoutS * 1e3);
   std::lock_guard<std::mutex> lk(gMu);
   gScanner.swap(s);
+  gLog = std::move(log);
   gScanId++;
   retire(std::move(s));
 }
@@ -190,6 +231,7 @@ JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_processYuv(
   };
   std::vector<float> overlay;
   s->processFrame(in, &overlay);
+  logFrame(*s, scanLog().get(), timestamp);
   maybeLogStatus(*s, timestamp);
   return toArray(env, overlay);
 }
@@ -271,6 +313,10 @@ JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_meshInView(JNIEnv* env, jo
 JNIEXPORT void JNICALL Java_app_sfmscan_Native_addGyro(JNIEnv*, jobject, jdouble t, jfloat x,
                                                        jfloat y, jfloat z) {
   if (std::shared_ptr<sfm::Scanner> s = scanner()) s->addGyro(t, cv::Vec3d(x, y, z));
+  if (std::shared_ptr<ScanLog> log = scanLog()) {
+    std::lock_guard<std::mutex> lk(log->mu);
+    log->gyro.push_back({t, cv::Vec3d(x, y, z)});
+  }
 }
 
 JNIEXPORT void JNICALL Java_app_sfmscan_Native_addAccel(JNIEnv*, jobject, jdouble t, jfloat x,
@@ -287,6 +333,7 @@ JNIEXPORT void JNICALL Java_app_sfmscan_Native_reset(JNIEnv*, jobject) {
   {
     std::lock_guard<std::mutex> lk(gMu);
     old.swap(gScanner);
+    gLog.reset();
     gScanId++;
   }
   resetStatusLog();
@@ -409,6 +456,70 @@ JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_meshPhoto(JNIEnv* env, jobjec
 
 JNIEXPORT jlong JNICALL Java_app_sfmscan_Native_meshVersion(JNIEnv*, jobject) {
   return gHeld ? (jlong)gHeld->meshVersion : 0;
+}
+
+// The finished scan's capture bundle (sfm::writeBundle) into outDir, which must exist, from the
+// recording in recDir (its frames.csv lists the recorded frames; their images are the caller's to
+// add as capture/). Waits for the scanner's last solves first. progress: an
+// app.sfmscan.Native.BundleProgress, called on this thread with (fraction, stage); fraction < 0
+// while the length is unknown. Returns the summary; throws on failure.
+JNIEXPORT jstring JNICALL Java_app_sfmscan_Native_buildBundle(JNIEnv* env, jobject, jstring jrec, jstring jout,
+                                                               jobject progress) {
+  auto str = [&](jstring j) {
+    const char* c = env->GetStringUTFChars(j, nullptr);
+    std::string v(c ? c : "");
+    if (c) env->ReleaseStringUTFChars(j, c);
+    return v;
+  };
+  const std::string rec = str(jrec), out = str(jout);
+  jmethodID update = nullptr;
+  if (progress) update = env->GetMethodID(env->GetObjectClass(progress), "update", "(FLjava/lang/String;)V");
+  auto report = [&](double f, const char* stage) {
+    if (!update || env->ExceptionCheck()) return;
+    jstring js = env->NewStringUTF(stage);
+    env->CallVoidMethod(progress, update, (jfloat)f, js);
+    env->DeleteLocalRef(js);
+  };
+  auto fail = [&](const std::string& why) {
+    if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/RuntimeException"), why.c_str());
+    return (jstring) nullptr;
+  };
+  std::shared_ptr<sfm::Scanner> s;
+  std::shared_ptr<ScanLog> log;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    s = gScanner;
+    log = gLog;
+  }
+  if (!s || !log) return fail("no scan");
+  report(-1, "Finishing the map");
+  if (s->status().state != sfm::State::Finished) s->finish();  // the app's stop has called it
+  s->waitIdle();
+  sfm::BundleInput in;
+  in.recording = rec;
+  in.K = log->K;
+  in.size = log->size;
+  in.readoutS = log->readoutS;
+  in.R_cam_imu = log->R_cam_imu;
+  in.td = log->td;
+  in.dense = log->dense;
+  if (!sfm::readRecordedFrames(rec, &in.frameT, &in.images)) return fail("no frames in " + rec + "/frames.csv");
+  in.end = sfm::bundleEnd(*s);
+  {
+    std::lock_guard<std::mutex> lk(log->mu);
+    in.frames = log->frames;
+    in.gyro = log->gyro;
+  }
+  std::sort(in.gyro.begin(), in.gyro.end(), [](const sfm::BundleGyro& a, const sfm::BundleGyro& b) { return a.t < b.t; });
+  sfm::BundleSummary sum;
+  std::string err;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = sfm::writeBundle(in, out, [&](double f, const char* stage) { report(f, stage); }, &sum, &err);
+  if (env->ExceptionCheck()) return nullptr;
+  if (!ok) return fail(err);
+  LOGI("bundle %s in %.1f s: %s", out.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+       sum.text().c_str());
+  return env->NewStringUTF(sum.text().c_str());
 }
 
 JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_savePly(JNIEnv* env, jobject, jstring jpath) {

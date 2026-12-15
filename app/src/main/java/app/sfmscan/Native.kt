@@ -135,4 +135,17 @@ object Native {
     external fun meshPhoto(place: Int, width: Int, height: Int, to: ByteBuffer): Boolean
 
     external fun savePly(path: String): Boolean
+
+    /** Progress of [buildBundle]: [fraction] 0 to 1 of [stage], or < 0 while unknown. */
+    fun interface BundleProgress {
+        fun update(fraction: Float, stage: String)
+    }
+
+    /**
+     * The finished scan's capture bundle (sfm::writeBundle) written into [out], which must exist,
+     * for the recording in [recording] (whose frames.csv must be complete). Waits for the scanner's
+     * last solves first. Blocks for seconds: call it off the UI thread. Returns a summary; throws
+     * on failure.
+     */
+    external fun buildBundle(recording: String, out: String, progress: BundleProgress?): String
 }

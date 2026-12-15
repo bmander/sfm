@@ -207,6 +207,12 @@ class DatasetRecorder(val dir: File) {
         synchronized(lock) { closed = true }
     }
 
+    /** Frames queued and not yet written. */
+    fun pending(): Int = queue.size
+
+    /** Blocks until the writer has written everything queued and closed its files (after [close]). */
+    fun awaitWritten() = worker.join()
+
     // ---------------------------------------------------------------- writer thread
 
     private fun run() {

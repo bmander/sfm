@@ -35,6 +35,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -86,6 +87,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var hint: TextView
     private lateinit var recordButton: RecordButton
     private lateinit var doneBar: LinearLayout
+    private lateinit var savePill: TextView
+    private lateinit var sharePill: TextView
+    // The capture bundle, built when a recorded scan stops (CaptureBundle): its progress, then the zip.
+    private lateinit var bundlePanel: LinearLayout
+    private lateinit var bundleLabel: TextView
+    private lateinit var bundleBar: ProgressBar
+    private var building = false
+    private var bundleZip: File? = null
     private lateinit var recIndicator: TextView
     private lateinit var scaleBar: ScaleBar
     private lateinit var imu: ImuCapture
@@ -366,11 +375,39 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
         }
         doneBar.addView(pill("New scan") { newScan() })
-        doneBar.addView(View(this), LinearLayout.LayoutParams(dp(16f), 1))
-        doneBar.addView(pill("Save .ply") { savePly() })
+        doneBar.addView(View(this), LinearLayout.LayoutParams(dp(12f), 1))
+        savePill = pill("Save") { save() }
+        doneBar.addView(savePill)
+        doneBar.addView(View(this), LinearLayout.LayoutParams(dp(12f), 1))
+        sharePill = pill("Share") { share() }
+        doneBar.addView(sharePill)
         modelBox.addView(
             doneBar,
             FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = dp(28f) },
+        )
+        bundlePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(14f), dp(20f), dp(16f))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16f).toFloat()
+                setColor(0xE62A3140.toInt())
+                setStroke(dp(1f), 0xFF5A6578.toInt())
+            }
+        }
+        bundleLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+        }
+        bundlePanel.addView(bundleLabel)
+        bundleBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
+        bundlePanel.addView(bundleBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8f) })
+        modelBox.addView(
+            bundlePanel,
+            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply {
+                leftMargin = dp(24f)
+                rightMargin = dp(24f)
+                bottomMargin = dp(28f)
+            },
         )
         column.addView(modelBox, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         root.addView(column, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -405,7 +442,11 @@ class MainActivity : ComponentActivity() {
         recordButton.visibility = if (m == Mode.DONE) View.GONE else View.VISIBLE
         recordButton.recording = m == Mode.SCANNING
         recordButton.contentDescription = if (m == Mode.SCANNING) "Stop" else "Record"
-        doneBar.visibility = if (m == Mode.DONE) View.VISIBLE else View.GONE
+        doneBar.visibility = if (m == Mode.DONE && !building) View.VISIBLE else View.GONE
+        bundlePanel.visibility = if (m == Mode.DONE && building) View.VISIBLE else View.GONE
+        // Without a bundle (no recording, or it failed) Save writes the model as a .ply.
+        savePill.text = if (bundleZip != null) "Save" else "Save .ply"
+        sharePill.visibility = if (bundleZip != null) View.VISIBLE else View.GONE
         hint.visibility = if (m == Mode.IDLE) View.VISIBLE else View.GONE
         if (m == Mode.IDLE) {
             hint.text = "Tap record, then move the phone slowly sideways around your subject."
@@ -445,6 +486,7 @@ class MainActivity : ComponentActivity() {
         val finishStart = System.nanoTime()
         Native.finish()
         Log.i(TAG, String.format(Locale.US, "scan finish: UI thread blocked %.1f ms", (System.nanoTime() - finishStart) / 1e6))
+        val rec = recorder
         endRecording()
         if (!replayMode) {
             exposure?.scanStop()
@@ -455,11 +497,69 @@ class MainActivity : ComponentActivity() {
                 "frames left out because another lens was active: $lensSkipped")
         }
         overlay.update(null, 0, 0, 0)
+        bundleZip = null
+        building = rec != null && !replayMode
         setMode(Mode.DONE)
         cloud.requestRender()
+        if (building && rec != null) buildBundle(rec)
+    }
+
+    /** The capture bundle of the scan just stopped, with its progress on screen; then Save and Share. */
+    private fun buildBundle(rec: DatasetRecorder) {
+        showBundleProgress(-1f, "Saving the last frames")
+        val t0 = SystemClock.elapsedRealtime()
+        thread(name = "bundle") {
+            val result = try {
+                CaptureBundle.build(this, rec) { f, stage -> runOnUiThread { showBundleProgress(f, stage) } }
+            } catch (e: Exception) {
+                Log.w(TAG, "bundle failed", e)
+                runOnUiThread { Toast.makeText(this, "Could not build the bundle: ${e.message}", Toast.LENGTH_LONG).show() }
+                null
+            }
+            val s = (SystemClock.elapsedRealtime() - t0) / 1000.0
+            result?.let { Log.i(TAG, String.format(Locale.US, "bundle: %s, %.1f MB, %.1f s after stop", it.zip.name, it.zip.length() / 1e6, s)) }
+            runOnUiThread {
+                building = false
+                bundleZip = result?.zip
+                if (mode == Mode.DONE) setMode(Mode.DONE)
+                result?.let { Toast.makeText(this, String.format(Locale.US, "Bundle ready: %.0f MB", it.zip.length() / 1e6), Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    private fun showBundleProgress(fraction: Float, stage: String) {
+        bundleLabel.text = if (fraction < 0) stage else String.format(Locale.US, "%s  %d%%", stage, (100 * fraction).toInt())
+        bundleBar.isIndeterminate = fraction < 0
+        if (fraction >= 0) bundleBar.progress = (1000 * fraction).toInt()
+    }
+
+    private fun save() {
+        val zip = bundleZip ?: return savePly()
+        Toast.makeText(this, "Saving ${zip.name}", Toast.LENGTH_SHORT).show()
+        thread(name = "save") {
+            val message = try {
+                "Saved to " + CaptureBundle.saveToDownloads(this, zip)
+            } catch (e: Exception) {
+                Log.w(TAG, "save failed", e)
+                "Could not save: ${e.message}"
+            }
+            runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    private fun share() {
+        val zip = bundleZip ?: return
+        try {
+            startActivity(CaptureBundle.shareIntent(this, zip))
+        } catch (e: Exception) {
+            Log.w(TAG, "share failed", e)
+            Toast.makeText(this, "Could not share: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun newScan() {
+        if (building) return
+        bundleZip = null
         Native.reset()
         cloud.resetView()
         setMode(Mode.IDLE)

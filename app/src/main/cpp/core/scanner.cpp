@@ -4202,6 +4202,14 @@ std::string Scanner::memoryReport() const {
   return out;
 }
 
+bool Scanner::newestKeyframe(int* frame, Pose* pose) const {
+  std::lock_guard<std::mutex> lk(d->mapMu);
+  if (d->kfs.empty()) return false;
+  *frame = d->kfs.back().frameIdx;
+  *pose = d->kfs.back().pose;
+  return true;
+}
+
 std::vector<std::pair<int, Pose>> Scanner::keyframePoses() const {
   std::lock_guard<std::mutex> lk(d->mapMu);
   std::vector<std::pair<int, Pose>> out;

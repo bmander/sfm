@@ -57,6 +57,14 @@ android {
     }
 }
 
+// The repository's tools/ folder (tools/bundle/README.md, tools/scanq) as assets: every capture
+// bundle the app makes carries them (CaptureBundle.kt).
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addStaticSourceDirectory(rootProject.file("tools").path)
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity)

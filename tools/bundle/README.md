@@ -27,7 +27,9 @@ Each picture goes to a new temporary file, and its path is printed. To choose th
 command has `-h`.
 
 scanq needs Python 3 with numpy and Pillow. If `scanq` reports they are missing, run it as
-`python3 tools/scanq/scanq` with a Python that has them, or `pip install numpy pillow`.
+`python3 tools/scanq/scanq` with a Python that has them, or `pip install numpy pillow`. A bundle
+zipped on the phone does not keep the executable bit: run it as `python3 tools/scanq/scanq`, or
+`chmod +x tools/scanq/scanq` once.
 
 ## Measuring a point
 
