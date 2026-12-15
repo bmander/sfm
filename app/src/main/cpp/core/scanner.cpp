@@ -4086,11 +4086,25 @@ std::vector<Scanner::MapObservation> Scanner::mapObservations() const {
   for (const MapPoint& mp : d->pts) {
     if (mp.bad || mp.obs.size() < 2) continue;
     MapObservation m;
+    m.id = (int)(&mp - d->pts.data());
     m.X = mp.X;
+    m.bgr = mp.bgr;
     for (const Obs& o : mp.obs) m.obs.emplace_back(o.kf, o.px);
     out.push_back(std::move(m));
   }
   return out;
+}
+
+std::vector<std::pair<int, cv::Point2f>> Scanner::frameTracks() const {
+  std::vector<std::pair<int, cv::Point2f>> out;
+  for (const Track& t : d->tracks)
+    if (t.mp >= 0) out.emplace_back(t.mp, t.px);
+  return out;
+}
+
+cv::Vec3d Scanner::up() const {
+  std::lock_guard<std::mutex> lk(d->mapMu);
+  return d->up;
 }
 
 std::string Scanner::viewerFeedSummary() const {

@@ -426,10 +426,18 @@ class Scanner {
   // adjustment with the intrinsics free): points not marked bad, each with (keyframe index into
   // keyframePoses(), pixel) pairs.
   struct MapObservation {
+    int id = -1;  // the point's index in the map, as frameTracks() gives it
     cv::Vec3d X;
+    cv::Vec3b bgr;
     std::vector<std::pair<int, cv::Point2f>> obs;
   };
   std::vector<MapObservation> mapObservations() const;
+  // The current frame's features that have a map point: (point id, position). Positions are in the
+  // frame as the scanner used it: undistorted, and straightened for the rolling shutter
+  // (Config::readoutS) to the frame's timestamp. Call between processFrame() calls, on their thread.
+  std::vector<std::pair<int, cv::Point2f>> frameTracks() const;
+  // Up (against gravity) in map coordinates; meaningful once InertialState::Metric.
+  cv::Vec3d up() const;
   // Where the scanner's heap goes, one line per holder (bytes, and per keyframe / per dense
   // point), for profiling long scans. Any thread; takes the map lock.
   std::string memoryReport() const;

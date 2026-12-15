@@ -91,8 +91,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var imu: ImuCapture
     private var resumed = false
 
-    // Development aid: `--ez capture true` records every scan as a dataset (see DatasetRecorder).
-    private val capture by lazy { intent.getBooleanExtra("capture", false) }
+    // Every scan is recorded as a dataset (see DatasetRecorder), the capture that `sfm_host export`
+    // turns into a bundle; `--ez capture false` turns that off.
+    private val capture by lazy { intent.getBooleanExtra("capture", true) }
     private val replayMode by lazy { intent.hasExtra("replay") }
     // Development switches for A/B recordings (see VioCamera): `--ez ois true` leaves optical
     // stabilization on; `--ez lockfocus false` keeps continuous AF during scans; `--es lens ID`

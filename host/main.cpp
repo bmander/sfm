@@ -6,6 +6,7 @@
 //   sfm_host suite [options]        the scenario suite: a table, non-zero exit on a regression
 //   sfm_host replay DIR [options]   a dataset recorded on a phone (no ground truth)
 //   sfm_host euroc DIR [options]    a EuRoC MAV sequence (ASL format) against its ground truth
+//   sfm_host export REC OUT          a phone recording as a capture bundle (tools/bundle/README.md)
 //   sfm_host vicheck DIR [options]  frame-by-frame visual rotation vs gyro, gravity (vicheck.cpp)
 //   sfm_host measure DATASET PICKS  tape-measured lengths against the reconstruction (measure.cpp)
 //   sfm_host mapstats DUMP          statistics of a map dump (SFM_DUMPMAP; mapstats.cpp)
@@ -72,6 +73,7 @@ int runMapStats(int argc, char** argv);
 int runXPass(int argc, char** argv);
 int runRevisit(int argc, char** argv);
 int runMapperPassTool(int argc, char** argv);
+int runExport(int argc, char** argv);
 
 int main(int argc, char** argv) {
   if (argc > 1) {
@@ -86,6 +88,7 @@ int main(int argc, char** argv) {
     if (cmd == "xpass") return runXPass(argc, argv);
     if (cmd == "revisit") return runRevisit(argc, argv);
     if (cmd == "mapperpass") return runMapperPassTool(argc, argv);
+    if (cmd == "export") return runExport(argc, argv);
   }
   scenario::Spec s;
   scenario::Options o;

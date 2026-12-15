@@ -78,6 +78,13 @@ class Mesh {
     double msPlanes = 0, msCells = 0, msRays = 0, msCut = 0, msPhotos = 0, ms = 0;
   };
   static Output build(const Input& in);  // touches nothing else: any thread
+  // The flat areas among the points as build() finds them (no earlier ones to keep); dist: each
+  // point's distance from the nearest view that saw it. on: indices into `points`.
+  struct PlaneFit {
+    cv::Vec3d n, at;
+    std::vector<int> on;
+  };
+  static std::vector<PlaneFit> planes(const std::vector<Point>& points, const std::vector<double>& dist);
 
   // Depth of the nearest opaque triangle, at kCell pixels a cell; tri is its index, -1 none.
   struct Depth {

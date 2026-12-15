@@ -27,9 +27,9 @@ import kotlin.math.tan
 /**
  * Shows the model as it is built: coloured points, the camera path and the camera's current
  * frustum. The view keeps the model framed as it grows; drag to orbit around the gravity axis,
- * pinch to zoom, drag with two fingers to pan. A tap switches from the opaque surface (the
- * triangles between confident control points) with the video's images on it to the plain surface,
- * and then to the dense points if there are any (Config::dense; off in the app).
+ * pinch to zoom, drag with two fingers to pan. The dense points are shown first: they show best how
+ * much of the scene the scan covers. A tap switches to the opaque surface (the triangles between
+ * confident control points) with the video's images on it, then to the plain surface, then back.
  *
  * Draws on demand: call requestRender() when the model may have changed.
  *
@@ -64,10 +64,9 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
     private val photoHeld = IntArray(PHOTOS) { -1 }  // keyframe of the image at each place on the GPU
     private val photoBuffer = ByteBuffer.allocateDirect(PHOTO_W * PHOTO_H * 2)
 
-    /** What is shown, a tap moves on: the textured surface, the plain surface (both with the sparse
-     * points), all the dense points. */
-    @Volatile private var shown = TEXTURED
-    @Volatile private var hasDense = false
+    /** What is shown, a tap moves on: all the dense points, the textured surface, the plain surface
+     * (both with the sparse points). */
+    @Volatile private var shown = DENSE
     private var lastId = Long.MIN_VALUE
 
     /**
@@ -309,7 +308,6 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
             c.seen = gen
             drawList.add(c)
         }
-        hasDense = chunks.any { it.key >= 0 && it.value.seen == gen }
         val gone = chunks.entries.filter { it.value.seen != gen }
         for (e in gone) {
             GLES30.glDeleteBuffers(1, intArrayOf(e.value.vbo), 0)
@@ -440,7 +438,7 @@ class CloudView(context: Context) : GLSurfaceView(context), GLSurfaceView.Render
             tap = false
         }
         if (e.actionMasked == MotionEvent.ACTION_UP && tap && e.eventTime - e.downTime < 250) {
-            shown = (shown + 1) % (if (hasDense) 3 else 2)
+            shown = (shown + 1) % 3
             requestRender()
         }
         if (n == 0) return true

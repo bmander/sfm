@@ -24,7 +24,7 @@ target_compile_options(sfm_core PRIVATE -Wall -Wextra)
 
 add_executable(sfm_host main.cpp synth.cpp trajectory.cpp imusim.cpp eval.cpp scenario.cpp selfcheck.cpp
                suite.cpp replay.cpp vicheck.cpp measure.cpp calba.cpp mapdump.cpp mapdump_scan.cpp mapstats.cpp xpass.cpp
-               revisit_tool.cpp mapper_tool.cpp)
+               revisit_tool.cpp mapper_tool.cpp export.cpp)
 target_link_libraries(sfm_host PRIVATE sfm_core)
 target_compile_options(sfm_host PRIVATE -Wall -Wextra)
 

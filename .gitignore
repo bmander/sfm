@@ -21,3 +21,4 @@ parallax/
 
 # Agent worktrees and local tool state.
 .claude/
+__pycache__/

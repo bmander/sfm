@@ -892,6 +892,12 @@ Mesh::Output Mesh::build(const Input& given) {
   return out;
 }
 
+std::vector<Mesh::PlaneFit> Mesh::planes(const std::vector<Point>& points, const std::vector<double>& dist) {
+  std::vector<PlaneFit> out;
+  for (const Plane& P : findPlanes(points, dist, {})) out.push_back({P.n, P.at, P.on});
+  return out;
+}
+
 Mesh::Depth Mesh::depth(const Pose& P, const Position& X) const {
   Depth d;
   const int w = size_.width / kCell, h = size_.height / kCell;
