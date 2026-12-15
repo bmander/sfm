@@ -1,11 +1,11 @@
-# scanq: test on every push and pull request that touches it; on a tag scanq-vX.Y.Z, build it for
-# every platform and publish a GitHub release with the binaries and their checksums.
+# scanq: test on every push to main and every pull request that touches it; on a tag scanq-vX.Y.Z,
+# build it for every platform and publish a GitHub release with the binaries and their checksums.
+# (No paths filter on push: it would also stop the tag pushes.)
 name: scanq
 
 on:
   push:
     branches: [main]
-    paths: ["tools/scanq/**", ".github/workflows/scanq.yml"]
     tags: ["scanq-v*"]
   pull_request:
     paths: ["tools/scanq/**", ".github/workflows/scanq.yml"]
