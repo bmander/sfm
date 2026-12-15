@@ -19,8 +19,8 @@ import java.util.zip.ZipOutputStream
 
 /**
  * A finished scan's capture bundle (tools/bundle/README.md), as one zip: what the scanner solved
- * (Native.buildBundle), the recording under capture/, and README.md and tools/scanq from the
- * app's assets (the repository's tools/ folder). Everything in the zip sits under one folder
+ * (Native.buildBundle), the recording under capture/, and README.md from the app's assets
+ * (tools/bundle). The README says where to get scanq, the query tool. Everything in the zip sits under one folder
  * named like the zip. Only the newest zip is kept in the app's files: Save copies it to
  * Downloads, Share hands it to another app.
  */
@@ -70,14 +70,7 @@ object CaptureBundle {
             entries += Entry("$top/capture/" + f.relativeTo(recording).path, f.length()) { f.inputStream() }
         }
         val assets = context.assets
-        entries += Entry("$top/README.md", 0) { assets.open("bundle/README.md") }
-        fun addAssets(dir: String, to: String) {
-            for (n in assets.list(dir).orEmpty()) {
-                val sub = assets.list("$dir/$n").orEmpty()
-                if (sub.isNotEmpty()) addAssets("$dir/$n", "$to/$n") else entries += Entry("$to/$n", 0) { assets.open("$dir/$n") }
-            }
-        }
-        addAssets("scanq", "$top/tools/scanq")
+        entries += Entry("$top/README.md", 0) { assets.open("README.md") }
         val total = entries.sumOf { it.size }.coerceAtLeast(1)
         var done = 0L
         var shown = -1

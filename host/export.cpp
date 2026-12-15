@@ -157,15 +157,6 @@ int runExport(int argc, char** argv) {
   const int linked = linkTree(rec, fs::path(out) / "capture");
   fs::copy_file(readme, fs::path(out) / "README.md", fs::copy_options::overwrite_existing, ec);
   if (ec) std::fprintf(stderr, "export: WARNING no README (%s: %s)\n", readme.c_str(), ec.message().c_str());
-  {  // the query tool, so that the bundle is all one needs
-    const fs::path tool = fs::path(__FILE__).parent_path() / ".." / "tools" / "scanq";
-    fs::remove_all(fs::path(out) / "tools" / "scanq", ec);
-    fs::create_directories(fs::path(out) / "tools", ec);
-    fs::copy(tool, fs::path(out) / "tools" / "scanq", fs::copy_options::recursive, ec);
-    fs::remove_all(fs::path(out) / "tools" / "scanq" / "scanqlib" / "__pycache__", ec);
-    if (ec) std::fprintf(stderr, "export: WARNING scanq not copied (%s: %s)\n", tool.c_str(), ec.message().c_str());
-  }
-
   std::printf("bundle %s: %d capture files\n%s\n", out.c_str(), linked, sum.text().c_str());
   std::printf("export done in %.1f s (replay %.1f s, solve and write %.1f s): %s\n", since(clock0), replayS, since(clock1), out.c_str());
   return 0;

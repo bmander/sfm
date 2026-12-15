@@ -1,0 +1,52 @@
+# scanq: test on every push and pull request that touches it; on a tag scanq-vX.Y.Z, build it for
+# every platform and publish a GitHub release with the binaries and their checksums.
+name: scanq
+
+on:
+  push:
+    branches: [main]
+    paths: ["tools/scanq/**", ".github/workflows/scanq.yml"]
+    tags: ["scanq-v*"]
+  pull_request:
+    paths: ["tools/scanq/**", ".github/workflows/scanq.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/scanq
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/scanq/go.mod
+          cache-dependency-path: tools/scanq/go.sum
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test ./...
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/scanq-v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/scanq/go.mod
+          cache-dependency-path: tools/scanq/go.sum
+      - name: Build
+        run: tools/scanq/build-release.sh "${GITHUB_REF_NAME#scanq-}" "$PWD/dist"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --latest \
+            --title "scanq ${GITHUB_REF_NAME#scanq-}" \
+            --notes "scanq, the query tool for SfM Scan capture bundles. One file per platform, nothing to install: see tools/bundle/README.md."

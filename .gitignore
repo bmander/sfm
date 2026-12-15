@@ -22,3 +22,7 @@ parallax/
 # Agent worktrees and local tool state.
 .claude/
 __pycache__/
+
+# scanq builds (tools/scanq: go build, build-release.sh).
+/tools/scanq/scanq
+/tools/scanq/dist/

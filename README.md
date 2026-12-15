@@ -30,6 +30,14 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 NDK, CMake, OpenCV, CameraX) are in `gradle/libs.versions.toml` and `app/build.gradle.kts`.
 For an x86_64 emulator add `-Psfmscan.abis=arm64-v8a,x86_64`.
 
+## Capture bundles and scanq
+
+When a scan stops, the app builds a capture bundle: the video with every frame's camera pose, the
+3D points with covariances, flat areas, a dense cloud and a draft surface, as one zip to save or
+send. `tools/bundle/README.md` (also inside each bundle) describes it. `scanq` is the
+command-line tool for measuring in a bundle: one download per platform from this repository's
+releases, nothing to install (`tools/scanq/README.md`).
+
 ## How it works
 
 The pipeline is in `app/src/main/cpp/core`, plain C++ on OpenCV with no Android in it.
@@ -211,3 +219,8 @@ adb logcat -s sfmscan
   reported by the refinements but not corrected. Only a drift that contradicts the original claim
   withdraws Metric.
 - The level is good to about 0.6-1 degree against the phone's gravity sensor.
+
+## License
+
+MIT (`LICENSE`). Eigen, vendored under `app/src/main/cpp/third_party/eigen`, keeps its own
+licences (mainly MPL 2.0; see its COPYING files).

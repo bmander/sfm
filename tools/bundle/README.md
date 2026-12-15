@@ -2,8 +2,8 @@
 
 A phone video of a scene, with each frame's camera pose. It also holds what was inferred from the
 video: 3D points with covariances, flat areas, a dense point cloud and a draft surface. The bundle
-is for reconstructing the scene in CAD. Measure what you need with the tool in `tools/scanq`, and
-use the clouds for context.
+is for reconstructing the scene in CAD. Measure what you need with `scanq`, the query tool (one
+self-contained program; see below), and use the clouds for context.
 
 Everything is in one frame:
 
@@ -16,20 +16,35 @@ Everything is in one frame:
 
 ## Quick start
 
+Get scanq, one file with nothing to install, from
+https://github.com/bmander/sfm/releases/latest. In a shell, from this folder:
+
 ```sh
-tools/scanq/scanq info                      # what is here; accuracy; the flat areas
-tools/scanq/scanq view top --path --planes  # plan view with the camera path (frame numbers)
-tools/scanq/scanq image 600 --points        # frame 600, with the map points it sees
+# macOS or Linux: scanq for this machine, into this folder
+os=$(uname -s | tr A-Z a-z); arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fsSLo scanq https://github.com/bmander/sfm/releases/latest/download/scanq-$os-$arch
+chmod +x scanq
 ```
 
-Each picture goes to a new temporary file, and its path is printed. To choose the file, pass
-`-o FILE.png` (or `.jpg`). To write PNG to stdout, pass `-o -`. Text commands take `--json`. Every
-command has `-h`.
+```powershell
+# Windows (PowerShell); use scanq-windows-arm64.exe on ARM
+curl.exe -fsSLo scanq.exe https://github.com/bmander/sfm/releases/latest/download/scanq-windows-amd64.exe
+```
 
-scanq needs Python 3 with numpy and Pillow. If `scanq` reports they are missing, run it as
-`python3 tools/scanq/scanq` with a Python that has them, or `pip install numpy pillow`. A bundle
-zipped on the phone does not keep the executable bit: run it as `python3 tools/scanq/scanq`, or
-`chmod +x tools/scanq/scanq` once.
+The builds are `scanq-{darwin,linux,windows}-{amd64,arm64}`; `SHA256SUMS` on the same page holds
+their checksums. On macOS, a scanq downloaded with a browser instead of curl is quarantined:
+`xattr -d com.apple.quarantine scanq` clears that.
+
+```sh
+./scanq info                      # what is here; accuracy; the flat areas
+./scanq view top --path --planes  # plan view with the camera path (frame numbers)
+./scanq image 600 --points        # frame 600, with the map points it sees
+```
+
+scanq reads the bundle given with `-b DIR`, else `$SCANQ_BUNDLE`, else the one it is run in (the
+current folder or up to three above it), else the one it sits in. Each picture goes to a new temporary file, and its path is printed. To choose the
+file, pass `-o FILE.png` (or `.jpg`). To write PNG to stdout, pass `-o -`. Text commands take
+`--json`. Every command has `-h`.
 
 ## Measuring a point
 
@@ -91,7 +106,6 @@ accurate.
 | `surface.ply` | A draft triangle surface between confident map points, as separate triangles with vertex colours. Context only. |
 | `capture/` | The recording as it came off the phone: `frames/NNNNNN.jpg` (the images), raw IMU, calibration. |
 | `log.txt` | The processing log. |
-| `tools/scanq` | The query tool. |
 
 `frames.csv` columns:
 
