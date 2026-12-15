@@ -33,6 +33,8 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <deque>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -216,6 +218,11 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
     cfg.mapper.enabled = true;
     cfg.mapper.revisitGate = false;
   }
+  // Tracker settings, for timing and accuracy experiments: SFM_KLT_WINDOW, SFM_KLT_LEVELS,
+  // SFM_MAX_TRACKS (Config's kltWindow, kltLevels, maxTracks).
+  if (const char* e = std::getenv("SFM_KLT_WINDOW")) cfg.kltWindow = std::atoi(e);
+  if (const char* e = std::getenv("SFM_KLT_LEVELS")) cfg.kltLevels = std::atoi(e);
+  if (const char* e = std::getenv("SFM_MAX_TRACKS")) cfg.maxTracks = std::atoi(e);
   cfg.imu = q.noise;
   cfg.imu.enabled = o.imu && !q.imu.gyro.empty() && !q.imu.accel.empty();
   cfg.imu.R_cam_imu = q.R_cam_imu;
@@ -304,9 +311,33 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
   cv::Vec3d diagUp(0, 0, 1);
   double levelErr[4][3] = {};
   int levelN[4] = {};
+  // Frames are decoded (and turned grey) ahead, on other threads: decoding is a fifth of what
+  // the loop costs, and the loaders read nothing but their file.
+  struct Decoded {
+    cv::Mat bgr, gray;
+  };
+  std::deque<std::future<Decoded>> ahead;
+  size_t queued = 0;
+  auto queueUpTo = [&](size_t n) {
+    for (; queued < std::min(n, idx.size()); queued++)
+      ahead.push_back(std::async(std::launch::async, [&q, k = idx[queued]] {
+        Decoded d;
+        d.bgr = q.load(k);
+        if (!d.bgr.empty()) cv::cvtColor(d.bgr, d.gray, cv::COLOR_BGR2GRAY);
+        return d;
+      }));
+  };
+  double readWaitS = 0;
+  // SFM_REPLAY_AHEAD: how many frames to decode ahead (default 8; 1 decodes each in turn).
+  const size_t aheadN = std::getenv("SFM_REPLAY_AHEAD") ? std::max(1, std::atoi(std::getenv("SFM_REPLAY_AHEAD"))) : 8;
   for (size_t j = 0; j < idx.size(); j++) {
     const int k = idx[j];
-    cv::Mat bgr = q.load(k);
+    queueUpTo(j + aheadN);
+    const auto r0 = std::chrono::steady_clock::now();
+    Decoded dec = ahead.front().get();
+    ahead.pop_front();
+    readWaitS += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
+    cv::Mat bgr = dec.bgr;
     if (bgr.empty() || bgr.size() != q.size) {
       std::fprintf(stderr, "frame %d (%s): unreadable or %dx%d, expected %dx%d\n", k, q.files[k].c_str(), bgr.cols,
                    bgr.rows, q.size.width, q.size.height);
@@ -315,7 +346,7 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
     frameOf[(int)j] = k;
     if (cfg.imu.enabled) feeder.deliverUntil(q.frameT[k], scanner);
     sfm::FrameInput in;
-    cv::cvtColor(bgr, in.gray, cv::COLOR_BGR2GRAY);
+    in.gray = dec.gray;
     const bool black = blackAt((int)j);
     if (black) {
       in.gray.setTo(0);
@@ -514,8 +545,16 @@ int runSequence(Sequence& q, const ReplayOptions& o) {
       std::printf("frame %5zu  t %7.2f  %-12s inertial %d  kf %3d  tracks %4d  mapped %4d\n", j,
                   q.frameT[k] - t0, scenario::stateName(st.state), (int)st.inertial, st.keyframes, st.tracks, st.mapped);
   }
+  const auto fedAt = std::chrono::steady_clock::now();
   scanner.finish();
   scanner.waitIdle();
+  {
+    const auto now = std::chrono::steady_clock::now();
+    std::printf("replay timing: frames fed in %.1f s (processFrame %.1f s, waiting for decoded frames %.1f s), "
+                "finish and drain %.1f s\n",
+                std::chrono::duration<double>(fedAt - wall0).count(), trackMs / 1e3, readWaitS,
+                std::chrono::duration<double>(now - fedAt).count());
+  }
   const auto snap = scanner.snapshot();
   const auto kfs = scanner.keyframePoses();
   // Map scale over time without picks: each keyframe's centre as the live pose put it at its own

@@ -553,8 +553,8 @@ struct Scanner::Impl {
   // ---- rolling shutter (Config::readoutS) ----
   // This frame's map from straightened to captured pixels (CV_32FC2), empty when the frame is used
   // as captured (global shutter, no IMU, or the camera hardly turned during the readout).
-  cv::Mat rsMap;
-  int rsFrames = 0;          // frames straightened
+  cv::Mat rsMap, rsBuf;  // rsMap is this frame's (rsBuf's data) or empty
+  int rsFrames = 0;         // frames straightened
   double rsMaxPx = 0;        // the largest shift applied
   // Row v of the image is read (v / h - 0.5) readoutS after mid-readout, with the camera turned
   // by then: the pixel a straightened pixel comes from is its ray, turned by the gyro from
@@ -575,11 +575,18 @@ struct Scanner::Impl {
       cv::Rodrigues(R, r);
       th[k] = dt > 0 ? r : -r;
     }
-    const int W = size.width, H = size.height, step = 32, nc = (W - 1) / step + 2;
-    cv::Mat m(size, CV_32FC2);
-    std::vector<cv::Point2f> g(nc);
+    // Solved on a grid (every 32 px across, every 2nd row down) and interpolated between. The
+    // shift has kinks down the image (the rotation is linear between the 2N + 1 rows), so the
+    // rows' interpolation errs in proportion to their step: at most 0.03 px at 2 rows, measured
+    // over a whole scan (0.12 px at 8), against 0.5 px of tracking noise; every row costs 1.5 ms
+    // a frame, every 2nd 0.9 ms.
+    const int W = size.width, H = size.height, step = 32, nc = (W - 1) / step + 2, rstep = 2;
+    const int nr = (H - 1 + rstep - 1) / rstep + 1;  // grid rows; the last is row H - 1
+    auto gridY = [&](int r) { return std::min(H - 1, r * rstep); };
+    std::vector<cv::Point2f> G((size_t)nr * nc), g(nc);
     double maxD = 0;
-    for (int y = 0; y < H; y++) {
+    for (int r = 0; r < nr; r++) {
+      const int y = gridY(r);
       const double Y = (y - K.cy) / K.fy;
       for (int c = 0; c < nc; c++) {
         const double x = c * step, X = (x - K.cx) / K.fx;
@@ -589,23 +596,29 @@ struct Scanner::Impl {
           const int k = std::min(2 * N - 1, (int)q);
           const cv::Vec3d w = th[k] + (q - k) * (th[k + 1] - th[k]);
           // R X for a rotation of a few hundredths of a radian, to second order.
-          const cv::Vec3d r(X, Y, 1), a = w.cross(r), p = r + a + 0.5 * w.cross(a);
+          const cv::Vec3d rv(X, Y, 1), a = w.cross(rv), p = rv + a + 0.5 * w.cross(a);
           u = K.fx * p[0] / p[2] + K.cx;
           v = K.fy * p[1] / p[2] + K.cy;
         }
-        g[c] = cv::Point2f((float)u, (float)v);
+        G[(size_t)r * nc + c] = cv::Point2f((float)u, (float)v);
         if (x < W) maxD = std::max(maxD, std::hypot(u - x, v - y));
       }
-      cv::Point2f* o = m.ptr<cv::Point2f>(y);
+    }
+    if (maxD < 0.1) return;  // not worth a resampling
+    rsBuf.create(size, CV_32FC2);  // kept between frames: no 2.4 MB allocation each frame
+    for (int y = 0; y < H; y++) {
+      const int r = std::min(nr - 2, y / rstep), y0 = gridY(r), y1 = gridY(r + 1);
+      const float t = (float)(y - y0) / (float)(y1 - y0);
+      for (int c = 0; c < nc; c++) g[c] = G[(size_t)r * nc + c] * (1 - t) + G[(size_t)(r + 1) * nc + c] * t;
+      cv::Point2f* o = rsBuf.ptr<cv::Point2f>(y);
       for (int c = 0; c + 1 < nc; c++) {
         const cv::Point2f a = g[c], d = (g[c + 1] - g[c]) * (1.f / step);
         for (int x = c * step, e = std::min(W, x + step), j = 0; x < e; x++, j++) o[x] = a + d * (float)j;
       }
     }
-    if (maxD < 0.1) return;  // not worth a resampling
     rsFrames++;
     rsMaxPx = std::max(rsMaxPx, maxD);
-    rsMap = m;
+    rsMap = rsBuf;
   }
   cv::Mat straighten(const cv::Mat& img, bool half) const {
     cv::Mat out;

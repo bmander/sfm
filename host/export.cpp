@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -324,6 +325,10 @@ int runExport(int argc, char** argv) {
   std::vector<char*> av;
   for (auto& a : args) av.push_back(&a[0]);
   std::fprintf(stderr, "export: replaying %s (log: %s/log.txt)\n", rec.c_str(), out.c_str());
+  const auto clock0 = std::chrono::steady_clock::now();
+  auto since = [](std::chrono::steady_clock::time_point a) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+  };
   int rc;
   {
     std::fflush(stdout);
@@ -337,6 +342,8 @@ int runExport(int argc, char** argv) {
     std::fclose(log);
   }
   replayHooks() = ReplayHooks();
+  const double replayS = since(clock0);
+  const auto clock1 = std::chrono::steady_clock::now();
   fs::remove_all(tmp, ec);
   if (!end.ended) {
     std::fprintf(stderr, "export: the replay failed (exit %d); see %s/log.txt\n", rc, out.c_str());
@@ -864,5 +871,7 @@ int runExport(int argc, char** argv) {
   if (!gaps.empty()) std::printf("  untracked: %zu stretches, the longest %.1f s\n", gaps.size(),
                                  std::max_element(gaps.begin(), gaps.end(), [](auto& a, auto& b) { return a.second - a.first < b.second - b.first; })->second -
                                      std::max_element(gaps.begin(), gaps.end(), [](auto& a, auto& b) { return a.second - a.first < b.second - b.first; })->first);
+  std::printf("export done in %.1f s (replay %.1f s, solve and write %.1f s): %s\n", since(clock0), replayS,
+              since(clock1), out.c_str());
   return 0;
 }
