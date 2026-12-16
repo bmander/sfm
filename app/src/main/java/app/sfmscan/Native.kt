@@ -54,6 +54,23 @@ object Native {
         timestamp: Double,
     ): FloatArray?
 
+    /**
+     * Shrinks a YUV_420_888 frame by the whole factor [s] into NV21 in [out] (a direct buffer of
+     * (w/s)(h/s)3/2 bytes), each pixel the mean of an s x s block: the same field of view as a
+     * stream at that size. w and h must be multiples of 2s. False if a buffer is too small.
+     */
+    external fun downscaleYuv(
+        y: ByteBuffer, yStride: Int, u: ByteBuffer, v: ByteBuffer, uvRowStride: Int, uvPixelStride: Int,
+        width: Int, height: Int, s: Int, out: ByteBuffer,
+    ): Boolean
+
+    /** Copies a YUV 4:2:0 frame between planes with their own strides (into an encoder's input). */
+    external fun copyYuv(
+        sy: ByteBuffer, syStride: Int, su: ByteBuffer, sv: ByteBuffer, scStride: Int, scPix: Int,
+        dy: ByteBuffer, dyStride: Int, du: ByteBuffer, dv: ByteBuffer, dcStride: Int, dcPix: Int,
+        width: Int, height: Int,
+    ): Boolean
+
     /** Feeds one ARGB_8888 bitmap frame (replay of recorded frames). */
     external fun processBitmap(bitmap: Bitmap, upX: Float, upY: Float, upZ: Float, timestamp: Double): FloatArray?
 

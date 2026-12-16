@@ -236,6 +236,37 @@ bool readRecordedFrames(const std::string& recording, std::vector<double>* frame
   return !frameT->empty();
 }
 
+bool readRecordedVideo(const std::string& recording, BundleVideo* video) {
+  *video = BundleVideo();
+  std::ifstream f(recording + "/video.csv");
+  if (!f || !std::ifstream(recording + "/video.mp4")) return false;
+  std::vector<long long> vns;
+  for (std::string line; std::getline(f, line);) {
+    if (line.empty()) continue;
+    if (line[0] == '#') {
+      int w = 0, h = 0;
+      if (std::sscanf(line.c_str(), "#video %d %d", &w, &h) == 2) video->size = cv::Size(w, h);
+      continue;
+    }
+    const size_t comma = line.find(',');
+    if (comma != std::string::npos) vns.push_back(std::atoll(line.c_str() + comma + 1));
+  }
+  std::ifstream fr(recording + "/frames.csv");
+  if (vns.empty() || video->size.area() == 0 || !fr) return false;
+  std::sort(vns.begin(), vns.end());
+  for (std::string line; std::getline(fr, line);) {
+    if (line.empty() || line[0] == '#') continue;
+    const size_t comma = line.find(',');
+    if (comma == std::string::npos) continue;
+    const long long ns = std::atoll(line.c_str() + comma + 1);
+    auto it = std::lower_bound(vns.begin(), vns.end(), ns - 100000);
+    video->frameOf.push_back(it != vns.end() && std::llabs(*it - ns) <= 100000 ? (int)(it - vns.begin()) : -1);
+  }
+  video->frames = (int)vns.size();
+  video->file = "capture/video.mp4";
+  return true;
+}
+
 std::string BundleSummary::text() const {
   char b[600];
   std::snprintf(b, sizeof b,
@@ -570,6 +601,28 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
   }
   report(0.75, "Writing files");
 
+  // The bundle's pixels: the video's when it is a whole multiple s of the tracker's size (each
+  // tracker pixel x is video pixel s (x + 0.5) - 0.5), else the tracker's.
+  const BundleVideo& vid = in.video;
+  int ps = 1;
+  bool useVideo = false;
+  if (!vid.file.empty() && in.size.width > 0 && vid.size.width % in.size.width == 0) {
+    ps = vid.size.width / in.size.width;
+    useVideo = vid.size == cv::Size(in.size.width * ps, in.size.height * ps);
+    if (!useVideo) ps = 1;
+  }
+  auto px = [&](double x) { return ps * (x + 0.5) - 0.5; };
+  Intrinsics KB = K;
+  KB.fx *= ps;
+  KB.fy *= ps;
+  KB.cx = px(K.cx);
+  KB.cy = px(K.cy);
+  const cv::Size bundleSize = useVideo ? vid.size : in.size;
+  // Each recorded frame's video frame, or -1.
+  std::vector<int> videoFrame(nF, -1);
+  if (useVideo)
+    for (int k = 0; k < nF && k < (int)vid.frameOf.size(); k++) videoFrame[k] = vid.frameOf[k];
+
   // Files.
   bool ok = true;
   auto open = [&](const char* name) {
@@ -581,15 +634,18 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
     return f;
   };
   if (std::FILE* f = open("frames.csv")) {
-    std::fprintf(f, "frame,image,t,status,refined,tracks,rms_px,cx,cy,cz,qw,qx,qy,qz,sigma_pos_mm,sigma_rot_deg,wx,wy,wz,vx,vy,vz\n");
+    std::fprintf(f, "frame,image,t,status,refined,tracks,rms_px,cx,cy,cz,qw,qx,qy,qz,sigma_pos_mm,sigma_rot_deg,wx,wy,wz,vx,vy,vz%s\n",
+                 useVideo ? ",video_frame" : "");
     std::vector<double> Rt(nF * 12, NAN), cov(nF * 36, NAN);
     static const char* st[] = {"none", "inertial", "vision"};
     for (int k = 0; k < nF; k++) {
       const FrameOut& o = fo[k];
-      const std::string& img = k < (int)in.images.size() ? in.images[k] : std::string();
+      // With a video the images are not the bundle's pixels (the tracker's size): left out.
+      const std::string img = useVideo || k >= (int)in.images.size() ? std::string() : in.images[k];
+      const std::string vf = useVideo ? "," + std::to_string(videoFrame[k]) : std::string();
       std::fprintf(f, "%d,%s,%.6f,%s,%d,%d,", k, img.c_str(), frameT[k] - frameT[0], st[o.status], (int)o.refined, o.tracks);
       if (!o.status) {
-        std::fprintf(f, ",,,,,,,,,,,,,,,\n");  // the 16 pose columns, empty
+        std::fprintf(f, ",,,,,,,,,,,,,,,%s\n", vf.c_str());  // the 16 pose columns, empty
         continue;
       }
       const Vec3d c = o.pose.center();
@@ -599,9 +655,9 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
         sp = 1e3 * std::sqrt(o.cov(3, 3) + o.cov(4, 4) + o.cov(5, 5));
         sr = 180 / CV_PI * std::sqrt(o.cov(0, 0) + o.cov(1, 1) + o.cov(2, 2));
       }
-      std::fprintf(f, "%s,%.6f,%.6f,%.6f,%.9f,%.9f,%.9f,%.9f,%s,%s,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f\n", o.refined ? json(o.rms).c_str() : "",
+      std::fprintf(f, "%s,%.6f,%.6f,%.6f,%.9f,%.9f,%.9f,%.9f,%s,%s,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f%s\n", o.refined ? json(o.rms * ps).c_str() : "",
                    c[0], c[1], c[2], q[0], q[1], q[2], q[3], o.refined ? json(sp).c_str() : "", o.refined ? json(sr).c_str() : "", o.w[0],
-                   o.w[1], o.w[2], o.v[0], o.v[1], o.v[2]);
+                   o.w[1], o.w[2], o.v[0], o.v[1], o.v[2], vf.c_str());
       for (int r = 0; r < 3; r++) {
         for (int c2 = 0; c2 < 3; c2++) Rt[k * 12 + r * 4 + c2] = o.pose.R(r, c2);
         Rt[k * 12 + r * 4 + 3] = o.pose.t[r];
@@ -630,7 +686,7 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
       cv::eigen(p.cov, ev);
       std::fprintf(f, "%zu,%.6f,%.6f,%.6f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.3f,%.4f,%.2f\n", i, p.X[0], p.X[1], p.X[2],
                    1e3 * std::sqrt(p.cov(0, 0)), 1e3 * std::sqrt(p.cov(1, 1)), 1e3 * std::sqrt(p.cov(2, 2)),
-                   1e3 * std::sqrt(std::max(0.0, ev[0])), p.bgr[2], p.bgr[1], p.bgr[0], p.nObs, p.rms, p.dist, p.angle);
+                   1e3 * std::sqrt(std::max(0.0, ev[0])), p.bgr[2], p.bgr[1], p.bgr[0], p.nObs, p.rms * ps, p.dist, p.angle);
       nObs += ptObs[i].size();
     }
     std::fclose(f);
@@ -640,7 +696,7 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
     std::vector<double> O;
     O.reserve(nObs * 4);
     for (size_t i = 0; i < n; i++)
-      for (const auto& o : ptObs[i]) O.insert(O.end(), {(double)i, (double)o.first, o.second.x, o.second.y});
+      for (const auto& o : ptObs[i]) O.insert(O.end(), {(double)i, (double)o.first, px(o.second.x), px(o.second.y)});
     ok = writeNpy(out + "/observations.npy", O, {nObs, 4}) && ok;
   }
   report(0.85, "Writing files");
@@ -773,7 +829,7 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
       S.refined++;
       sp.push_back(1e3 * std::sqrt(fo[k].cov(3, 3) + fo[k].cov(4, 4) + fo[k].cov(5, 5)));
       sr.push_back(180 / CV_PI * std::sqrt(fo[k].cov(0, 0) + fo[k].cov(1, 1) + fo[k].cov(2, 2)));
-      rmsF.push_back(fo[k].rms);
+      rmsF.push_back(fo[k].rms * ps);
     }
     const bool bad = fo[k].status != 2;
     if (bad && gapStart < 0) gapStart = frameT[k] - frameT[0];
@@ -795,7 +851,7 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
   if (std::FILE* f = open("accuracy.json")) {
     std::fprintf(f, "{\n  \"metric\": %s,\n  \"scale_sigma\": %s,\n  \"gravity_sigma_deg\": %s,\n", end.metric ? "true" : "false",
                  json(scaleSigma).c_str(), json(is.gravitySigmaDeg).c_str());
-    std::fprintf(f, "  \"pixel_sigma\": %s,\n  \"covariance_calibration\": %s,\n  \"calibration_points\": %zu,\n", json(sigma).c_str(),
+    std::fprintf(f, "  \"pixel_sigma\": %s,\n  \"covariance_calibration\": %s,\n  \"calibration_points\": %zu,\n", json(sigma * ps).c_str(),
                  json(calib).c_str(), z2.size());
     std::fprintf(f, "  \"frames\": %d, \"frames_vision\": %d, \"frames_inertial_only\": %d, \"frames_refined\": %d,\n", nF, S.vision,
                  S.inertialOnly, S.refined);
@@ -820,8 +876,14 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
                  "  \"camera\": {\"model\": \"pinhole\", \"width\": %d, \"height\": %d, \"fx\": %s, \"fy\": %s, \"cx\": %s, \"cy\": %s, "
                  "\"distortion\": \"none (the frames are undistorted)\", \"axes\": \"x right, y down, z forward (OpenCV)\",\n"
                  "    \"rolling_shutter_readout_s\": %s, \"timestamp\": \"the middle of the readout\"},\n",
-                 in.size.width, in.size.height, json(K.fx).c_str(), json(K.fy).c_str(), json(K.cx).c_str(), json(K.cy).c_str(),
-                 json(in.readoutS).c_str());
+                 bundleSize.width, bundleSize.height, json(KB.fx).c_str(), json(KB.fy).c_str(), json(KB.cx).c_str(),
+                 json(KB.cy).c_str(), json(in.readoutS).c_str());
+    if (useVideo) {
+      int inVideo = 0;
+      for (int v : videoFrame) inVideo += v >= 0;
+      std::fprintf(f, "  \"video\": {\"file\": %s, \"frames\": %d, \"recorded_frames_in_it\": %d, \"tracker_scale\": %d},\n",
+                   jsonString(vid.file).c_str(), vid.frames, inVideo, ps);
+    }
     std::fprintf(f, "  \"frames\": %d,\n  \"duration_s\": %s,\n  \"points\": %zu,\n  \"planes\": %zu\n}\n", nF,
                  json(frameT.back() - frameT.front()).c_str(), pts.size(), planes.size());
     std::fclose(f);

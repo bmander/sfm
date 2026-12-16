@@ -58,6 +58,15 @@ struct BundleGyro {
   cv::Vec3d v;   // rad/s, IMU axes
 };
 
+// The recording's video (video.mp4 and video.csv, see DatasetRecorder.kt): the recorded frames at a
+// whole multiple of the tracker's size.
+struct BundleVideo {
+  std::string file;          // relative to the bundle (capture/video.mp4); empty: no video
+  cv::Size size;             // its frames' size
+  int frames = 0;            // video frames
+  std::vector<int> frameOf;  // per recorded frame (frames.csv order): its video frame, or -1
+};
+
 struct BundleInput {
   std::string recording;  // the recording's name (bundle.json)
   Intrinsics K;
@@ -71,6 +80,10 @@ struct BundleInput {
   std::vector<BundleFrame> frames;   // what the scanner gave, in any order
   BundleEnd end;
   bool dense = true;                 // write dense.ply
+  // With a video at s times the tracker's size, the bundle's pixels are the video's: the camera,
+  // the observations and the pixel errors are scaled to it, and frames.csv gives each frame's
+  // video_frame instead of its image.
+  BundleVideo video;
 };
 
 struct BundleSummary {
@@ -91,5 +104,9 @@ bool writeBundle(const BundleInput& in, const std::string& dir, const std::funct
 // The recorded frames a recording lists in frames.csv (#index,timestamp_ns,file): timestamps in
 // seconds (ns * 1e-9, as the app hands the scanner), images as capture/<file>.
 bool readRecordedFrames(const std::string& recording, std::vector<double>* frameT, std::vector<std::string>* images);
+
+// The recording's video, if it has video.mp4 and video.csv ("#video W H", then index,timestamp_ns),
+// with each recorded frame matched to the video frame of the same timestamp (to 0.1 ms).
+bool readRecordedVideo(const std::string& recording, BundleVideo* video);
 
 }  // namespace sfm

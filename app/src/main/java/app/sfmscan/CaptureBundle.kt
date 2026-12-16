@@ -66,7 +66,11 @@ object CaptureBundle {
     private fun pack(context: Context, work: File, recording: File, zip: File, top: String, progress: (Float) -> Unit) {
         val entries = ArrayList<Entry>()
         work.listFiles()?.sortedBy { it.name }?.forEach { f -> entries += Entry("$top/${f.name}", f.length()) { f.inputStream() } }
-        recording.walkTopDown().filter { it.isFile }.sortedBy { it.path }.forEach { f ->
+        // With a video the bundle's frames are its frames (bundle.json "video"): the small JPEGs the
+        // tracker saw stay on the phone.
+        val hasVideo = File(recording, "video.mp4").isFile && File(recording, "video.csv").isFile
+        val frames = File(recording, "frames")
+        recording.walkTopDown().filter { it.isFile && !(hasVideo && it.startsWith(frames)) }.sortedBy { it.path }.forEach { f ->
             entries += Entry("$top/capture/" + f.relativeTo(recording).path, f.length()) { f.inputStream() }
         }
         val assets = context.assets

@@ -58,6 +58,9 @@ import kotlin.math.min
  *                     focal_length_mm  the lens focal length (LENS_FOCAL_LENGTH)
  *   frames.csv      "#index,timestamp_ns,file", one line per frame
  *   frames/NNNNNN.jpg  colour, sensor orientation, the pixels the tracker saw
+ *   video.mp4, video.csv  when the camera streamed a whole multiple of the tracker's size: the
+ *                   frames at that full size as H.264, and each video frame's timestamp_ns
+ *                   (see VideoEncoder); the tracker saw them shrunk (Native.downscaleYuv)
  *   gyro.csv, accel.csv, gravity.csv   "#timestamp_ns,x,y,z", Android device axes, SI units
  *   frame_meta.csv  one row per frame of frames.csv, same timestamp_ns, from that frame's capture
  *                   result (unpinned: the logical camera's; pinned: the sensor and lens values only
@@ -148,6 +151,23 @@ class DatasetRecorder(val dir: File) {
     private var dropped = 0
 
     private val worker = thread(name = "dataset") { run() }
+    @Volatile private var video: VideoEncoder? = null
+
+    /** Starts video.mp4 at the camera's full size. Camera thread, before the first frame. */
+    fun startVideo(width: Int, height: Int, bitRate: Int) {
+        if (video != null) return
+        video = try {
+            VideoEncoder(File(dir, "video.mp4"), File(dir, "video.csv"), width, height, bitRate)
+        } catch (e: Exception) {
+            Log.e(TAG, "video: cannot start an encoder for ${width}x$height; recording without video", e)
+            null
+        }
+    }
+
+    /** One full-size frame into the video. Camera thread; never blocks. */
+    fun addVideoFrame(image: ImageProxy, tNs: Long) {
+        video?.encode(image, tNs)
+    }
 
     /** calib.txt contents, written once. */
     fun setCalibration(text: String) {
@@ -179,9 +199,16 @@ class DatasetRecorder(val dir: File) {
     }
 
     /** Queues a copy of a YUV_420_888 frame. Camera thread; never blocks. */
-    fun addFrame(image: ImageProxy, tNs: Long) {
-        val w = image.width
-        val h = image.height
+    fun addFrame(image: ImageProxy, tNs: Long) = queueFrame(image.width, image.height, tNs) { toNv21(image, it) }
+
+    /**
+     * Queues a copy of a frame already in NV21 ([w] x [h], [nv21] from position 0): the shrunk
+     * frame the tracker saw. Camera thread; never blocks.
+     */
+    fun addFrame(nv21: ByteBuffer, w: Int, h: Int, tNs: Long) =
+        queueFrame(w, h, tNs) { nv21.duplicate().apply { position(0) }.get(it, 0, it.size) }
+
+    private inline fun queueFrame(w: Int, h: Int, tNs: Long, fill: (ByteArray) -> Unit) {
         val size = w * h * 3 / 2
         var buf = free.poll()
         if (buf != null && buf.size != size) buf = ByteArray(size)
@@ -196,22 +223,26 @@ class DatasetRecorder(val dir: File) {
                 return
             }
         }
-        toNv21(image, buf)
+        fill(buf)
         synchronized(lock) {
             if (closed || !queue.offer(Frame(tNs, w, h, buf))) dropped++
         }
     }
 
-    /** No more data. The writer finishes what is queued in the background, then logs a summary. */
+    /** No more data. The writers finish what is queued in the background, then log a summary. */
     fun close() {
         synchronized(lock) { closed = true }
+        video?.close()
     }
 
     /** Frames queued and not yet written. */
     fun pending(): Int = queue.size
 
-    /** Blocks until the writer has written everything queued and closed its files (after [close]). */
-    fun awaitWritten() = worker.join()
+    /** Blocks until the writers have written everything queued and closed their files (after [close]). */
+    fun awaitWritten() {
+        worker.join()
+        video?.awaitWritten()
+    }
 
     // ---------------------------------------------------------------- writer thread
 

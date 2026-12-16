@@ -236,6 +236,90 @@ JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_processYuv(
   return toArray(env, overlay);
 }
 
+// A YUV_420_888 frame (any strides) shrunk by a whole factor s into NV21 at (w/s) x (h/s): each
+// output pixel is the mean of an s x s block (chroma: of the chroma plane's s x s block), so the
+// result covers the same field of view, pixel for pixel, as a camera stream at that size: x_out =
+// x_in / s with pixel centres at +0.5. `out` is a direct buffer of (w/s)(h/s)3/2 bytes.
+JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_downscaleYuv(
+    JNIEnv* env, jobject, jobject yBuf, jint yStride, jobject uBuf, jobject vBuf, jint uvRowStride,
+    jint uvPixelStride, jint w, jint h, jint s, jobject outBuf) {
+  const uchar* y = (const uchar*)env->GetDirectBufferAddress(yBuf);
+  const uchar* u = (const uchar*)env->GetDirectBufferAddress(uBuf);
+  const uchar* v = (const uchar*)env->GetDirectBufferAddress(vBuf);
+  uchar* out = (uchar*)env->GetDirectBufferAddress(outBuf);
+  if (!y || !u || !v || !out || s < 1 || w % (2 * s) || h % (2 * s)) return JNI_FALSE;
+  const int ow = w / s, oh = h / s, cw = ow / 2, ch = oh / 2;
+  const jlong needY = (jlong)(h - 1) * yStride + w;
+  const jlong needUV = (jlong)(h / 2 - 1) * uvRowStride + (jlong)(w / 2 - 1) * uvPixelStride + 1;
+  if (env->GetDirectBufferCapacity(yBuf) < needY || env->GetDirectBufferCapacity(uBuf) < needUV ||
+      env->GetDirectBufferCapacity(vBuf) < needUV ||
+      env->GetDirectBufferCapacity(outBuf) < (jlong)ow * oh * 3 / 2)
+    return JNI_FALSE;
+  const int n = s * s, half = n / 2;
+  for (int r = 0; r < oh; r++) {
+    uchar* o = out + (size_t)r * ow;
+    for (int c = 0; c < ow; c++) {
+      int sum = 0;
+      for (int dy = 0; dy < s; dy++) {
+        const uchar* p = y + (size_t)(r * s + dy) * yStride + (size_t)c * s;
+        for (int dx = 0; dx < s; dx++) sum += p[dx];
+      }
+      o[c] = (uchar)((sum + half) / n);
+    }
+  }
+  uchar* vu = out + (size_t)ow * oh;
+  for (int r = 0; r < ch; r++) {
+    for (int c = 0; c < cw; c++) {
+      int su = 0, sv = 0;
+      for (int dy = 0; dy < s; dy++) {
+        const size_t row = (size_t)(r * s + dy) * uvRowStride;
+        for (int dx = 0; dx < s; dx++) {
+          const size_t at = row + (size_t)(c * s + dx) * uvPixelStride;
+          su += u[at];
+          sv += v[at];
+        }
+      }
+      vu[(size_t)r * ow + 2 * c] = (uchar)((sv + half) / n);
+      vu[(size_t)r * ow + 2 * c + 1] = (uchar)((su + half) / n);
+    }
+  }
+  return JNI_TRUE;
+}
+
+// Copies a YUV 4:2:0 frame between two sets of planes with their own strides (the camera's frame
+// into a video encoder's input image).
+JNIEXPORT jboolean JNICALL Java_app_sfmscan_Native_copyYuv(
+    JNIEnv* env, jobject, jobject sy, jint syStride, jobject su, jobject sv, jint scStride, jint scPix,
+    jobject dy, jint dyStride, jobject du, jobject dv, jint dcStride, jint dcPix, jint w, jint h) {
+  const uchar* a[3] = {(const uchar*)env->GetDirectBufferAddress(sy), (const uchar*)env->GetDirectBufferAddress(su),
+                       (const uchar*)env->GetDirectBufferAddress(sv)};
+  uchar* b[3] = {(uchar*)env->GetDirectBufferAddress(dy), (uchar*)env->GetDirectBufferAddress(du),
+                 (uchar*)env->GetDirectBufferAddress(dv)};
+  for (int i = 0; i < 3; i++)
+    if (!a[i] || !b[i]) return JNI_FALSE;
+  const jobject src[3] = {sy, su, sv}, dst[3] = {dy, du, dv};
+  const int cw = w / 2, ch = h / 2;
+  if (env->GetDirectBufferCapacity(src[0]) < (jlong)(h - 1) * syStride + w ||
+      env->GetDirectBufferCapacity(dst[0]) < (jlong)(h - 1) * dyStride + w)
+    return JNI_FALSE;
+  for (int i = 1; i < 3; i++)
+    if (env->GetDirectBufferCapacity(src[i]) < (jlong)(ch - 1) * scStride + (jlong)(cw - 1) * scPix + 1 ||
+        env->GetDirectBufferCapacity(dst[i]) < (jlong)(ch - 1) * dcStride + (jlong)(cw - 1) * dcPix + 1)
+      return JNI_FALSE;
+  for (int r = 0; r < h; r++) std::memcpy(b[0] + (size_t)r * dyStride, a[0] + (size_t)r * syStride, w);
+  for (int i = 1; i < 3; i++)
+    for (int r = 0; r < ch; r++) {
+      const uchar* p = a[i] + (size_t)r * scStride;
+      uchar* q = b[i] + (size_t)r * dcStride;
+      if (scPix == 1 && dcPix == 1) {
+        std::memcpy(q, p, cw);
+      } else {
+        for (int c = 0; c < cw; c++) q[(size_t)c * dcPix] = p[(size_t)c * scPix];
+      }
+    }
+  return JNI_TRUE;
+}
+
 // One RGBA bitmap frame, for replaying recorded frames through the pipeline.
 JNIEXPORT jfloatArray JNICALL Java_app_sfmscan_Native_processBitmap(JNIEnv* env, jobject,
                                                                     jobject bitmap, jfloat upX,
@@ -504,6 +588,7 @@ JNIEXPORT jstring JNICALL Java_app_sfmscan_Native_buildBundle(JNIEnv* env, jobje
   in.td = log->td;
   in.dense = log->dense;
   if (!sfm::readRecordedFrames(rec, &in.frameT, &in.images)) return fail("no frames in " + rec + "/frames.csv");
+  sfm::readRecordedVideo(rec, &in.video);  // none: the bundle keeps the images
   in.end = sfm::bundleEnd(*s);
   {
     std::lock_guard<std::mutex> lk(log->mu);

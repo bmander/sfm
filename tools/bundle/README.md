@@ -10,8 +10,9 @@ Everything is in one frame:
 - **World:** metres, z up (against gravity), origin at the first keyframe's camera. The x and y
   directions are arbitrary.
 - **Camera axes:** x right, y down, z forward (OpenCV convention).
-- **Pixels:** in the frame images as stored, x right, y down. (0, 0) is the centre of the top-left
-  pixel.
+- **Pixels:** in the frames as stored (the video's frames, or the images when there is no video),
+  x right, y down. (0, 0) is the centre of the top-left pixel. The camera size in `bundle.json` is
+  the frames' size.
 - **Lens:** pinhole, with the intrinsics in `bundle.json`. The images are already undistorted.
 
 ## Quick start
@@ -92,7 +93,7 @@ accurate.
 
 | File | What |
 |---|---|
-| `bundle.json` | Camera intrinsics, image size, rolling-shutter readout, frame count, conventions. |
+| `bundle.json` | Camera intrinsics, image size, rolling-shutter readout, frame count, conventions; `video` when the frames are in a video. |
 | `accuracy.json` | How good the scan is: scale and gravity sigma, pixel noise, covariance calibration, untracked stretches. |
 | `frames.csv` | One row per video frame (see below). |
 | `frames_Rt.npy` | (N, 3, 4) float64: each frame's world-to-camera [R \| t], so x_cam = R·X + t. NaN where there is no pose. |
@@ -104,14 +105,14 @@ accurate.
 | `points.ply` | The map points as a coloured point cloud. |
 | `dense.ply` | Dense stereo points (about a million): the best picture of what was covered. Noisier than the map points, and without covariances. |
 | `surface.ply` | A draft triangle surface between confident map points, as separate triangles with vertex colours. Context only. |
-| `capture/` | The recording as it came off the phone: `frames/NNNNNN.jpg` (the images), raw IMU, calibration. |
+| `capture/` | The recording as it came off the phone: the frames (`video.mp4`, or `frames/NNNNNN.jpg`), raw IMU, calibration. |
 | `log.txt` | The processing log. |
 
 `frames.csv` columns:
 
 | Column | Meaning |
 |---|---|
-| `frame`, `image` | Index and image path (relative to the bundle). |
+| `frame`, `image` | Index and image path (relative to the bundle); empty when the frames are in a video. |
 | `t` | Seconds from the first frame. |
 | `status` | `vision`: posed from the map. `inertial`: tracking was lost and the pose comes from the IMU alone (trust it less). `none`: no pose. |
 | `refined` | 1 if the pose was fitted to the final map. Then `rms_px` is the fit, `tracks` the features used, and `sigma_pos_mm`, `sigma_rot_deg` the 1-sigma. |
@@ -119,6 +120,16 @@ accurate.
 | `qw, qx, qy, qz` | Camera-to-world rotation (= Rᵀ). |
 | `wx, wy, wz` | Turn rate (rad/s, camera axes), for the rolling shutter. |
 | `vx, vy, vz` | Velocity (m/s, world), for the rolling shutter. |
+| `video_frame` | With a video: the frame's index in it, in presentation order (−1 if it is missing from the video). |
+
+### Video
+
+A phone bundle usually holds its frames as one H.264 video, `capture/video.mp4`, at a higher
+resolution than the scanner tracked (`bundle.json: video`: `tracker_scale` 2 means the scanner
+worked on frames shrunk by 2). Everything in the bundle (intrinsics, observations, pixel errors)
+is in the video's pixels. `scanq image F` decodes frame F from the video by itself; for other
+tools, `scanq image F -o frame.png` writes one frame out. The video has no B-frames and a sync
+frame every second, and its timestamps are the frames' sensor timestamps.
 
 The frame timestamp is the middle of the image readout. Row y was read
 (y / height − 0.5) × readout seconds after it.

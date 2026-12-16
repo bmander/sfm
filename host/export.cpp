@@ -98,6 +98,8 @@ int runExport(int argc, char** argv) {
     in.td = q.td;
     in.frameT = q.frameT;
     for (const auto& f : q.files) in.images.push_back("capture/" + fs::relative(fs::path(f), rec).string());
+    if (sfm::readRecordedVideo(rec, &in.video))
+      std::printf("export: video %dx%d, %d frames\n", in.video.size.width, in.video.size.height, in.video.frames);
     for (const auto& g : q.imu.gyro) in.gyro.push_back({g.t, g.v});
   }
   for (size_t i = 0; i + 1 < pass.size(); i++)

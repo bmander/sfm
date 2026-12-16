@@ -60,6 +60,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import java.io.File
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,6 +104,14 @@ class MainActivity : ComponentActivity() {
     // Every scan is recorded as a dataset (see DatasetRecorder), the capture that `sfm_host export`
     // turns into a bundle; `--ez capture false` turns that off.
     private val capture by lazy { intent.getBooleanExtra("capture", true) }
+    // The camera streams VIDEO_SCALE times the tracker's 640x480 (`--ei video_scale N`, 1 to 3;
+    // default 2, 1280x960). The tracker sees each frame shrunk back to 640x480 (block means: the
+    // same view), and the recording keeps the full frames as video.mp4 for the bundle, at
+    // `--ef video_mbps X` (default about 0.12 bits a pixel at 30 frames a second).
+    private val videoScale by lazy { intent.getIntExtra("video_scale", 2).coerceIn(1, 3) }
+    private val videoMbps by lazy { intent.getFloatExtra("video_mbps", 0f) }
+    private var trackBuf: ByteBuffer? = null  // the shrunk NV21 frame, camera thread only
+    private var videoStarted = false
     private val replayMode by lazy { intent.hasExtra("replay") }
     // Development switches for A/B recordings (see VioCamera): `--ez ois true` leaves optical
     // stabilization on; `--ez lockfocus false` keeps continuous AF during scans; `--es lens ID`
@@ -471,6 +480,7 @@ class MainActivity : ComponentActivity() {
         scanIntrinsics = null
         lensSkipped = 0
         lensMismatch = null
+        videoStarted = false
         needStart = true
         scanning = true
         setMode(Mode.SCANNING)
@@ -720,7 +730,10 @@ class MainActivity : ComponentActivity() {
                 ResolutionSelector.Builder()
                     .setAspectRatioStrategy(fourByThree)
                     .setResolutionStrategy(
-                        ResolutionStrategy(ANALYSIS_SIZE, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER),
+                        ResolutionStrategy(
+                            Size(ANALYSIS_SIZE.width * videoScale, ANALYSIS_SIZE.height * videoScale),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                        ),
                     )
                     .build(),
             )
@@ -1095,6 +1108,13 @@ class MainActivity : ComponentActivity() {
             val rec = recorder
             val w = image.width
             val h = image.height
+            // The tracker's frame: the camera's shrunk by a whole factor when it is a multiple
+            // of 640x480 (see videoScale), else the camera's own.
+            val scale = (w / ANALYSIS_SIZE.width).takeIf {
+                it > 1 && w == it * ANALYSIS_SIZE.width && h == it * ANALYSIS_SIZE.height
+            } ?: 1
+            val tw = w / scale
+            val th = h / scale
             // Start of exposure of the first row, on the camera's timestamp clock (see startScanner).
             val tNs = image.imageInfo.timestamp
             // This frame's lens, from its capture result (or the newest one, if its own has not
@@ -1118,8 +1138,14 @@ class MainActivity : ComponentActivity() {
                     }
                     return
                 }
-                startScanner(w, h, tNs, rec, l)
+                startScanner(tw, th, tNs, rec, l)
                 needStart = false
+                Log.i(TAG, "frames: camera ${w}x$h, tracker ${tw}x$th" + if (scale > 1) " (shrunk by $scale)" else "")
+                if (rec != null && scale > 1 && !videoStarted) {
+                    videoStarted = true
+                    val bps = if (videoMbps > 0) (videoMbps * 1e6).toInt() else (0.12 * w * h * 30).toInt()
+                    rec.startVideo(w, h, bps)
+                }
             }
             // A different lens than the scan's intrinsics are for: its frames would feed the
             // tracker a focal length off by up to 2x. They are left out of tracking and of the
@@ -1144,12 +1170,36 @@ class MainActivity : ComponentActivity() {
             checkFrameTimestamp(tNs)
             val up = upInCamera()
             val p = image.planes
-            val tracks = Native.processYuv(
-                p[0].buffer, p[0].rowStride, p[1].buffer, p[2].buffer, p[1].rowStride, p[1].pixelStride,
-                w, h, up[0], up[1], up[2], if (frameClockIsImuClock) tNs * 1e-9 else -1.0,
-            )
-            rec?.addFrame(image, tNs)
-            if (scanning) overlay.update(tracks, w, h, image.imageInfo.rotationDegrees, Native.controlMarks(), Native.meshInView())
+            val t = if (frameClockIsImuClock) tNs * 1e-9 else -1.0
+            val tracks = if (scale > 1) {
+                val buf = trackBuf?.takeIf { it.capacity() == tw * th * 3 / 2 }
+                    ?: ByteBuffer.allocateDirect(tw * th * 3 / 2).also { trackBuf = it }
+                if (!Native.downscaleYuv(
+                        p[0].buffer, p[0].rowStride, p[1].buffer, p[2].buffer, p[1].rowStride, p[1].pixelStride,
+                        w, h, scale, buf,
+                    )
+                ) {
+                    return
+                }
+                fun slice(at: Int, n: Int) = buf.duplicate().apply { position(at); limit(at + n) }.slice()
+                val ySize = tw * th
+                // NV21: V then U interleaved, so U starts one byte in.
+                val tr = Native.processYuv(
+                    slice(0, ySize), tw, slice(ySize + 1, ySize / 2 - 1), slice(ySize, ySize / 2), tw, 2,
+                    tw, th, up[0], up[1], up[2], t,
+                )
+                rec?.addFrame(buf, tw, th, tNs)
+                rec?.addVideoFrame(image, tNs)
+                tr
+            } else {
+                val tr = Native.processYuv(
+                    p[0].buffer, p[0].rowStride, p[1].buffer, p[2].buffer, p[1].rowStride, p[1].pixelStride,
+                    w, h, up[0], up[1], up[2], t,
+                )
+                rec?.addFrame(image, tNs)
+                tr
+            }
+            if (scanning) overlay.update(tracks, tw, th, image.imageInfo.rotationDegrees, Native.controlMarks(), Native.meshInView())
         } finally {
             image.close()
         }
@@ -1996,16 +2046,17 @@ class MainActivity : ComponentActivity() {
             val ps = plane.pixelStride
             hist.fill(0)
             var n = 0
-            var y = 4
+            val step = 8 * maxOf(1, image.width / 640)  // the same samples at any stream size
+            var y = step / 2
             while (y < image.height) {
-                var x = 4
+                var x = step / 2
                 val row = y * rs
                 while (x < image.width) {
                     hist[buf.get(row + x * ps).toInt() and 0xff]++
                     n++
-                    x += 8
+                    x += step
                 }
-                y += 8
+                y += step
             }
             return ExposureLogic.meterOf(hist, n)
         }
