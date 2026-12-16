@@ -27,9 +27,9 @@ jobs:
           - { target: linux-arm64, runner: ubuntu-24.04-arm }
           - { target: darwin-arm64, runner: macos-15 }
           # Built on the same arm64 Mac with its clang for x86_64: Apple's toolchain makes both.
-          - { target: darwin-amd64, runner: macos-15, goarch: amd64, cc: clang -arch x86_64, openh264: ARCH=x86_64 USE_ASM=No, cross: true }
+          - { target: darwin-amd64, runner: macos-15, goarch: amd64, cc: clang -arch x86_64, openh264: ARCH=x86_64 USE_ASM=No CFLAGS_M64=--target=x86_64-apple-macos12, cross: true }
           - { target: windows-amd64, runner: windows-2025, msystem: MINGW64, ext: .exe }
-          - { target: windows-arm64, runner: windows-11-arm, msystem: CLANGARM64, ext: .exe, cc: clang, openh264: ARCH=arm64 USE_ASM=No CC=clang CXX=clang++ AR=llvm-ar }
+          - { target: windows-arm64, runner: windows-11-arm, msystem: CLANGARM64, ext: .exe, cc: clang, openh264: OS=mingw_nt ARCH=arm64 USE_ASM=No CC=clang CXX=clang++ AR=llvm-ar }
     defaults:
       run:
         shell: ${{ matrix.msystem && 'msys2 {0}' || 'bash' }}
