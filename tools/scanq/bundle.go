@@ -91,6 +91,9 @@ type Meta struct {
 	Camera    Camera  `json:"camera"`
 	Frames    int     `json:"frames"`
 	Duration  float64 `json:"duration_s"`
+	Video     *struct {
+		File string `json:"file"`
+	} `json:"video"`
 }
 
 type Accuracy struct {
@@ -116,20 +119,21 @@ type Plane struct {
 }
 
 type Frames struct {
-	N        int
-	Image    []string
-	T        []float64
-	Status   []string
-	Refined  []bool
-	Tracks   []float64
-	RmsPx    []float64
-	Center   []Vec3
-	SigmaPos []float64
-	SigmaRot []float64
-	W, V     []Vec3
-	R        []Mat3
-	Tvec     []Vec3
-	Cov      [][36]float64
+	N          int
+	Image      []string
+	VideoFrame []int // the frame's index in the bundle's video, or -1
+	T          []float64
+	Status     []string
+	Refined    []bool
+	Tracks     []float64
+	RmsPx      []float64
+	Center     []Vec3
+	SigmaPos   []float64
+	SigmaRot   []float64
+	W, V       []Vec3
+	R          []Mat3
+	Tvec       []Vec3
+	Cov        [][36]float64
 }
 
 type Points struct {
@@ -149,6 +153,7 @@ type Bundle struct {
 	Width, Height int
 	Readout       float64
 	frames        *Frames
+	video         *Mp4Video
 	points        *Points
 	planes        []Plane
 	clouds        map[string]cloud
@@ -241,8 +246,16 @@ func (b *Bundle) loadFrames() (*Frames, error) {
 		}
 		return v
 	}
+	vcol, hasVideo := col["video_frame"]
 	for _, r := range rows {
 		f.Image = append(f.Image, r[col["image"]])
+		vf := -1
+		if hasVideo && r[vcol] != "" {
+			if v, err := strconv.Atoi(r[vcol]); err == nil {
+				vf = v
+			}
+		}
+		f.VideoFrame = append(f.VideoFrame, vf)
 		f.T = append(f.T, num(r, "t"))
 		f.Status = append(f.Status, r[col["status"]])
 		f.Refined = append(f.Refined, r[col["refined"]] == "1")
@@ -342,17 +355,54 @@ func (b *Bundle) PoseCov(k int) ([36]float64, bool) {
 	return C, false
 }
 
-func (b *Bundle) ImagePath(k int) string { return b.p(b.Frames().Image[k]) }
+func (b *Bundle) ImagePath(k int) string {
+	if b.Frames().Image[k] == "" {
+		return ""
+	}
+	return b.p(b.Frames().Image[k])
+}
 
+// Image is frame k: its image file when the bundle has one, else decoded from the bundle's video.
 func (b *Bundle) Image(k int) (image.Image, error) {
-	fh, err := os.Open(b.ImagePath(k))
+	if p := b.ImagePath(k); p != "" {
+		if _, err := os.Stat(p); err == nil || b.Meta.Video == nil {
+			return decodeImageFile(p)
+		}
+	}
+	if b.Meta.Video == nil {
+		return nil, bundleErr("frame %d has no image", k)
+	}
+	vf := b.Frames().VideoFrame[k]
+	if vf < 0 {
+		return nil, bundleErr("frame %d is not in the video", k)
+	}
+	path := b.p(b.Meta.Video.File)
+	if b.video == nil {
+		v, err := OpenMp4Video(path)
+		if err != nil {
+			return nil, bundleErr("%v", err)
+		}
+		b.video = v
+	}
+	img, err := DecodeVideoFrame(path, b.video, vf)
+	if err != nil {
+		return nil, bundleErr("frame %d: %v", k, err)
+	}
+	if r := img.Bounds(); r.Dx() != b.Width || r.Dy() != b.Height {
+		return nil, bundleErr("the video is %dx%d, the camera %dx%d", r.Dx(), r.Dy(), b.Width, b.Height)
+	}
+	return img, nil
+}
+
+func decodeImageFile(p string) (image.Image, error) {
+	fh, err := os.Open(p)
 	if err != nil {
 		return nil, bundleErr("%v", err)
 	}
 	defer fh.Close()
 	img, _, err := image.Decode(fh)
 	if err != nil {
-		return nil, bundleErr("%s: %v", b.ImagePath(k), err)
+		return nil, bundleErr("%s: %v", p, err)
 	}
 	return img, nil
 }

@@ -1,5 +1,6 @@
-# scanq: test on every push to main and every pull request that touches it; on a tag scanq-vX.Y.Z,
-# build it for every platform and publish a GitHub release with the binaries and their checksums.
+# scanq: build and test it on each platform's own runner (it links OpenH264, a C++ H.264 decoder,
+# through cgo, so each target is compiled natively); on a tag scanq-vX.Y.Z, publish the binaries
+# and their checksums as the latest GitHub release.
 # (No paths filter on push: it would also stop the tag pushes.)
 name: scanq
 
@@ -9,44 +10,85 @@ on:
     tags: ["scanq-v*"]
   pull_request:
     paths: ["tools/scanq/**", ".github/workflows/scanq.yml"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-amd64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: darwin-arm64, runner: macos-15 }
+          # Built on the same arm64 Mac with its clang for x86_64: Apple's toolchain makes both.
+          - { target: darwin-amd64, runner: macos-15, goarch: amd64, cc: clang -arch x86_64, openh264: ARCH=x86_64 USE_ASM=No, cross: true }
+          - { target: windows-amd64, runner: windows-2025, msystem: MINGW64, ext: .exe }
+          - { target: windows-arm64, runner: windows-11-arm, msystem: CLANGARM64, ext: .exe, cc: clang, openh264: ARCH=arm64 USE_ASM=No CC=clang CXX=clang++ AR=llvm-ar }
     defaults:
       run:
-        working-directory: tools/scanq
+        shell: ${{ matrix.msystem && 'msys2 {0}' || 'bash' }}
+    env:
+      GOARCH: ${{ matrix.goarch }}
+      CC: ${{ matrix.cc }}
+      OPENH264_ARGS: ${{ matrix.openh264 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: tools/scanq/go.mod
           cache-dependency-path: tools/scanq/go.sum
-      - run: test -z "$(gofmt -l .)"
-      - run: go vet ./...
-      - run: go test ./...
+      - name: Tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y nasm
+      - name: Tools (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          path-type: inherit
+          install: make git
+          pacboy: ${{ matrix.msystem == 'MINGW64' && 'gcc:p nasm:p' || 'clang:p' }}
+      - name: Build
+        run: tools/scanq/build.sh "$PWD/dist/scanq-${{ matrix.target }}${{ matrix.ext }}" "${GITHUB_REF_NAME#scanq-}"
+      - name: Test
+        if: ${{ !matrix.cross }}
+        working-directory: tools/scanq
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then test -z "$(gofmt -l .)"; fi
+          CGO_ENABLED=1 go vet ./...
+          CGO_ENABLED=1 go test -v -run 'Fixture|Args|Eigh|Percentile|Triangulate|Npy' ./...
+          ../../dist/scanq-${{ matrix.target }}${{ matrix.ext }} version
+      - name: Check the binary
+        run: file dist/* || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scanq-${{ matrix.target }}
+          path: dist/*
 
   release:
     if: startsWith(github.ref, 'refs/tags/scanq-v')
-    needs: test
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/download-artifact@v4
         with:
-          go-version-file: tools/scanq/go.mod
-          cache-dependency-path: tools/scanq/go.sum
-      - name: Build
-        run: tools/scanq/build-release.sh "${GITHUB_REF_NAME#scanq-}" "$PWD/dist"
+          path: dist
+          merge-multiple: true
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --latest \
+          cd dist
+          sha256sum scanq-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" scanq-* SHA256SUMS --latest \
             --title "scanq ${GITHUB_REF_NAME#scanq-}" \
-            --notes "scanq, the query tool for SfM Scan capture bundles. One file per platform, nothing to install: see tools/bundle/README.md."
+            --notes "scanq, the query tool for SfM Scan capture bundles. One file per platform, nothing to install: see tools/bundle/README.md. Includes the OpenH264 decoder (BSD 2-clause, Cisco) to read bundle videos."

@@ -26,3 +26,4 @@ __pycache__/
 # scanq builds (tools/scanq: go build, build-release.sh).
 /tools/scanq/scanq
 /tools/scanq/dist/
+/tools/scanq/third_party/
