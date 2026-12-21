@@ -217,6 +217,7 @@ struct InertialStatus {
   // S4a global mapper (Config::mapper; all zero when off): passes posted, applied, refused by the
   // revisit detector, rejected by the result gate; `mapperHold` > 0 while the last pass was held
   // by that many unassociated revisit pairs; the map's epoch (applied passes).
+  bool loopClosed = false;  // accepted stop-time trajectory correction
   bool mapperOn = false;
   double mapperMs = 0;  // the last pass's solve
   int mapperPasses = 0, mapperApplied = 0, mapperRefused = 0, mapperRejected = 0, mapperHold = 0;
@@ -353,6 +354,9 @@ struct FramePose {
   uint64_t mapEpoch = 0;  // Snapshot::mapEpoch of the map `pose` is in
 };
 
+struct BundleFrame;
+struct ClosureResult;
+
 class Scanner {
  public:
   Scanner(const Intrinsics& K, cv::Size size, const Config& cfg = Config());
@@ -378,6 +382,10 @@ class Scanner {
   void finish();
   // Blocks until the background work is done and the snapshot is up to date.
   void waitIdle();
+
+  // Optional, after finish(), on the bundle thread. Uses the original frame log.
+  // Returns with the corrected snapshot published, or an empty delta and no change.
+  ClosureResult correctTrajectory(const std::vector<BundleFrame>& frames);
 
   Status status() const;
   // The pose of the last processed frame. Any thread.
@@ -424,7 +432,7 @@ class Scanner {
   std::vector<std::pair<int, Pose>> keyframePoses() const;
   // The newest keyframe's (frame index, pose), as keyframePoses().back() without the copy; false
   // before the first.
-  bool newestKeyframe(int* frame, Pose* pose) const;
+  bool newestKeyframe(int* frame, Pose* pose, double* scale = nullptr) const;
   // The sparse map with its keyframe observations, for offline evaluation (e.g. a bundle
   // adjustment with the intrinsics free): points not marked bad, each with (keyframe index into
   // keyframePoses(), pixel) pairs.
@@ -450,6 +458,7 @@ class Scanner {
   // processFrame(), or after finish().
   struct KeyframeState {
     double t = -1;  // camera timestamp
+    double mapScale = 1;  // cumulative map scale at this keyframe
     cv::Vec3d v = cv::Vec3d(0, 0, 0), bg = cv::Vec3d(0, 0, 0), ba = cv::Vec3d(0, 0, 0);
     bool hasState = false;  // v, bg, ba are estimates (Metric only)
     int link = 0;           // to the next keyframe: 0 none, 1 pending, 2 valid, 3 broken

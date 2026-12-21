@@ -16,7 +16,7 @@ endif()
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs video calib3d features2d)
 
 set(CORE ${CMAKE_CURRENT_LIST_DIR}/../app/src/main/cpp/core)
-add_library(sfm_core STATIC ${CORE}/ba.cpp ${CORE}/bundle.cpp ${CORE}/dense.cpp ${CORE}/control.cpp ${CORE}/mesh.cpp ${CORE}/reloc.cpp ${CORE}/scanner.cpp ${CORE}/vio.cpp
+add_library(sfm_core STATIC ${CORE}/ba.cpp ${CORE}/bundle.cpp ${CORE}/closure.cpp ${CORE}/dense.cpp ${CORE}/control.cpp ${CORE}/mesh.cpp ${CORE}/reloc.cpp ${CORE}/scanner.cpp ${CORE}/vio.cpp
             ${CORE}/revisit.cpp ${CORE}/imu_log.cpp ${CORE}/mapper.cpp)
 target_include_directories(sfm_core PUBLIC ${CORE})
 target_link_libraries(sfm_core PUBLIC sfm_inertial ${OpenCV_LIBS})
@@ -58,3 +58,7 @@ target_compile_options(sfm_inertial_prof PRIVATE -Wall -Wextra)
 add_executable(sfm_vitime vitime.cpp mapdump.cpp)
 target_link_libraries(sfm_vitime PRIVATE sfm_inertial_prof)
 target_compile_options(sfm_vitime PRIVATE -Wall -Wextra)
+
+add_executable(sfm_closure_test test_closure.cpp)
+target_link_libraries(sfm_closure_test PRIVATE sfm_core)
+target_compile_options(sfm_closure_test PRIVATE -Wall -Wextra)
