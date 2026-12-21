@@ -3896,7 +3896,7 @@ ClosureResult Scanner::correctTrajectory(const std::vector<BundleFrame>& frames)
   ClosureResult r;
   try {
     r = solveClosure(m.K, views, vision, samples, m.cfg.imu.R_cam_imu, td);
-  } catch (const cv::Exception&) {
+  } catch (const std::exception&) {  // cv::Exception, std::bad_alloc, ...
     return {};  // the optional photo pass must not prevent saving the original scan
   }
   if (r.delta.empty()) return r;
@@ -3929,6 +3929,7 @@ ClosureResult Scanner::correctTrajectory(const std::vector<BundleFrame>& frames)
   fit.cams = poses;
   fit.camFixed.assign(poses.size(), 1);
   std::vector<cv::Vec3d> positions(m.pts.size());
+  try {  // nothing is changed until the refit is done
   for (size_t first = 0; first < m.pts.size(); first += 512) {
     fit.pts.clear();
     fit.obs.clear();
@@ -3946,6 +3947,9 @@ ClosureResult Scanner::correctTrajectory(const std::vector<BundleFrame>& frames)
       const double range = cv::norm(positions[i] - poses[anchor(m.pts[i])].center());
       if (cv::norm(fit.pts[i - first] - positions[i]) < .05 * range) positions[i] = fit.pts[i - first];
     }
+  }
+  } catch (const std::exception&) {
+    return {};
   }
   {
     std::lock_guard<std::mutex> map(m.mapMu);
