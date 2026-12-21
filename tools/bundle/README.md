@@ -156,8 +156,13 @@ table tops. The outlines show only where points were found, not the edges of the
 - **Frame pose sigmas** are each frame's fit to the map. They do not include the map's own slow
   drift over a long scan. Two frames a minute apart may disagree by more than their sigmas
   suggest, so prefer picks from frames close in time, or check consistency with the residuals.
-- **Scale** (`scale_sigma`) is a single error shared by all lengths. Gravity
-  (`gravity_sigma_deg`) is how far "up" may be off.
+- **Loop closure** (`accuracy.json` field `loop_closed`) is true when the phone applied a
+  trajectory correction from repeated views and the IMU after Stop. The frame poses,
+  points and surface include that correction. Earlier bundles omit the field.
+- **Scale** (`scale_sigma`) estimates a single error shared by all lengths. After loop
+  closure it is null because scale varies along the route and its uncertainty has not
+  been calibrated. Point and frame covariances do not include this uncertainty.
+  Gravity (`gravity_sigma_deg`) is how far "up" may be off.
 - **Untracked stretches** (`accuracy.json: untracked_stretches_s`) have no vision pose. Don't
   pick in those frames.
 

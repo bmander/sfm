@@ -10,6 +10,7 @@ find_package(OpenCV REQUIRED CONFIG)
 add_library(sfmscan SHARED
     core/ba.cpp
     core/bundle.cpp
+    core/closure.cpp
     core/dense.cpp
     core/reloc.cpp
     core/control.cpp

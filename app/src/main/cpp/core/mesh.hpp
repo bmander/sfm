@@ -117,6 +117,10 @@ class Mesh {
     const auto it = shift_.find(id);
     return it == shift_.end() ? cv::Vec3d(0, 0, 0) : it->second;
   }
+  void transformShift(int id, double s, const cv::Matx33d& R) {
+    auto it = shift_.find(id);
+    if (it != shift_.end()) it->second = s * (R * it->second);
+  }
   void transform(double s, const cv::Matx33d& R) {  // the map's coordinates changed
     for (auto& q : shift_) q.second = s * (R * q.second);
   }

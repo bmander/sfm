@@ -13,6 +13,7 @@
 #include <deque>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -22,6 +23,8 @@
 #include <opencv2/video/tracking.hpp>
 
 #include "ba.hpp"
+#include "bundle.hpp"
+#include "closure.hpp"
 #include "control.hpp"
 #include "mesh.hpp"
 #include "dense.hpp"
@@ -3864,6 +3867,112 @@ void Scanner::waitIdle() {
   }
 }
 
+ClosureResult Scanner::correctTrajectory(const std::vector<BundleFrame>& frames) {
+  Impl& m = *d;
+  if (!m.finished || !m.imuLog || !m.vio) return {};
+  waitIdle();
+  m.meshWorker.wait();  // storePhoto writes the JPEGs here
+  std::lock_guard<std::mutex> track(m.trackMu);
+  if (m.istat.loopClosed || !m.vio->metric() || m.kfs.size() < 4 || m.kfs.size() != m.vio->kf.size()) return {};
+
+  std::vector<ClosureView> views;
+  std::map<int, int> index;
+  for (int i = 0; i < (int)m.kfs.size(); ++i) {
+    const auto& k = m.kfs[i];
+    index[k.frameIdx] = i;
+    views.push_back({{m.vio->kf[i].t, k.pose}, i < (int)m.kfPhoto.size() ? m.kfPhoto[i].get() : nullptr});
+  }
+  // The mapper and inertial alignment may have moved and rescaled the map since the
+  // frame was logged. Compare accelerations only after carrying it into the final map.
+  std::vector<TimedPose> vision;
+  for (const auto& f : frames) {
+    auto it = index.find(f.refKf);
+    if (f.source != PoseSource::Vision || it == index.end()) continue;
+    const int k = it->second;
+    vision.push_back({f.t, f.follow(m.kfs[k].pose, m.denseF[k] / f.refScale)});
+  }
+  const double td = m.vio->td();
+  const auto samples = m.imuLog->samples(views.front().camera.t + td, views.back().camera.t + td);
+  ClosureResult r;
+  try {
+    r = solveClosure(m.K, views, vision, samples, m.cfg.imu.R_cam_imu, td);
+  } catch (const cv::Exception&) {
+    return {};  // the optional photo pass must not prevent saving the original scan
+  }
+  if (r.delta.empty()) return r;
+
+  // Carry each point with its middle observation. Refuse the entire solution if this
+  // loses too many previously good projections (e.g. an already connected long track).
+  std::vector<Pose> poses;
+  for (size_t i = 0; i < views.size(); ++i) poses.push_back(r.delta[i].apply(views[i].camera.pose));
+  size_t good = 0, lost = 0;
+  auto anchor = [](const MapPoint& p) { return p.obs[p.obs.size() / 2].kf; };
+  for (const auto& p : m.pts) {
+    if (p.bad || p.obs.size() < 2) continue;
+    const auto X = r.delta[anchor(p)].apply(p.X);
+    for (const auto& o : p.obs) {
+      cv::Point2d a, b;
+      if (!project(m.K, m.kfs[o.kf].pose, p.X, a) || cv::norm(a - cv::Point2d(o.px)) > 2) continue;
+      ++good;
+      if (!project(m.K, poses[o.kf], X, b) || cv::norm(b - cv::Point2d(o.px)) > 3) ++lost;
+    }
+  }
+  if (!good || lost > .02 * good) {
+    r.delta.clear();
+    return r;
+  }
+
+  // Refit landmarks to the corrected cameras. Batches bound the Schur workspace on
+  // the phone. A weakly constrained point must not pull a mesh vertex far in depth.
+  BAProblem fit;
+  fit.K = m.K;
+  fit.cams = poses;
+  fit.camFixed.assign(poses.size(), 1);
+  std::vector<cv::Vec3d> positions(m.pts.size());
+  for (size_t first = 0; first < m.pts.size(); first += 512) {
+    fit.pts.clear();
+    fit.obs.clear();
+    const size_t end = std::min(m.pts.size(), first + 512);
+    for (size_t i = first; i < end; ++i) {
+      const auto& p = m.pts[i];
+      positions[i] = p.obs.empty() ? p.X : r.delta[anchor(p)].apply(p.X);
+      fit.pts.push_back(positions[i]);
+      if (!p.bad && p.obs.size() >= 2)
+        for (const auto& o : p.obs) fit.obs.push_back({o.kf, int(i - first), o.px});
+    }
+    bundleAdjust(fit, 4);
+    for (size_t i = first; i < end; ++i) {
+      if (m.pts[i].obs.empty()) continue;
+      const double range = cv::norm(positions[i] - poses[anchor(m.pts[i])].center());
+      if (cv::norm(fit.pts[i - first] - positions[i]) < .05 * range) positions[i] = fit.pts[i - first];
+    }
+  }
+  {
+    std::lock_guard<std::mutex> map(m.mapMu);
+    for (size_t i = 0; i < views.size(); ++i) {
+      m.kfs[i].pose = poses[i];
+      m.kfs[i].f *= r.delta[i].s;
+      m.denseF[i] *= r.delta[i].s;
+      m.vio->kf[i].v = r.delta[i].turn(m.vio->kf[i].v);
+    }
+    for (size_t i = 0; i < m.pts.size(); ++i) {
+      auto& p = m.pts[i];
+      if (p.obs.empty()) continue;
+      const auto& d = r.delta[anchor(p)];
+      p.X = positions[i];
+      m.mesh->transformShift((int)i, d.s, d.R);
+    }
+    std::lock_guard<std::mutex> live(m.liveMu);
+    m.livePose = r.delta.back().apply(m.livePose);
+    m.lastFrame.pose = m.livePose;
+    m.istat.loopClosed = true;
+    m.lastFrame.mapEpoch = m.istat.mapEpoch = ++m.mapEpoch;
+  }
+  m.markDirty(true);
+  waitIdle();  // bundleEnd and the viewer need the new mesh and dense chunk matrices
+  return r;
+}
+
 Status Scanner::status() const {
   Impl& m = *d;
   Status st;
@@ -4202,11 +4311,12 @@ std::string Scanner::memoryReport() const {
   return out;
 }
 
-bool Scanner::newestKeyframe(int* frame, Pose* pose) const {
+bool Scanner::newestKeyframe(int* frame, Pose* pose, double* scale) const {
   std::lock_guard<std::mutex> lk(d->mapMu);
   if (d->kfs.empty()) return false;
   *frame = d->kfs.back().frameIdx;
   *pose = d->kfs.back().pose;
+  if (scale) *scale = d->denseF.back();
   return true;
 }
 
@@ -4223,6 +4333,7 @@ std::vector<Scanner::KeyframeState> Scanner::keyframeStates() const {
   for (const Vio::Keyframe& r : d->vio->kf) {
     KeyframeState k;
     k.t = r.t;
+    k.mapScale = d->denseF[out.size()];
     k.v = r.v;
     k.bg = r.bg;
     k.ba = r.ba;

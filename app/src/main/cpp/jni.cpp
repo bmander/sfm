@@ -19,6 +19,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "bundle.hpp"
+#include "closure.hpp"
 #include "scanner.hpp"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "sfmscan", __VA_ARGS__)
@@ -589,12 +590,17 @@ JNIEXPORT jstring JNICALL Java_app_sfmscan_Native_buildBundle(JNIEnv* env, jobje
   in.dense = log->dense;
   if (!sfm::readRecordedFrames(rec, &in.frameT, &in.images)) return fail("no frames in " + rec + "/frames.csv");
   sfm::readRecordedVideo(rec, &in.video);  // none: the bundle keeps the images
-  in.end = sfm::bundleEnd(*s);
   {
     std::lock_guard<std::mutex> lk(log->mu);
     in.frames = log->frames;
     in.gyro = log->gyro;
   }
+  report(-1, "Checking for revisited places");
+  const auto closure = s->correctTrajectory(in.frames);
+  LOGI("loop closure: %d scale windows, %d matched pairs, %d tracks (%d held out), %.2f -> %.2f px, %s",
+       closure.windows, closure.pairs, closure.tracks, closure.held, closure.before, closure.after,
+       closure.delta.empty() ? "kept original" : "applied");
+  in.end = sfm::bundleEnd(*s);
   std::sort(in.gyro.begin(), in.gyro.end(), [](const sfm::BundleGyro& a, const sfm::BundleGyro& b) { return a.t < b.t; });
   sfm::BundleSummary sum;
   std::string err;

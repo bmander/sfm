@@ -199,7 +199,7 @@ BundleFrame bundleFrame(const Scanner& s) {
   r.t = fp.timestamp;
   r.source = fp.source;
   r.pose = fp.pose;
-  s.newestKeyframe(&r.refKf, &r.refPose);
+  s.newestKeyframe(&r.refKf, &r.refPose, &r.refScale);
   r.tracks = s.frameTracks();
   return r;
 }
@@ -335,12 +335,12 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
   };
 
   // Keyframes: scanner frame index -> final pose; keyframe index -> recorded frame.
-  std::map<int, Pose> kfByFrame;
+  std::map<int, size_t> kfByFrame;
   std::vector<int> kfDataset(end.kfs.size(), -1);
   std::vector<Pose> kfPose(end.kfs.size());
   for (size_t i = 0; i < end.kfs.size(); i++) {
     kfPose[i] = poseToWorld(end.kfs[i].second);
-    kfByFrame[end.kfs[i].first] = kfPose[i];
+    kfByFrame[end.kfs[i].first] = i;
     const auto it = frameOf.find(end.kfs[i].first);
     kfDataset[i] = it == frameOf.end() ? -1 : it->second;
   }
@@ -543,11 +543,9 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
     Pose init = poseToWorld(r.pose);
     const auto kf = kfByFrame.find(r.refKf);
     if (kf != kfByFrame.end()) {  // relative to the keyframe it followed, which the solver has moved since
-      const Pose then = poseToWorld(r.refPose);
-      const Matx33d Rrel = init.R * then.R.t();
-      const Vec3d trel = init.t - Rrel * then.t;
-      init.R = Rrel * kf->second.R;
-      init.t = Rrel * kf->second.t + trel;
+      const size_t i = kf->second;
+      const double scale = end.inertial.loopClosed && i < end.kfStates.size() ? end.kfStates[i].mapScale / r.refScale : 1;
+      init = r.follow(kfPose[i], scale);
     }
     f.status = r.source == PoseSource::Vision ? 2 : 1;
     f.pose = init;
@@ -847,10 +845,11 @@ bool writeBundle(const BundleInput& in, const std::string& out, const std::funct
     pz.push_back(1e3 * std::sqrt(std::max(0.0, ev[0])) / p.dist);
   }
   const InertialStatus& is = end.inertial;
-  const double scaleSigma = is.checkSigma > 0 ? is.checkSigma : is.scaleSigma;
+  const double scaleSigma = is.loopClosed ? NAN : (is.checkSigma > 0 ? is.checkSigma : is.scaleSigma);
   if (std::FILE* f = open("accuracy.json")) {
     std::fprintf(f, "{\n  \"metric\": %s,\n  \"scale_sigma\": %s,\n  \"gravity_sigma_deg\": %s,\n", end.metric ? "true" : "false",
                  json(scaleSigma).c_str(), json(is.gravitySigmaDeg).c_str());
+    std::fprintf(f, "  \"loop_closed\": %s,\n", is.loopClosed ? "true" : "false");
     std::fprintf(f, "  \"pixel_sigma\": %s,\n  \"covariance_calibration\": %s,\n  \"calibration_points\": %zu,\n", json(sigma * ps).c_str(),
                  json(calib).c_str(), z2.size());
     std::fprintf(f, "  \"frames\": %d, \"frames_vision\": %d, \"frames_inertial_only\": %d, \"frames_refined\": %d,\n", nF, S.vision,

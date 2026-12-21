@@ -34,6 +34,11 @@ struct BundleFrame {
   Pose pose;           // at its own time, in the map as it was then
   int refKf = -1;      // the newest keyframe's frame index then
   Pose refPose;        // that keyframe's pose then
+  double refScale = 1;  // and its cumulative map scale
+  Pose follow(const Pose& now, double scale) const {
+    const cv::Matx33d R = pose.R * refPose.R.t();
+    return {R * now.R, R * now.t + scale * (pose.t - R * refPose.t)};
+  }
   std::vector<std::pair<int, cv::Point2f>> tracks;  // (map point, straightened pixel)
 };
 // Call on the thread that feeds frames, right after processFrame().

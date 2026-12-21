@@ -531,7 +531,10 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 building = false
                 bundleZip = result?.zip
-                if (mode == Mode.DONE) setMode(Mode.DONE)
+                if (mode == Mode.DONE) {
+                    setMode(Mode.DONE)
+                    cloud.requestRender() // the bundle worker may have corrected the map
+                }
                 result?.let { Toast.makeText(this, String.format(Locale.US, "Bundle ready: %.0f MB", it.zip.length() / 1e6), Toast.LENGTH_SHORT).show() }
             }
         }

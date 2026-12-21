@@ -14,7 +14,8 @@ Built for a Pixel 11 Pro; it should run on any 64-bit ARM phone with Android 10 
 3. The bottom half shows the model so far: points, the camera's path (orange) and where the
    camera is now (blue). Drag to orbit, pinch to zoom, drag with two fingers to pan.
 4. Tap the button again to stop. The model takes the whole screen and the last keyframes finish
-   filling in. **Save .ply** writes the cloud to Downloads; **New scan** starts over.
+   filling in. Recorded scans check for revisits while the bundle is being built. **Save**
+   writes the bundle to Downloads, or the PLY if recording was disabled. **New scan** starts over.
 
 It works best on surfaces with texture, in steady light, moving slowly. If tracking is lost,
 point the camera back at what it saw a moment ago and it picks up again.
@@ -87,6 +88,35 @@ columns; replay uses fx extrapolated from the phone's focus slope for them, and 
 The Android side is three small Kotlin files: `MainActivity.kt` (CameraX, the screen),
 `CloudView.kt` (the 3D view) and `TrackOverlay.kt` (the dots), plus `jni.cpp`.
 
+## Closing a loop on the phone
+
+To help correct drift, walk past a textured, stationary part of the scene again near the
+end. Keep it in view from several positions in roughly the original direction. You do not
+need to finish at the exact starting point.
+
+After Stop the Android bundle worker waits for the mapper and checks for revisits. The
+pass runs locally on recorded metric scans with 20 seconds to 30 minutes of tracked motion.
+It uses the straightened keyframe JPEGs already kept for the surface, the frame log and the
+original IMU samples. No extra recording or video decode is needed.
+
+- Compare band-limited camera acceleration with accelerometer readings rotated into the
+  map by the camera poses and gyro. Use well-correlated windows to estimate local scale.
+- Sample up to 261 keyframes from the end backwards. Match RootSIFT features between
+  likely overlapping views at least 20 seconds apart. Require reciprocal matches, a
+  consistent image patch and at least two observations on each visit.
+- Fit a chain of local similarities and triangulated landmarks with robust reprojection
+  loss, preserving local motion and constraining tilt and scale. The fit uses at most
+  300 tracks. Every fifth track is reserved for validation.
+- Keep the original solution unless at least 20 tracks survive, held-out reprojection
+  improves by over 30% and 0.5 tracker pixels to below 2.5 pixels, and at least 98% of
+  existing observations within two pixels stay within three. The thresholds are empirical.
+
+An accepted solve updates the viewer, sparse points, dense chunk transforms and surface.
+Bundle export then refits frames against the corrected map. Look for `loop closure` in
+logcat and `loop_closed` in `accuracy.json`. This can add processing time after Stop.
+Repeated patterns can still produce false matches. Gaps in motion evidence, unseen parts
+of a route and stretches with no return views have weaker constraints.
+
 ## Testing without a phone
 
 `host/` builds the same core for the desktop and runs it on a ray-traced scene (a textured floor
@@ -96,6 +126,7 @@ from the same motion, then reports how far the recovered camera path and points 
 ```sh
 host/setup_opencv.sh          # once: builds a minimal OpenCV into .deps/
 cmake -S host -B build/host && cmake --build build/host --target sfm_host -j
+cmake --build build/host --target sfm_closure_test && build/host/sfm_closure_test
 build/host/sfm_host selfcheck                  # IMU synthesis conventions: must pass first
 build/host/sfm_host suite                      # the scenario table; exits 1 on a regression
 build/host/sfm_host --profile walk --out /tmp/sfm-out
@@ -199,8 +230,8 @@ adb logcat -s sfmscan
 
 ## Known limits
 
-- No loop closure: after a full circle the end does not snap onto the start, so a long orbit
-  shows a small seam (about 0.75% drift over 340 degrees in the synthetic test).
+- Live tracking can drift around a loop. The recorded scan checks for closure only after Stop
+  and leaves the map alone when it cannot verify a correction.
 - Recovery after losing tracking only works near the last keyframe's viewpoint.
 - Flat, untextured or shiny surfaces produce no points.
 - The output is a point cloud, not a mesh.
@@ -215,9 +246,8 @@ adb logcat -s sfmscan
 - Tracking lost to blur or a blank wall is not recovered once the camera has moved on:
   relocalisation only tries near the last keyframe (phone3 215133 lost the last 150 s of a
   5.8-minute room scan this way).
-- A map whose scale drifts during a long scan (phone2 173050: about x0.85 over its last 20 s) is
-  reported by the refinements but not corrected. Only a drift that contradicts the original claim
-  withdraws Metric.
+- During live tracking the refinements report scale drift. Only a drift that contradicts
+  the original claim withdraws Metric. The final correction depends on finding a revisit.
 - The level is good to about 0.6-1 degree against the phone's gravity sensor.
 
 ## License
